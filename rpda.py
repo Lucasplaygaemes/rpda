@@ -105,9 +105,6 @@ SINK_SEMANTICS: Dict[str, Dict] = {
     'fopen':    {'path_arg': 0, 'check': 'tainted_path'},
     'sqlite3_exec': {'sql_arg': 1, 'check': 'tainted_sql'},
 }
-# ---------------------------------------------------------------------------
-# A2 — Assinaturas de constantes crypto (hex)
-# ---------------------------------------------------------------------------
 CRYPTO_HEX_PATTERNS = [
     ('AES S-box',               '637c777bf26b6fc5'),
     ('AES inverse S-box',       '52096ad53036a538'),
@@ -129,9 +126,6 @@ CRYPTO_STRING_PATTERNS = [
     ('Base64',        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'),
     ('Base64 URL',    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'),
 ]
-# ---------------------------------------------------------------------------
-# A6 — Indicadores de comportamento (persistence / anti-debug / injection)
-# ---------------------------------------------------------------------------
 PERSISTENCE_PATTERNS = [
     (r'(?i)CurrentVersion\\+Run',                'Registry Run key',    'T1547.001'),
     (r'(?i)CurrentVersion\\+RunOnce',            'Registry RunOnce',    'T1547.001'),
@@ -169,7 +163,6 @@ INJECTION_APIS = {
     'process_vm_writev':     'T1055',
 }
 def _normalize_to_dict(obj):
-    """Normaliza dataclass/Enum em dict JSON-safe (usado pelo delta)."""
     if obj is None or isinstance(obj, (str, int, float, bool)):
         return obj
     if isinstance(obj, Enum):
@@ -248,9 +241,6 @@ class ReverseEngineerAnalyzer:
         chain.append('pdc')
         chain.append('pdf')
         return chain
-    # ------------------------------------------------------------------
-    # A1 — Mitigações
-    # ------------------------------------------------------------------
     def _get_mitigations(self) -> Dict:
         mitigations = {'pie': False, 'nx': False, 'canary': False,
                        'relro': 'unknown', 'fortify': False}
@@ -282,9 +272,6 @@ class ReverseEngineerAnalyzer:
         except Exception:
             pass
         return mitigations
-    # ------------------------------------------------------------------
-    # A2 — Stack layout
-    # ------------------------------------------------------------------
     def _get_stack_layout(self, addr: str) -> Dict[str, Dict]:
         if addr in self._layout_cache:
             return self._layout_cache[addr]
@@ -346,9 +333,6 @@ class ReverseEngineerAnalyzer:
             logger.debug(f"Falha ao obter stack layout de {addr}: {e}")
         self._layout_cache[addr] = layout
         return layout
-    # ------------------------------------------------------------------
-    # A2 — Semântica de sink
-    # ------------------------------------------------------------------
     def _analyze_sink_semantics(self, sink_name, args, code_lines, line_idx, layout, taint_info):
         notes, delta = [], 0.0
         key = sink_name.lower()
@@ -474,9 +458,6 @@ class ReverseEngineerAnalyzer:
                 delta += 0.2
                 notes.append("SQL tainted")
         return delta, notes
-    # ------------------------------------------------------------------
-    # A1+A2 — Severidade
-    # ------------------------------------------------------------------
     def _compute_severity(self, vuln_type, confidence, taint_flow):
         base_impact = {
             VulnerabilityType.BUFFER_OVERFLOW: 7.0,
@@ -514,9 +495,6 @@ class ReverseEngineerAnalyzer:
             if m.get('fortify'):
                 sev -= 0.5
         return round(max(0.0, min(10.0, sev)), 1)
-    # ------------------------------------------------------------------
-    # Format specifiers no binário (cache)
-    # ------------------------------------------------------------------
     def _init_strings_cache(self):
         if hasattr(self, '_strings_with_n'):
             return
@@ -539,9 +517,6 @@ class ReverseEngineerAnalyzer:
     def _has_format_specifiers_in_binary(self) -> bool:
         self._init_strings_cache()
         return bool(self._strings_with_n)
-    # ------------------------------------------------------------------
-    # UAF / double-free intraprocedural
-    # ------------------------------------------------------------------
     def _detect_memory_safety(self, function_name, code_lines, layout=None):
         if layout is None:
             layout = {}
@@ -606,9 +581,6 @@ class ReverseEngineerAnalyzer:
                     vulns.append(v)
                     reassigned.add(var)
         return vulns
-    # ------------------------------------------------------------------
-    # Assinatura e fuzz harness
-    # ------------------------------------------------------------------
     def _extract_function_signature(self, code_lines):
         for line in code_lines[:20]:
             m = re.search(
@@ -699,9 +671,6 @@ int main(int argc, char **argv) {{
             except Exception as e:
                 logger.warning(f"Falha ao gerar harness para {fname}: {e}")
         return generated
-    # ------------------------------------------------------------------
-    # Delta
-    # ------------------------------------------------------------------
     @staticmethod
     def _finding_identity(vd: dict) -> str:
         snippet = re.sub(r'\s+', ' ', (vd.get('line_content') or '').strip())
@@ -750,9 +719,6 @@ int main(int argc, char **argv) {{
                 'unchanged': len(same),
             },
         }
-    # ------------------------------------------------------------------
-    # Patterns / rules
-    # ------------------------------------------------------------------
     def _load_vulnerability_patterns(self) -> Dict:
         return {
             'strcpy': {'pattern': r'\bstrcpy\s*\(', 'type': VulnerabilityType.BUFFER_OVERFLOW,
@@ -854,6 +820,23 @@ int main(int argc, char **argv) {{
         except Exception as e:
             logger.error(f"Erro em comando r2 '{command}': {e}")
             return ""
+    def _normalize_addr(self, addr) -> Optional[str]:
+        """Normaliza qualquer endereço para hex string (0x...). None se inválido."""
+        if addr is None:
+            return None
+        if isinstance(addr, int):
+            return hex(addr)
+        s = str(addr).strip()
+        if not s:
+            return None
+        try:
+            if s.isdigit():
+                return hex(int(s))
+            if s.lower().startswith('0x'):
+                return hex(int(s, 16))
+        except ValueError:
+            return None
+        return s.lower()
     def _normalize_line(self, line: str) -> str:
         if not line:
             return line
@@ -1021,41 +1004,42 @@ int main(int argc, char **argv) {{
                     to = edge.get('to') or edge.get('dst')
                     if frm is None or to is None:
                         continue
-                    frm_s = hex(frm) if isinstance(frm, int) else str(frm)
-                    to_s = hex(to) if isinstance(to, int) else str(to)
+                    frm_s = self._normalize_addr(frm)
+                    to_s = self._normalize_addr(to)
+                    if not frm_s or not to_s:
+                        continue
                     graph['forward'][frm_s].add(to_s)
                     graph['reverse'][to_s].add(frm_s)
         except Exception as e:
             logger.warning(f"agCj falhou ({e}); call graph vazio")
         return {'forward': dict(graph['forward']),
                 'reverse': dict(graph['reverse'])}
-    # ------------------------------------------------------------------
-    # Reachability (fix: aceita dbg.main, sym.main, entry0, etc.)
-    # ------------------------------------------------------------------
     def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
         entries = set()
-        by_name = {f.get('name'): f.get('addr') for f in functions}
+        by_name: Dict[str, str] = {}
+        for f in functions:
+            n = f.get('name')
+            a = self._normalize_addr(f.get('addr'))
+            if n and a:
+                by_name[n] = a
         entry_re = re.compile(
             r'^(?:sym\.|dbg\.|imp\.|fcn\.|reloc\.)?'
             r'(main|_start|start|WinMain|wmain|entry0?|entry|init)$',
             re.IGNORECASE)
         for fname, faddr in by_name.items():
-            if not fname or not faddr:
-                continue
             if entry_re.match(fname):
                 entries.add(faddr)
-        # Entry point real (iAj)
         try:
             raw = self._execute_radare2_command('iAj')
             if raw:
                 info = json.loads(raw)
                 bin_info = info.get('bin', {}) if isinstance(info, dict) else {}
                 entry = bin_info.get('entry') or bin_info.get('baddr')
-                if entry:
-                    entries.add(hex(entry) if isinstance(entry, int) else str(entry))
+                norm = self._normalize_addr(entry)
+                if norm:
+                    entries.add(norm)
         except Exception:
             pass
-        # Exportações
         try:
             raw = self._execute_radare2_command('iEj')
             if raw:
@@ -1064,14 +1048,23 @@ int main(int argc, char **argv) {{
                     for e in exps:
                         if isinstance(e, dict):
                             v = e.get('vaddr') or e.get('addr')
-                            if v is not None:
-                                entries.add(hex(v) if isinstance(v, int) else str(v))
+                            norm = self._normalize_addr(v)
+                            if norm:
+                                entries.add(norm)
         except Exception:
             pass
-        # Sanity: sem entry points reconhecidos → assume tudo alcançável
+        edges_count = sum(len(v) for v in self._call_graph['forward'].values())
+        n_funcs = len([f for f in functions if f.get('addr')])
         if not entries:
             logger.warning("Nenhum entry point reconhecido; assumindo tudo alcançável")
-            return {f.get('addr') for f in functions if f.get('addr')}
+            return {self._normalize_addr(f.get('addr')) for f in functions
+                    if f.get('addr')}
+        if edges_count == 0 and n_funcs > 5:
+            logger.warning(
+                f"Call graph vazio ({n_funcs} funções, 0 edges); "
+                f"assumindo tudo alcançável")
+            return {self._normalize_addr(f.get('addr')) for f in functions
+                    if f.get('addr')}
         reachable = set(entries)
         queue = deque(entries)
         while queue:
@@ -1080,10 +1073,16 @@ int main(int argc, char **argv) {{
                 if nxt not in reachable:
                     reachable.add(nxt)
                     queue.append(nxt)
+        if n_funcs > 0 and len(reachable) < n_funcs * 0.2:
+            logger.warning(
+                f"Cobertura baixa: {len(reachable)}/{n_funcs} "
+                f"({len(reachable)*100//max(n_funcs,1)}%). "
+                f"entries={len(entries)}, edges={edges_count}")
+        logger.info(
+            f"Reachability: entries={len(entries)}, "
+            f"alcançáveis={len(reachable)}/{n_funcs}, "
+            f"edges={edges_count}")
         return reachable
-    # ------------------------------------------------------------------
-    # Taint intraprocedural
-    # ------------------------------------------------------------------
     def _extract_assignments(self, code_lines):
         assignments = []
         pattern = re.compile(
@@ -1351,7 +1350,6 @@ int main(int argc, char **argv) {{
                     vulnerabilities.append(v)
         self._check_complexity_and_security_issues(
             function_name, code_lines, vulnerabilities, taint_info, layout)
-        # UAF / double-free intraprocedural
         mem_vulns = self._detect_memory_safety(function_name, code_lines, layout)
         vulnerabilities.extend(mem_vulns)
         return self._deduplicate_vulnerabilities(vulnerabilities)
@@ -1370,7 +1368,6 @@ int main(int argc, char **argv) {{
             layout = {}
         for call in self.security_rules['dangerous_calls']:
             for i, line in enumerate(code_lines):
-                # FIX: só processar se a chamada for real (evita 'open' casar 'vuln_popen')
                 calls_in_line = [c.lower() for c, _ in self._extract_calls_from_line(line)]
                 if call.lower() not in calls_in_line:
                     continue
@@ -1421,7 +1418,15 @@ int main(int argc, char **argv) {{
     def _analyze_function(self, func_info) -> FunctionAnalysis:
         try:
             func_name = func_info.get('name', 'unknown')
-            func_addr = func_info.get('addr', '0x0')
+            func_addr = self._normalize_addr(func_info.get('addr', '0x0')) or '0x0'
+            if func_name.startswith(('sym.imp.', 'reloc.', 'imp.', 'sym.reloc.')):
+                return FunctionAnalysis(
+                    name=func_name, address=func_addr,
+                    size=func_info.get('size', 0) or 0,
+                    complexity=0, vulnerabilities=[], code_lines=[],
+                    imports=[], exports=[], basic_blocks=0, calls=[],
+                    decompiler_used='n/a', reachable=True, params=[],
+                )
             code, ast, decompiler_used = self._get_decompiled_code_and_ast(func_addr)
             code_lines = self._parse_function_code(code)
             layout = self._get_stack_layout(func_addr)
@@ -1485,7 +1490,11 @@ int main(int argc, char **argv) {{
         return inter
     def _rescore_with_context(self, analyzed_functions, inter_taint):
         for fa in analyzed_functions:
-            fa.reachable = fa.address in self._reachable
+            fa_addr_norm = self._normalize_addr(fa.address)
+            if fa_addr_norm:
+                fa.reachable = fa_addr_norm in self._reachable
+            else:
+                fa.reachable = True
             for v in fa.vulnerabilities:
                 if not fa.reachable:
                     v.confidence = round(max(0.05, v.confidence - 0.2), 2)
@@ -1577,9 +1586,6 @@ int main(int argc, char **argv) {{
                     })
                     break
         return findings
-    # =================================================================
-    # A1 / A2 / A6 — Detecção de ameaça
-    # =================================================================
     def _compute_entropy(self, data: bytes) -> float:
         if not data:
             return 0.0
@@ -1648,7 +1654,6 @@ int main(int argc, char **argv) {{
             return addrs
         except Exception:
             return []
-    # ---------- A1: packing ----------
     def _detect_packing(self) -> Dict:
         result = {
             'is_packed': False,
@@ -1711,7 +1716,6 @@ int main(int argc, char **argv) {{
                 if ent is not None and ent > 7.2 and 'text' not in name.lower():
                     result['entrypoint_anomaly'] = True
         return result
-    # ---------- A2: crypto ----------
     def _detect_crypto_constants(self) -> List[Dict]:
         found: List[Dict] = []
         seen = set()
@@ -1746,7 +1750,6 @@ int main(int argc, char **argv) {{
                             'pattern': needle[:30],
                         })
         return found
-    # ---------- A6: IOCs ----------
     def _extract_iocs(self) -> Dict:
         iocs = {
             'ips': [], 'urls': [], 'domains': [], 'emails': [],
@@ -1849,7 +1852,6 @@ int main(int argc, char **argv) {{
             if len(iocs['hashes'][k]) > 20:
                 iocs['hashes'][k] = iocs['hashes'][k][:20]
         return iocs
-    # ---------- Overlay / anomalous sections ----------
     def _detect_overlay(self) -> int:
         try:
             sections = self._get_sections()
@@ -1899,11 +1901,7 @@ int main(int argc, char **argv) {{
                 anomalies.append({'type': 'writable_executable',
                                   'section': name, 'perm': perm})
         return anomalies
-    # =================================================================
-    # A3/A4 — Cross-referência real: o indicador é USADO ou só está presente?
-    # =================================================================
     def _check_api_referenced_by(self, api_name: str) -> Dict:
-        """Retorna quem chama a API e se essas chamadas são alcançáveis."""
         result = {'imported': False, 'called_in': [], 'reachable_calls': []}
         try:
             raw = self._execute_radare2_command(f'is~{api_name}')
@@ -1923,7 +1921,9 @@ int main(int argc, char **argv) {{
                             fcn = r.get('fcn_addr')
                             fcn_name = r.get('fcn_name', '')
                             if fcn:
-                                fcn_hex = hex(fcn) if isinstance(fcn, int) else str(fcn)
+                                fcn_hex = self._normalize_addr(fcn)
+                                if not fcn_hex:
+                                    continue
                                 info = {'addr': fcn_hex, 'name': fcn_name}
                                 result['called_in'].append(info)
                                 if fcn_hex in self._reachable:
@@ -1933,7 +1933,6 @@ int main(int argc, char **argv) {{
         return result
     def _find_string_matches(self, strings_data: List[Dict],
                              pattern: str) -> List[Dict]:
-        """Retorna todas as strings que casam o pattern, com vaddr."""
         matches = []
         for s in strings_data:
             if not isinstance(s, dict):
@@ -1948,7 +1947,6 @@ int main(int argc, char **argv) {{
                     break
         return matches
     def _check_refs_to_addr(self, vaddr) -> Tuple[List[Dict], List[Dict]]:
-        """Retorna (refs, reachable_refs) para um endereço (string, etc.)."""
         refs, reachable = [], []
         try:
             vaddr_hex = hex(vaddr) if isinstance(vaddr, int) else str(vaddr)
@@ -1963,7 +1961,9 @@ int main(int argc, char **argv) {{
                     fcn = r.get('fcn_addr')
                     fcn_name = r.get('fcn_name', '')
                     if fcn:
-                        fcn_hex = hex(fcn) if isinstance(fcn, int) else str(fcn)
+                        fcn_hex = self._normalize_addr(fcn)
+                        if not fcn_hex:
+                            continue
                         info = {'addr': fcn_hex, 'name': fcn_name}
                         refs.append(info)
                         if fcn_hex in self._reachable:
@@ -1974,13 +1974,11 @@ int main(int argc, char **argv) {{
     @staticmethod
     def _confidence_from_refs(refs: List[Dict],
                               reachable: List[Dict]) -> str:
-        """Converte presença de refs em nível de confiança."""
         if reachable:
             return 'high'
         if refs:
             return 'medium'
         return 'low'
-    # ---------- Classificador ----------
     def _classify_threat(self, analysis_results: Dict) -> ThreatReport:
         packing = self._detect_packing()
         crypto = self._detect_crypto_constants()
@@ -1996,7 +1994,7 @@ int main(int argc, char **argv) {{
             s.get('string', '') for s in strings_data
             if isinstance(s, dict)).lower()
         persistence, anti_debug, injection = [], [], []
-        # Persistência: string → refs → confiança
+        
         for pat, desc, tid in PERSISTENCE_PATTERNS:
             matches = self._find_string_matches(strings_data, pat)
             if not matches:
@@ -2012,9 +2010,7 @@ int main(int argc, char **argv) {{
                 'referenced_by': refs[:3],
                 'reachable_refs': reachable[:3],
             })
-        # Anti-debug/VM: tenta string (com refs) e API (com callers)
         for pat, desc, tid in ANTI_DEBUG_PATTERNS:
-            # 1) API no imports + xrefs
             api_match = re.match(r'\(\?i\)\\b(\w+)\\b', pat)
             if api_match:
                 api_name = api_match.group(1)
@@ -2030,7 +2026,6 @@ int main(int argc, char **argv) {{
                         'reachable_calls': usage['reachable_calls'][:3],
                     })
                     continue
-            # 2) String (VMware, VirtualBox, etc.)
             matches = self._find_string_matches(strings_data, pat)
             if matches:
                 refs, reachable = self._check_refs_to_addr(matches[0]['vaddr'])
@@ -2042,7 +2037,6 @@ int main(int argc, char **argv) {{
                     'string': matches[0]['string'][:80],
                     'reachable_refs': reachable[:3],
                 })
-        # Injection: API + callers
         for api, tid in INJECTION_APIS.items():
             usage = self._check_api_referenced_by(api)
             if not usage['imported']:
@@ -2159,9 +2153,6 @@ int main(int argc, char **argv) {{
             mitre_techniques=sorted(mitre),
             notes=[],
         )
-    # =================================================================
-    # B1 — Geração de regra YARA
-    # =================================================================
     def _generate_yara_rule(self, analysis_results: Dict,
                             name: Optional[str] = None) -> str:
         threat = analysis_results.get('threat_analysis') or {}
@@ -2385,9 +2376,6 @@ int main(int argc, char **argv) {{
             }
         except Exception as e:
             return {'error': str(e)}
-    # ------------------------------------------------------------------
-    # RESUME
-    # ------------------------------------------------------------------
     def generate_resume_file(self, analysis_results: Dict, filename: str = "resume.txt") -> str:
         min_conf = self.resume_min_confidence
         max_findings = self.resume_max_findings
