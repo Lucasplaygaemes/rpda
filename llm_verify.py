@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 """
-llm_verify.py — Passo 3 do rpda (com tool calling + verbose + stream + audit).
-Duas passadas:
-  1. verify : confirma/refuta o achado estático (prompt v1_verify)
-  2. audit  : busca OUTRAS vulnerabilidades que o estático perdeu (v1_audit)
 Configuração sensível via variáveis de ambiente (flags têm precedência):
   RPDA_LLM_URL      URL base        (default: http://127.0.0.1:8000/v1)
   RPDA_LLM_API_KEY  API key         (default: vazio = sem Authorization)
