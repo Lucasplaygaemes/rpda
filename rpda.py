@@ -4,16 +4,20 @@ import re
 import os
 import sys
 import time
+
 from typing import List, Dict, Tuple, Set, Optional
 from dataclasses import dataclass, field, asdict, is_dataclass
 from enum import Enum
 from collections import defaultdict, deque
+
 import hashlib
 import logging
+
 from pathlib import Path
 import zlib
 import argparse
 import math
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -22,6 +26,7 @@ logging.basicConfig(
         logging.StreamHandler(sys.stdout)
     ]
 )
+
 logger = logging.getLogger(__name__)
 def _env_str(name: str, default: str = "") -> str:
     v = os.environ.get(name)
@@ -232,13 +237,13 @@ class ReverseEngineerAnalyzer:
                 self.r2 = r2pipe.open(self.binary_path, ['-e', 'bin.relocs.apply=true'])
                 logger.info("Conectado ao Radare2 via r2pipe")
             except ImportError:
-                logger.warning("Pacote 'r2pipe' não encontrado; usando r2mini")
+                logger.warning("Package 'r2pipe' not found; using r2mini")
                 import r2mini
                 self.r2 = r2mini.open(self.binary_path, ['-e', 'bin.relocs.apply=true'])
-                logger.info("Conectado via r2mini (fallback)")
+                logger.info("Conenecting to r2mini (fallback)")
         except Exception as e:
-            logger.error(f"Erro ao conectar ao Radare2: {e}")
-            raise Exception("Falha ao conectar ao Radare2")
+            logger.error(f"Error to connecting Radare2: {e}")
+            raise Exception("Error connecting to Radare2")
     def _detect_available_decompilers(self) -> List[str]:
         chain = []
         try:
@@ -341,7 +346,7 @@ class ReverseEngineerAnalyzer:
                             size = int(tm.group(1))
                         layout[name] = {'size': size, 'type': type_str}
         except Exception as e:
-            logger.debug(f"Falha ao obter stack layout de {addr}: {e}")
+            logger.debug(f"Fail to get the stack layout of the {addr}: {e}")
         self._layout_cache[addr] = layout
         return layout
     def _analyze_sink_semantics(self, sink_name, args, code_lines, line_idx, layout, taint_info):
@@ -351,7 +356,7 @@ class ReverseEngineerAnalyzer:
         if not sem:
             return delta, notes
         if not layout:
-            notes.append("semântica limitada: stack layout indisponível")
+            notes.append("Limited semantic: stack layout unavaible semantic limited")
         dst_idx = sem.get('dst_arg')
         dst_size, dst_name = None, None
         if dst_idx is not None and dst_idx < len(args):
@@ -378,21 +383,21 @@ class ReverseEngineerAnalyzer:
                 if dst_size:
                     if lit_len < dst_size:
                         delta -= 0.35
-                        notes.append(f"origem literal ({lit_len}B) cabe no destino ({dst_size}B)")
+                        notes.append(f"literal origin ({lit_len}B) fit on the destiny ({dst_size}B)")
                     else:
                         delta += 0.25
-                        notes.append(f"origem literal ({lit_len}B) MAIOR que destino ({dst_size}B)")
+                        notes.append(f"literal origin ({lit_len}B) BIGGER then destiny ({dst_size}B)")
                 else:
                     delta -= 0.15
-                    notes.append("origem é string literal")
+                    notes.append("origin is a literal string")
             else:
                 if self._is_tainted_expression(src_expr, tainted_vars):
                     if dst_size:
                         delta += 0.1
-                        notes.append(f"origem tainted em buffer de {dst_size}B")
+                        notes.append(f"origem tainted in buffer of {dst_size}B")
                 if dst_size and any(s in context_nearby for s in ('snprintf', 'strncpy', 'strlcpy')):
                     delta -= 0.2
-                    notes.append("sanitizador encontrado na vizinhança")
+                    notes.append("sanitizer found in the hood")
         elif key in ('sprintf', 'snprintf', 'vsnprintf'):
             fmt_idx = sem.get('fmt_arg', 1 if key == 'sprintf' else 2)
             if fmt_idx >= len(args):
@@ -402,25 +407,25 @@ class ReverseEngineerAnalyzer:
             if not is_lit:
                 if self._has_format_specifiers_in_binary():
                     delta += 0.3
-                    notes.append(f"{key} com formato não-literal; binário contém %n")
+                    notes.append(f"{key} with non literal format; binanry contain %n")
                 else:
                     delta += 0.15
-                    notes.append(f"{key} com formato não-literal (potencial format string)")
+                    notes.append(f"{key} with non literal format (potential format string)")
             elif '%n' in fmt_expr:
                 delta += 0.4
-                notes.append(f"{key} com '%n' literal no formato (write-what-where)")
+                notes.append(f"{key} with '%n' literal in format (write-what-where)")
             elif not re.search(r'%[-+ #0]*[0-9.*]*[sdixpu]', fmt_expr):
                 delta -= 0.7
-                notes.append(f"{key} com formato puramente literal (sem specifiers)")
+                notes.append(f"{key} with the format only literal (without specifier)")
             else:
                 delta -= 0.15
-                notes.append(f"{key} com formato literal e specifiers, mas sem %n")
+                notes.append(f"{key} with the literal format and specifiers, but without %n")
             if key == 'sprintf' and dst_size:
                 delta += 0.05
-                notes.append(f"sprintf (sem limite) em buffer de {dst_size}B")
+                notes.append(f"sprintf (without limit) in buffer of{dst_size}B")
             elif key in ('snprintf', 'vsnprintf'):
                 delta -= 0.1
-                notes.append(f"{key} com limite de tamanho")
+                notes.append(f"{key} with the size limit")
         elif key in ('memcpy', 'memmove'):
             len_idx = sem.get('len_arg', 2)
             len_expr = args[len_idx].strip() if len_idx < len(args) else ''
@@ -429,39 +434,39 @@ class ReverseEngineerAnalyzer:
                 n = int(len_expr)
                 if n <= dst_size:
                     delta -= 0.35
-                    notes.append(f"{key} tamanho {n} <= destino {dst_size}")
+                    notes.append(f"{key} size {n} <= destiny {dst_size}")
                 else:
                     delta += 0.35
-                    notes.append(f"{key} tamanho {n} > destino {dst_size} (overflow direto)")
+                    notes.append(f"{key} size {n} > destiny {dst_size} (overflow direto)")
             elif dst_size and not is_const:
                 delta += 0.15
-                notes.append(f"{key} com tamanho variável em destino de {dst_size}B")
+                notes.append(f"{key} with the variable in destiny{dst_size}B")
                 if self._is_tainted_expression(len_expr, tainted_vars):
                     delta += 0.1
-                    notes.append(f"tamanho do {key} é tainted")
+                    notes.append(f"size of {key} is tainted")
         elif key in ('system', 'popen', 'execve'):
             cmd_idx = sem.get('cmd_arg', 0)
             cmd_expr = args[cmd_idx].strip() if cmd_idx < len(args) else ''
             is_lit = bool(re.match(r'^["\']', cmd_expr))
             if is_lit:
                 delta -= 0.4
-                notes.append(f"{key} com comando literal")
+                notes.append(f"{key} with the literal command")
             else:
                 delta += 0.15
-                notes.append(f"{key} com comando não-literal")
+                notes.append(f"{key} with the command non-literal")
                 if self._is_tainted_expression(cmd_expr, tainted_vars):
                     delta += 0.15
-                    notes.append(f"comando a {key} é tainted")
+                    notes.append(f"command {key} is tainted")
         elif key in ('open', 'fopen'):
             path_idx = sem.get('path_arg', 0)
             path_expr = args[path_idx].strip() if path_idx < len(args) else ''
             is_lit = bool(re.match(r'^["\']', path_expr))
             if is_lit:
                 delta -= 0.3
-                notes.append(f"{key} caminho literal")
+                notes.append(f"{key} literal path")
             else:
                 delta += 0.1
-                notes.append(f"{key} caminho não-literal")
+                notes.append(f"{key} non-literal path")
         elif key == 'sqlite3_exec':
             sql_idx = sem.get('sql_arg', 1)
             sql_expr = args[sql_idx].strip() if sql_idx < len(args) else ''
