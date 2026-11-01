@@ -4,20 +4,23 @@ import re
 import os
 import sys
 import time
-
-from typing import List, Dict, Tuple, Set, Optional
+import shutil
+import traceback
+from typing import List, Dict, Tuple, Set, Optional, Any
 from dataclasses import dataclass, field, asdict, is_dataclass
 from enum import Enum
 from collections import defaultdict, deque
-
 import hashlib
 import logging
-
 from pathlib import Path
 import zlib
 import argparse
 import math
-
+try:
+    import yaml as _yaml
+    HAS_YAML = True
+except ImportError:
+    HAS_YAML = False
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -26,7 +29,6 @@ logging.basicConfig(
         logging.StreamHandler(sys.stdout)
     ]
 )
-
 logger = logging.getLogger(__name__)
 def _env_str(name: str, default: str = "") -> str:
     v = os.environ.get(name)
@@ -57,6 +59,7 @@ class VulnerabilityType(Enum):
     MISCONFIGURATION = "Configuration Issue"
     USE_AFTER_FREE = "Use After Free"
     DOUBLE_FREE = "Double Free"
+    SHELLCODE = "Shellcode / GetPC Pattern"
     UNKNOWN = "Unknown Vulnerability"
 @dataclass
 class Vulnerability:
@@ -88,7 +91,7 @@ class FunctionAnalysis:
 @dataclass
 class ThreatReport:
     verdict: str               # NORMAL | SUSPICIOUS | LIKELY_MALWARE | POSSIBLY_INFECTED | PACKED_PROGRAM
-    score: float               # 0..100
+    score: float
     reasons: List[str]
     is_packed: bool
     packer_name: Optional[str] = None
@@ -100,6 +103,7 @@ class ThreatReport:
     persistence_indicators: List[Dict] = field(default_factory=list)
     anti_debug_indicators: List[Dict] = field(default_factory=list)
     injection_indicators: List[Dict] = field(default_factory=list)
+    shellcode_indicators: List[Dict] = field(default_factory=list)
     mitre_techniques: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
 SINK_SEMANTICS: Dict[str, Dict] = {
@@ -178,6 +182,27 @@ INJECTION_APIS = {
     'NtUnmapViewOfSection':  'T1055.012',
     'process_vm_writev':     'T1055',
 }
+SHELLCODE_BYTE_PATTERNS = [
+    ('e800000000',   'GetPC via call $+5'),
+    ('d9ee',         'fnstenv GetPC (FPU)'),
+    ('d9d9',         'fnstcw GetPC'),
+    ('64a130000000', 'mov eax, fs:[0x30] (PEB access)'),
+    ('cd80',         'int 0x80 (Linux syscall)'),
+    ('cd2e',         'int 0x2e (Windows syscall)'),
+    ('0f34',         'sysenter'),
+    ('0f05',         'syscall'),
+    ('6681caff0f',   'Egg hunter (access)'),
+]
+SHELLCODE_INSTR_PATTERNS = [
+    (r'\bcall\s+\$\+5', 'GetPC via call'),
+    (r'\bfnstenv\b',    'fnstenv GetPC'),
+    (r'fs:\[0x30\]',    'PEB walk'),
+    (r'\bint\s+0x2e\b', 'Win syscall'),
+    (r'\bint\s+0x80\b', 'Linux syscall'),
+    (r'\bsysenter\b',   'sysenter'),
+    (r'\bsyscall\b',    'syscall'),
+]
+DEFAULT_RULES_DIR = "rules"
 def _normalize_to_dict(obj):
     if obj is None or isinstance(obj, (str, int, float, bool)):
         return obj
@@ -191,36 +216,322 @@ def _normalize_to_dict(obj):
         return [_normalize_to_dict(x) for x in obj]
     return str(obj)
 class ReverseEngineerAnalyzer:
-    def __init__(self, binary_path: str, output_dir: str = "./analysis_output"):
+    def __init__(self, binary_path: str, output_dir: str = "./analysis_output",
+                 rules_dir: Optional[str] = None):
         self.binary_path = binary_path
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True)
         if not self._check_radare2():
-            raise Exception("Radare2 não encontrado. Por favor, instale o Radare2.")
+            raise Exception("Radare2 not found. Please install Radare2.")
         self.r2 = None
         self._connect_to_radare2()
         self.analysis_timeout = 60
         self.max_functions = 1000
         self.vulnerability_patterns = self._load_vulnerability_patterns()
         self.security_rules = self._load_security_rules()
+        # Load custom rules from directory if provided
+        self.rules_loaded = 0
+        if rules_dir:
+            self._load_external_rules(rules_dir)
         self._decompiler_chain = self._detect_available_decompilers()
-        logger.info(f"Cadeia de decompilação detectada: {self._decompiler_chain}")
+        logger.info(f"Decompiler chain detected: {self._decompiler_chain}")
         self.mitigations = self._get_mitigations()
-        logger.info(f"Mitigações detectadas: {self.mitigations}")
+        logger.info(f"Mitigations detected: {self.mitigations}")
         self._layout_cache: Dict[str, Dict] = {}
         self._taint_map: Dict[str, Dict] = {}
         self._params_cache: Dict[str, List[str]] = {}
         self._decompiler_calls_cache: Dict[str, Dict[str, Set[str]]] = {}
         self._call_graph: Dict[str, Dict[str, Set[str]]] = {'forward': {}, 'reverse': {}}
         self._reachable: Set[str] = set()
-        logger.info(f"Inicializando análise para: {binary_path}")
+        logger.info(f"Initializing analysis for: {binary_path}")
         self.resume_min_confidence = 0.70
         self.resume_max_findings = 30
         self.resume_max_code_lines = 300
         self.enable_threat_classification = True
+    # =================================================================
+    # Plugin system — external YAML/JSON rules
+    # =================================================================
+    def _load_external_rules(self, rules_dir: str):
+        """Load custom rules from YAML/JSON files in rules_dir.
+        Rule schema (each rule in a `rules:` list):
+            name: my_rule_id
+            pattern: regex
+            type: BUFFER_OVERFLOW | FORMAT_STRING | ... (VulnerabilityType)
+            description: "..."
+            remediation: "..."
+        """
+        rules_path = Path(rules_dir)
+        if not rules_path.is_dir():
+            logger.warning(f"Rules directory not found: {rules_dir}")
+            return
+        for pattern in ('*.yaml', '*.yml', '*.json'):
+            for rule_file in sorted(rules_path.glob(pattern)):
+                try:
+                    if rule_file.suffix == '.json':
+                        data = json.loads(rule_file.read_text(encoding='utf-8'))
+                    else:
+                        if not HAS_YAML:
+                            logger.warning(
+                                f"PyYAML not installed, skipping {rule_file.name}. "
+                                f"Run `pip install pyyaml` to enable YAML rules.")
+                            continue
+                        data = _yaml.safe_load(rule_file.read_text(encoding='utf-8'))
+                    if not isinstance(data, dict):
+                        continue
+                    for rule in data.get('rules', []):
+                        if not isinstance(rule, dict):
+                            continue
+                        if self._add_custom_rule(rule):
+                            self.rules_loaded += 1
+                except Exception as e:
+                    logger.warning(f"Failed to load {rule_file.name}: {e}")
+        if self.rules_loaded:
+            logger.info(f"Loaded {self.rules_loaded} custom rules from {rules_dir}")
+    def _add_custom_rule(self, rule: Dict) -> bool:
+        name = rule.get('name')
+        pattern = rule.get('pattern', '')
+        if not name or not pattern:
+            return False
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            logger.warning(f"Invalid regex in rule '{name}': {e}")
+            return False
+        type_name = rule.get('type', 'UNKNOWN')
+        try:
+            vtype = VulnerabilityType[type_name]
+        except KeyError:
+            vtype = VulnerabilityType.UNKNOWN
+        self.vulnerability_patterns[name] = {
+            'pattern': pattern,
+            'type': vtype,
+            'description': rule.get('description', f'Custom rule: {name}'),
+            'remediation': rule.get('remediation', 'Review this code manually'),
+        }
+        return True
+    # =================================================================
+    # Shellcode detection
+    # =================================================================
+    def _get_section_for_addr(self, addr: int) -> Optional[Dict]:
+        for sec in self._get_sections():
+            vaddr = sec.get('vaddr', 0)
+            vsize = sec.get('vsize', 0) or sec.get('size', 0)
+            if not (isinstance(vaddr, int) and isinstance(vsize, int)):
+                continue
+            if vaddr <= addr < vaddr + vsize:
+                perm = (sec.get('perm', '') or '').lower()
+                return {
+                    'name': sec.get('name', '?'),
+                    'perm': perm,
+                    'exec': 'x' in perm,
+                    'write': 'w' in perm,
+                }
+        return None
+    def _scan_shellcode(self) -> List[Dict]:
+        """Detect shellcode patterns in executable sections."""
+        findings: List[Dict] = []
+        seen_addrs: Set[int] = set()
+        for hexpat, desc in SHELLCODE_BYTE_PATTERNS:
+            addrs = self._search_hex_pattern(hexpat, max_hits=3)
+            for addr in addrs:
+                if addr in seen_addrs:
+                    continue
+                sec = self._get_section_for_addr(addr)
+                if not sec or not sec['exec']:
+                    continue
+                seen_addrs.add(addr)
+                sample = self._read_bytes_at(addr, 64)
+                entropy = round(self._compute_entropy(sample), 2) if sample else 0.0
+                conf = 'high' if sec['write'] else 'medium'
+                findings.append({
+                    'pattern': desc,
+                    'addr': hex(addr),
+                    'hex': hexpat,
+                    'entropy': entropy,
+                    'section': sec['name'],
+                    'section_perm': sec['perm'],
+                    'confidence': conf,
+                    'mitre': 'T1027',
+                })
+        # RWX section with high entropy is a strong shellcode indicator
+        for sec in self._get_sections():
+            if not isinstance(sec, dict):
+                continue
+            perm = (sec.get('perm', '') or '').lower()
+            if 'w' in perm and 'x' in perm:
+                vaddr = sec.get('vaddr', 0)
+                vsize = sec.get('vsize', 0) or sec.get('size', 0)
+                if not (isinstance(vaddr, int) and isinstance(vsize, int) and vsize > 64):
+                    continue
+                sample = self._sample_section_bytes(vaddr, vsize)
+                ent = round(self._compute_entropy(sample), 2) if sample else 0.0
+                if ent > 6.5:
+                    findings.append({
+                        'pattern': f"RWX section with high entropy ({ent})",
+                        'addr': hex(vaddr),
+                        'section': sec.get('name', '?'),
+                        'section_perm': perm,
+                        'entropy': ent,
+                        'confidence': 'high',
+                        'mitre': 'T1055',
+                    })
+        return findings
+    # =================================================================
+    # Emulation via ESIL
+    # =================================================================
+    def _emulate_function(self, addr, register_setup=None, memory_setup=None,
+                          max_steps=2000, dump_at=None) -> Dict:
+        """Emulate a function using r2's ESIL engine.
+        Args:
+            addr: function address (hex string or int)
+            register_setup: dict reg_name -> value (hex or int), e.g. {"rdi": "0x10000"}
+            memory_setup: dict address -> data (str or bytes),
+                          e.g. {"0x10000": "AAAA"}
+            max_steps: max ESIL steps before stopping
+            dump_at: register name or hex address to dump 64 bytes from
+        Returns:
+            dict with keys: success, registers, memory_dump, steps, error
+        """
+        result = {
+            'success': False, 'registers': {}, 'memory_dump': None,
+            'steps': 0, 'error': None, 'addr': str(addr),
+        }
+        try:
+            addr_hex = self._normalize_addr(addr) or str(addr)
+            self._execute_radare2_command(f's {addr_hex}')
+            self._execute_radare2_command('aei')   # init ESIL
+            self._execute_radare2_command('aeim')  # init memory
+            self._execute_radare2_command('aeip')  # set PC = current seek
+            if register_setup:
+                for reg, val in register_setup.items():
+                    if isinstance(val, int):
+                        val = hex(val)
+                    self._execute_radare2_command(f'dr {reg}={val}')
+            if memory_setup:
+                for mem_addr, data in memory_setup.items():
+                    if isinstance(data, str):
+                        data_bytes = data.encode('utf-8', errors='ignore')
+                    elif isinstance(data, bytes):
+                        data_bytes = data
+                    else:
+                        continue
+                    hex_data = data_bytes.hex()
+                    self._execute_radare2_command(f'wx {hex_data} @ {mem_addr}')
+            self._execute_radare2_command(f'aes {max_steps}')
+            result['steps'] = max_steps
+            dr_out = self._execute_radare2_command('dr')
+            for line in (dr_out or '').split('\n'):
+                if '=' not in line:
+                    continue
+                k, v = line.split('=', 1)
+                k = k.strip()
+                v = v.strip()
+                if not k:
+                    continue
+                result['registers'][k] = v
+            if dump_at:
+                target = None
+                if dump_at in result['registers']:
+                    target = result['registers'][dump_at]
+                else:
+                    target = dump_at
+                if target:
+                    try:
+                        raw = self._execute_radare2_command(f'p8 64 @ {target}')
+                        hexs = re.sub(r'[^0-9a-fA-F]', '', raw or '')
+                        if len(hexs) % 2:
+                            hexs = hexs[:-1]
+                        result['memory_dump'] = hexs
+                    except Exception:
+                        pass
+            result['success'] = True
+        except Exception as e:
+            result['error'] = str(e)
+        return result
+    # =================================================================
+    # Export Ghidra script
+    # =================================================================
+    def _export_ghidra_script(self, analysis_results: Dict,
+                              output_path: Optional[str] = None) -> str:
+        """Generate a Ghidra Python script (Script Manager) with bookmarks
+        and plate comments for each finding."""
+        if output_path is None:
+            safe = re.sub(
+                r'[^A-Za-z0-9_]', '_',
+                (analysis_results.get('binary_info') or {}).get('name', 'binary'))
+            output_path = self.output_dir / f"{safe}_ghidra.py"
+        lines: List[str] = [
+            "# Ghidra Python script — run via Script Manager",
+            "# Generated by rpda",
+            "",
+            "from ghidra.program.model.listing import CodeUnit",
+            "",
+            "def add_bookmark(addr_str, category, comment):",
+            "    try:",
+            "        addr = toAddr(addr_str)",
+            "        createBookmark(addr, category, comment[:1024])",
+            "    except Exception as e:",
+            "        print('bookmark failed', addr_str, e)",
+            "",
+            "def add_plate(addr_str, comment):",
+            "    try:",
+            "        addr = toAddr(addr_str)",
+            "        cu = currentProgram.getListing().getCodeUnitAt(addr)",
+            "        if cu:",
+            "            cu.setComment(CodeUnit.PLATE_COMMENT, comment)",
+            "    except Exception as e:",
+            "        print('plate failed', addr_str, e)",
+            "",
+            "print('rpda: importing findings...')",
+            "",
+        ]
+        threat = analysis_results.get('threat_analysis') or {}
+        if threat:
+            lines.append(
+                f"# Verdict: {threat.get('verdict', '?')} "
+                f"(score {threat.get('score', 0):.1f}/100)")
+            if threat.get('mitre_techniques'):
+                lines.append(f"# MITRE: {' '.join(threat['mitre_techniques'])}")
+        count = 0
+        for func in analysis_results.get('functions', []):
+            if is_dataclass(func):
+                func = asdict(func)
+            faddr = func.get('address', '0x0')
+            for v in func.get('vulnerabilities', []):
+                if is_dataclass(v):
+                    v = asdict(v)
+                if v.get('confidence', 0) < 0.5:
+                    continue
+                vtype = v.get('type', 'Unknown')
+                if isinstance(vtype, Enum):
+                    vtype = vtype.value
+                comment = (
+                    f"[rpda] {vtype} "
+                    f"(severity {v.get('severity', 0):.1f}/10, "
+                    f"confidence {v.get('confidence', 0):.2f}): "
+                    f"{v.get('description', '')}"
+                )
+                if v.get('taint_flow'):
+                    comment += f" | flow: {v['taint_flow']}"
+                if v.get('line_number', 0) > 0:
+                    comment += f" (decompiled line {v['line_number']})"
+                cat = "rpda_" + str(vtype).replace(' ', '_').replace('/', '_')
+                safe_comment = comment.replace('"', "'").replace('\\', '/').replace('\n', ' ')
+                lines.append(
+                    f'add_bookmark("{faddr}", "{cat}", "{safe_comment}")')
+                count += 1
+        lines.append("")
+        lines.append(f"print(f'rpda: {count} bookmarks added')")
+        path = Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        logger.info(f"Ghidra script saved to: {path}")
+        return str(path)
+    # =================================================================
+    # Helpers
+    # =================================================================
     def _check_radare2(self) -> bool:
         try:
-            import shutil
             if shutil.which('r2') is not None:
                 return True
             subprocess.run(['r2', '--version'],
@@ -235,15 +546,15 @@ class ReverseEngineerAnalyzer:
             try:
                 import r2pipe
                 self.r2 = r2pipe.open(self.binary_path, ['-e', 'bin.relocs.apply=true'])
-                logger.info("Conectado ao Radare2 via r2pipe")
+                logger.info("Connected to Radare2 via r2pipe")
             except ImportError:
-                logger.warning("Package 'r2pipe' not found; using r2mini")
+                logger.warning("r2pipe not installed; using internal r2mini")
                 import r2mini
                 self.r2 = r2mini.open(self.binary_path, ['-e', 'bin.relocs.apply=true'])
-                logger.info("Conenecting to r2mini (fallback)")
+                logger.info("Connected via r2mini (fallback)")
         except Exception as e:
-            logger.error(f"Error to connecting Radare2: {e}")
-            raise Exception("Error connecting to Radare2")
+            logger.error(f"Failed to connect to Radare2: {e}")
+            raise Exception("Failed to connect to Radare2")
     def _detect_available_decompilers(self) -> List[str]:
         chain = []
         try:
@@ -346,7 +657,7 @@ class ReverseEngineerAnalyzer:
                             size = int(tm.group(1))
                         layout[name] = {'size': size, 'type': type_str}
         except Exception as e:
-            logger.debug(f"Fail to get the stack layout of the {addr}: {e}")
+            logger.debug(f"Failed to get stack layout of {addr}: {e}")
         self._layout_cache[addr] = layout
         return layout
     def _analyze_sink_semantics(self, sink_name, args, code_lines, line_idx, layout, taint_info):
@@ -356,7 +667,7 @@ class ReverseEngineerAnalyzer:
         if not sem:
             return delta, notes
         if not layout:
-            notes.append("Limited semantic: stack layout unavaible semantic limited")
+            notes.append("semantics limited: stack layout unavailable")
         dst_idx = sem.get('dst_arg')
         dst_size, dst_name = None, None
         if dst_idx is not None and dst_idx < len(args):
@@ -367,7 +678,7 @@ class ReverseEngineerAnalyzer:
                 if dst_name in layout:
                     dst_size = layout[dst_name].get('size', 0) or None
                     if dst_size:
-                        notes.append(f"buffer destino '{dst_name}' tem {dst_size} bytes")
+                        notes.append(f"destination buffer '{dst_name}' has {dst_size} bytes")
         tainted_vars = taint_info.get('tainted_vars', set())
         context_nearby = ' '.join(self._get_context_window(code_lines, line_idx, window=3)).lower()
         if key in ('strcpy', 'strcat'):
@@ -383,10 +694,10 @@ class ReverseEngineerAnalyzer:
                 if dst_size:
                     if lit_len < dst_size:
                         delta -= 0.35
-                        notes.append(f"literal origin ({lit_len}B) fit on the destiny ({dst_size}B)")
+                        notes.append(f"literal origin ({lit_len}B) fits in destination ({dst_size}B)")
                     else:
                         delta += 0.25
-                        notes.append(f"literal origin ({lit_len}B) BIGGER then destiny ({dst_size}B)")
+                        notes.append(f"literal origin ({lit_len}B) BIGGER than destination ({dst_size}B)")
                 else:
                     delta -= 0.15
                     notes.append("origin is a literal string")
@@ -394,10 +705,10 @@ class ReverseEngineerAnalyzer:
                 if self._is_tainted_expression(src_expr, tainted_vars):
                     if dst_size:
                         delta += 0.1
-                        notes.append(f"origem tainted in buffer of {dst_size}B")
+                        notes.append(f"tainted origin in buffer of {dst_size}B")
                 if dst_size and any(s in context_nearby for s in ('snprintf', 'strncpy', 'strlcpy')):
                     delta -= 0.2
-                    notes.append("sanitizer found in the hood")
+                    notes.append("sanitizer found nearby")
         elif key in ('sprintf', 'snprintf', 'vsnprintf'):
             fmt_idx = sem.get('fmt_arg', 1 if key == 'sprintf' else 2)
             if fmt_idx >= len(args):
@@ -407,25 +718,25 @@ class ReverseEngineerAnalyzer:
             if not is_lit:
                 if self._has_format_specifiers_in_binary():
                     delta += 0.3
-                    notes.append(f"{key} with non literal format; binanry contain %n")
+                    notes.append(f"{key} with non-literal format; binary contains %n")
                 else:
                     delta += 0.15
-                    notes.append(f"{key} with non literal format (potential format string)")
+                    notes.append(f"{key} with non-literal format (potential format string)")
             elif '%n' in fmt_expr:
                 delta += 0.4
                 notes.append(f"{key} with '%n' literal in format (write-what-where)")
             elif not re.search(r'%[-+ #0]*[0-9.*]*[sdixpu]', fmt_expr):
                 delta -= 0.7
-                notes.append(f"{key} with the format only literal (without specifier)")
+                notes.append(f"{key} with pure literal format (no specifiers)")
             else:
                 delta -= 0.15
-                notes.append(f"{key} with the literal format and specifiers, but without %n")
+                notes.append(f"{key} with literal format and specifiers, but no %n")
             if key == 'sprintf' and dst_size:
                 delta += 0.05
-                notes.append(f"sprintf (without limit) in buffer of{dst_size}B")
+                notes.append(f"sprintf (no limit) in buffer of {dst_size}B")
             elif key in ('snprintf', 'vsnprintf'):
                 delta -= 0.1
-                notes.append(f"{key} with the size limit")
+                notes.append(f"{key} with size limit")
         elif key in ('memcpy', 'memmove'):
             len_idx = sem.get('len_arg', 2)
             len_expr = args[len_idx].strip() if len_idx < len(args) else ''
@@ -434,29 +745,29 @@ class ReverseEngineerAnalyzer:
                 n = int(len_expr)
                 if n <= dst_size:
                     delta -= 0.35
-                    notes.append(f"{key} size {n} <= destiny {dst_size}")
+                    notes.append(f"{key} size {n} <= destination {dst_size}")
                 else:
                     delta += 0.35
-                    notes.append(f"{key} size {n} > destiny {dst_size} (overflow direto)")
+                    notes.append(f"{key} size {n} > destination {dst_size} (direct overflow)")
             elif dst_size and not is_const:
                 delta += 0.15
-                notes.append(f"{key} with the variable in destiny{dst_size}B")
+                notes.append(f"{key} with variable size in {dst_size}B buffer")
                 if self._is_tainted_expression(len_expr, tainted_vars):
                     delta += 0.1
-                    notes.append(f"size of {key} is tainted")
+                    notes.append(f"{key} size is tainted")
         elif key in ('system', 'popen', 'execve'):
             cmd_idx = sem.get('cmd_arg', 0)
             cmd_expr = args[cmd_idx].strip() if cmd_idx < len(args) else ''
             is_lit = bool(re.match(r'^["\']', cmd_expr))
             if is_lit:
                 delta -= 0.4
-                notes.append(f"{key} with the literal command")
+                notes.append(f"{key} with literal command")
             else:
                 delta += 0.15
-                notes.append(f"{key} with the command non-literal")
+                notes.append(f"{key} with non-literal command")
                 if self._is_tainted_expression(cmd_expr, tainted_vars):
                     delta += 0.15
-                    notes.append(f"command {key} is tainted")
+                    notes.append(f"{key} command is tainted")
         elif key in ('open', 'fopen'):
             path_idx = sem.get('path_arg', 0)
             path_expr = args[path_idx].strip() if path_idx < len(args) else ''
@@ -472,7 +783,7 @@ class ReverseEngineerAnalyzer:
             sql_expr = args[sql_idx].strip() if sql_idx < len(args) else ''
             if not re.match(r'^["\']', sql_expr) and self._is_tainted_expression(sql_expr, tainted_vars):
                 delta += 0.2
-                notes.append("SQL tainted")
+                notes.append("SQL is tainted")
         return delta, notes
     def _compute_severity(self, vuln_type, confidence, taint_flow):
         base_impact = {
@@ -493,6 +804,7 @@ class ReverseEngineerAnalyzer:
             VulnerabilityType.MISCONFIGURATION: 4.0,
             VulnerabilityType.USE_AFTER_FREE: 7.5,
             VulnerabilityType.DOUBLE_FREE: 7.0,
+            VulnerabilityType.SHELLCODE: 8.5,
             VulnerabilityType.UNKNOWN: 3.0,
         }
         sev = base_impact.get(vuln_type, 3.0)
@@ -500,7 +812,7 @@ class ReverseEngineerAnalyzer:
             sev *= 0.5
         elif confidence < 0.7:
             sev *= 0.75
-        if taint_flow and 'NÃO sanitizado' in taint_flow:
+        if taint_flow and 'NOT sanitized' in taint_flow:
             sev += 1.5
         m = self.mitigations or {}
         if vuln_type == VulnerabilityType.BUFFER_OVERFLOW:
@@ -556,9 +868,9 @@ class ReverseEngineerAnalyzer:
                             line_number=i + 1,
                             line_content=line,
                             confidence=0.85,
-                            description=f"double-free de '{var}' (primeiro free na linha {freed[var]})",
-                            remediation="Zerar o ponteiro após free(); verificar antes de liberar novamente",
-                            context_notes=[f"primeiro free na linha {freed[var]}"],
+                            description=f"double-free of '{var}' (first free on line {freed[var]})",
+                            remediation="Null the pointer after free(); verify before freeing again",
+                            context_notes=[f"first free on line {freed[var]}"],
                         )
                         v.severity = self._compute_severity(v.type, v.confidence, None)
                         vulns.append(v)
@@ -589,9 +901,9 @@ class ReverseEngineerAnalyzer:
                         line_number=i + 1,
                         line_content=line,
                         confidence=0.75,
-                        description=f"possível use-after-free de '{var}' (free na linha {freed_line})",
-                        remediation="Zerar o ponteiro após free() e nunca usar depois",
-                        context_notes=[f"free na linha {freed_line}"],
+                        description=f"possible use-after-free of '{var}' (freed on line {freed_line})",
+                        remediation="Null the pointer after free() and never use it again",
+                        context_notes=[f"freed on line {freed_line}"],
                     )
                     v.severity = self._compute_severity(v.type, v.confidence, None)
                     vulns.append(v)
@@ -648,10 +960,10 @@ class ReverseEngineerAnalyzer:
             bin_name = harness_name[:-2]
             src = f"""// Generated by rpda — fuzzing harness
 // Target   : {fname} @ {addr}
-// Achados  : {vuln_types}
+// Findings : {vuln_types}
 //
-// Compilar:
-//   gcc -fsanitize=address,undefined -g -O1 -o {bin_name} {harness_name} <objeto>
+// Compile:
+//   gcc -fsanitize=address,undefined -g -O1 -o {bin_name} {harness_name} <object>
 // Fuzz:
 //   mkdir in out; echo seed > in/a
 //   afl-fuzz -i in -o out ./{bin_name} @@
@@ -661,7 +973,7 @@ class ReverseEngineerAnalyzer:
 extern {ret_type} {fname}({params_str});
 int main(int argc, char **argv) {{
     if (argc < 2) {{
-        fprintf(stderr, "Uso: %s <input_file>\\n", argv[0]);
+        fprintf(stderr, "Usage: %s <input_file>\\n", argv[0]);
         return 1;
     }}
     FILE *f = fopen(argv[1], "rb");
@@ -685,7 +997,7 @@ int main(int argc, char **argv) {{
                 harness_path.write_text(src, encoding='utf-8')
                 generated.append(str(harness_path))
             except Exception as e:
-                logger.warning(f"Falha ao gerar harness para {fname}: {e}")
+                logger.warning(f"Failed to generate harness for {fname}: {e}")
         return generated
     @staticmethod
     def _finding_identity(vd: dict) -> str:
@@ -738,69 +1050,69 @@ int main(int argc, char **argv) {{
     def _load_vulnerability_patterns(self) -> Dict:
         return {
             'strcpy': {'pattern': r'\bstrcpy\s*\(', 'type': VulnerabilityType.BUFFER_OVERFLOW,
-                       'description': 'Uso de strcpy pode causar buffer overflow',
-                       'remediation': 'Substituir por strncpy ou strlcpy'},
+                       'description': 'strcpy can cause buffer overflow',
+                       'remediation': 'Replace with strncpy or strlcpy'},
             'strcat': {'pattern': r'\bstrcat\s*\(', 'type': VulnerabilityType.BUFFER_OVERFLOW,
-                       'description': 'Uso de strcat pode causar buffer overflow',
-                       'remediation': 'Substituir por strlcat ou snprintf'},
+                       'description': 'strcat can cause buffer overflow',
+                       'remediation': 'Replace with strlcat or snprintf'},
             'sprintf': {'pattern': r'\bsprintf\s*\(', 'type': VulnerabilityType.FORMAT_STRING,
-                        'description': 'Uso de sprintf pode causar format string vulnerability',
-                        'remediation': 'Substituir por snprintf'},
+                        'description': 'sprintf can cause format string vulnerability',
+                        'remediation': 'Replace with snprintf'},
             'gets': {'pattern': r'\bgets\s*\(', 'type': VulnerabilityType.BUFFER_OVERFLOW,
-                     'description': 'Uso de gets é perigoso',
-                     'remediation': 'Substituir por fgets'},
+                     'description': 'gets is dangerous',
+                     'remediation': 'Replace with fgets'},
             'scanf': {'pattern': r'\bscanf\s*\([^)]*%s', 'type': VulnerabilityType.BUFFER_OVERFLOW,
-                      'description': 'Uso de scanf com %s',
-                      'remediation': 'Substituir por fscanf com limite'},
+                      'description': 'scanf with %s',
+                      'remediation': 'Replace with fscanf with size limit'},
             'memcpy': {'pattern': r'\bmemcpy\s*\(', 'type': VulnerabilityType.BUFFER_OVERFLOW,
-                       'description': 'Uso de memcpy com tamanho potencialmente não-validado',
-                       'remediation': 'Verificar dest_size >= src_size antes de copiar'},
+                       'description': 'memcpy with potentially unvalidated size',
+                       'remediation': 'Verify dest_size >= src_size before copying'},
             'alloca': {'pattern': r'\balloca\s*\(', 'type': VulnerabilityType.MEMORY_LEAK,
-                       'description': 'Uso de alloca',
-                       'remediation': 'Substituir por malloc'},
+                       'description': 'alloca usage',
+                       'remediation': 'Replace with malloc'},
             'vsnprintf': {'pattern': r'\bvsnprintf\s*\(', 'type': VulnerabilityType.FORMAT_STRING,
-                          'description': 'vsnprintf pode ser mal usado',
-                          'remediation': 'Verificar retorno'},
+                          'description': 'vsnprintf may be misused',
+                          'remediation': 'Verify return value'},
             'strncat': {'pattern': r'\bstrncat\s*\(', 'type': VulnerabilityType.BUFFER_OVERFLOW,
-                        'description': 'strncat mal usado',
-                        'remediation': 'Verificar limites'},
+                        'description': 'strncat misused',
+                        'remediation': 'Verify limits'},
             'printf_fmt': {'pattern': r'\bprintf\s*\(\s*[A-Za-z_]\w*\s*[,)]',
                            'type': VulnerabilityType.FORMAT_STRING,
-                           'description': 'printf com formato não-literal (format string)',
-                           'remediation': 'Usar printf("%s", var) em vez de printf(var)'},
+                           'description': 'printf with non-literal format (format string)',
+                           'remediation': 'Use printf("%s", var) instead of printf(var)'},
             'fprintf_fmt': {'pattern': r'\bfprintf\s*\(\s*[^,]+,\s*[A-Za-z_]\w*\s*[,)]',
                             'type': VulnerabilityType.FORMAT_STRING,
-                            'description': 'fprintf com formato não-literal',
-                            'remediation': 'Usar fprintf(stream, "%s", var)'},
+                            'description': 'fprintf with non-literal format',
+                            'remediation': 'Use fprintf(stream, "%s", var)'},
             'popen_cmd': {'pattern': r'\bpopen\s*\(', 'type': VulnerabilityType.COMMAND_INJECTION,
-                          'description': 'popen com comando potencialmente controlável',
-                          'remediation': 'Usar execve com argv separado'},
+                          'description': 'popen with potentially controlled command',
+                          'remediation': 'Use execve with separate argv'},
             'malloc': {'pattern': r'\bmalloc\s*\([^)]*[^0-9]([0-9]+)[^0-9]*\)',
                        'type': VulnerabilityType.INTEGER_OVERFLOW,
-                       'description': 'Potencial overflow em malloc',
-                       'remediation': 'Verificar tamanho'},
+                       'description': 'Potential integer overflow in malloc',
+                       'remediation': 'Verify size'},
             'open': {'pattern': r'\bopen\s*\([^)]*[^a-zA-Z0-9_][^)]*\)',
                      'type': VulnerabilityType.PATH_TRAVERSAL,
-                     'description': 'Potencial path traversal',
-                     'remediation': 'Validar caminhos'},
+                     'description': 'Potential path traversal',
+                     'remediation': 'Validate paths'},
             'system': {'pattern': r'\bsystem\s*\(', 'type': VulnerabilityType.COMMAND_INJECTION,
-                       'description': 'system pode causar command injection',
-                       'remediation': 'Usar execve'},
+                       'description': 'system can cause command injection',
+                       'remediation': 'Use execve'},
             'sqlite3_exec': {'pattern': r'\bsqlite3_exec\s*\(', 'type': VulnerabilityType.SQL_INJECTION,
-                             'description': 'Potencial SQL injection',
-                             'remediation': 'Usar prepared statements'},
+                             'description': 'Potential SQL injection',
+                             'remediation': 'Use prepared statements'},
             'password': {'pattern': r'password\s*=\s*["\'][^"\']*["\']',
                          'type': VulnerabilityType.HARD_CREDENTIALS,
-                         'description': 'Credencial hardcoded',
-                         'remediation': 'Usar variáveis de ambiente'},
+                         'description': 'Hardcoded credential',
+                         'remediation': 'Use environment variables'},
             'passwd': {'pattern': r'passwd\s*=\s*["\'][^"\']*["\']',
                        'type': VulnerabilityType.HARD_CREDENTIALS,
-                       'description': 'Credencial hardcoded',
-                       'remediation': 'Usar variáveis de ambiente'},
+                       'description': 'Hardcoded credential',
+                       'remediation': 'Use environment variables'},
             'admin': {'pattern': r'admin\s*=\s*["\'][^"\']*["\']',
                       'type': VulnerabilityType.HARD_CREDENTIALS,
-                      'description': 'Credencial hardcoded',
-                      'remediation': 'Usar variáveis de ambiente'},
+                      'description': 'Hardcoded credential',
+                      'remediation': 'Use environment variables'},
         }
     def _load_security_rules(self) -> Dict:
         return {
@@ -834,10 +1146,9 @@ int main(int argc, char **argv) {{
                 self._connect_to_radare2()
             return self.r2.cmd(command)
         except Exception as e:
-            logger.error(f"Erro em comando r2 '{command}': {e}")
+            logger.error(f"Error in r2 command '{command}': {e}")
             return ""
     def _normalize_addr(self, addr) -> Optional[str]:
-        """Normaliza qualquer endereço para hex string (0x...). None se inválido."""
         if addr is None:
             return None
         if isinstance(addr, int):
@@ -921,7 +1232,7 @@ int main(int argc, char **argv) {{
                     return code, decompiler
             return "", "none"
         except Exception as e:
-            logger.error(f"Erro decompilando {addr}: {e}")
+            logger.error(f"Error decompiling {addr}: {e}")
             return "", "error"
     def _get_decompiled_code_and_ast(self, addr: str):
         ast = self._get_decompiled_ast(addr)
@@ -939,7 +1250,7 @@ int main(int argc, char **argv) {{
                     return []
             return []
         except Exception as e:
-            logger.error(f"Erro ao obter funções: {e}")
+            logger.error(f"Error getting functions: {e}")
             return []
     def _get_function_metrics(self, addr: str) -> Dict:
         try:
@@ -1027,7 +1338,7 @@ int main(int argc, char **argv) {{
                     graph['forward'][frm_s].add(to_s)
                     graph['reverse'][to_s].add(frm_s)
         except Exception as e:
-            logger.warning(f"agCj falhou ({e}); call graph vazio")
+            logger.warning(f"agCj failed ({e}); empty call graph")
         return {'forward': dict(graph['forward']),
                 'reverse': dict(graph['reverse'])}
     def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
@@ -1072,13 +1383,13 @@ int main(int argc, char **argv) {{
         edges_count = sum(len(v) for v in self._call_graph['forward'].values())
         n_funcs = len([f for f in functions if f.get('addr')])
         if not entries:
-            logger.warning("Nenhum entry point reconhecido; assumindo tudo alcançável")
+            logger.warning("No entry point recognized; assuming all reachable")
             return {self._normalize_addr(f.get('addr')) for f in functions
                     if f.get('addr')}
         if edges_count == 0 and n_funcs > 5:
             logger.warning(
-                f"Call graph vazio ({n_funcs} funções, 0 edges); "
-                f"assumindo tudo alcançável")
+                f"Empty call graph ({n_funcs} functions, 0 edges); "
+                f"assuming all reachable")
             return {self._normalize_addr(f.get('addr')) for f in functions
                     if f.get('addr')}
         reachable = set(entries)
@@ -1091,14 +1402,17 @@ int main(int argc, char **argv) {{
                     queue.append(nxt)
         if n_funcs > 0 and len(reachable) < n_funcs * 0.2:
             logger.warning(
-                f"Cobertura baixa: {len(reachable)}/{n_funcs} "
+                f"Low coverage: {len(reachable)}/{n_funcs} "
                 f"({len(reachable)*100//max(n_funcs,1)}%). "
                 f"entries={len(entries)}, edges={edges_count}")
         logger.info(
             f"Reachability: entries={len(entries)}, "
-            f"alcançáveis={len(reachable)}/{n_funcs}, "
+            f"reachable={len(reachable)}/{n_funcs}, "
             f"edges={edges_count}")
         return reachable
+    # =================================================================
+    # Taint analysis (intraprocedural)
+    # =================================================================
     def _extract_assignments(self, code_lines):
         assignments = []
         pattern = re.compile(
@@ -1192,7 +1506,7 @@ int main(int argc, char **argv) {{
                     if m:
                         lhs = m.group(1)
                         tainted_vars.add(lhs)
-                        sources[lhs] = f"source '{src}' (linha {i+1})"
+                        sources[lhs] = f"source '{src}' (line {i+1})"
                     for var_m in re.finditer(r'\b([A-Za-z_]\w*)\b', line):
                         var = var_m.group(1)
                         if var not in ('if', 'else', 'while', 'for', 'return',
@@ -1200,7 +1514,7 @@ int main(int argc, char **argv) {{
                                        'signed', 'long', 'short', 'float', 'double'):
                             if var not in tainted_vars:
                                 tainted_vars.add(var)
-                                sources[var] = f"source '{src}' (linha {i+1})"
+                                sources[var] = f"source '{src}' (line {i+1})"
         for _ in range(max_iterations):
             changed = False
             for lhs, rhs in assignments:
@@ -1244,21 +1558,21 @@ int main(int argc, char **argv) {{
                     break
         if all_sanitized:
             new_conf = max(0.1, base_confidence - 0.25)
-            notes.append(f"taint: arg tainted sanitizado antes de '{sink_name}'")
+            notes.append(f"taint: tainted arg sanitized before '{sink_name}'")
             flow_parts = []
             for arg in tainted_args:
                 for var in tainted_vars:
                     if re.search(r'\b' + re.escape(var) + r'\b', arg):
-                        flow_parts.append(f"{sources.get(var, '?')} -> {var} -> {sink_name} (sanitizado)")
+                        flow_parts.append(f"{sources.get(var, '?')} -> {var} -> {sink_name} (sanitized)")
                         break
             return new_conf, ("; ".join(flow_parts) if flow_parts else None)
         new_conf = min(1.0, base_confidence + 0.15)
-        notes.append(f"taint: entrada externa alcança '{sink_name}' sem sanitização")
+        notes.append(f"taint: external input reaches '{sink_name}' without sanitization")
         flow_parts = []
         for arg in tainted_args:
             for var in tainted_vars:
                 if re.search(r'\b' + re.escape(var) + r'\b', arg):
-                    flow_parts.append(f"{sources.get(var, '?')} -> {var} -> {sink_name} (NÃO sanitizado)")
+                    flow_parts.append(f"{sources.get(var, '?')} -> {var} -> {sink_name} (NOT sanitized)")
                     break
         return new_conf, ("; ".join(flow_parts) if flow_parts else None)
     def _calculate_confidence(self, pattern, line, context=None):
@@ -1287,10 +1601,10 @@ int main(int argc, char **argv) {{
             ctx = ' '.join(context).lower()
             if any(kw.lower() in ctx for kw in self.security_rules['validation_keywords']):
                 base = max(0.1, base - 0.3)
-                notes.append("validação detectada nas linhas vizinhas")
+                notes.append("validation detected in nearby lines")
             if any(kw.lower() in ctx for kw in self.security_rules['taint_sources']):
                 base = min(1.0, base + 0.15)
-                notes.append("entrada externa detectada perto do sink")
+                notes.append("external input detected near sink")
         return round(base, 2), notes
     def _detect_vulnerabilities_in_code(self, function_name, code_lines, ast=None,
                                         layout=None, func_addr=None):
@@ -1317,7 +1631,7 @@ int main(int argc, char **argv) {{
                             confidence, flow = self._apply_taint_to_confidence(
                                 confidence, call_name, args, taint_info, notes)
                             if flow:
-                                notes.append(f"fluxo de dados: {flow}")
+                                notes.append(f"data flow: {flow}")
                             sink_call = (call_name, args)
                             break
                     if sink_call and sink_call[0].lower() in SINK_SEMANTICS:
@@ -1342,11 +1656,11 @@ int main(int argc, char **argv) {{
                     if re.search(pinfo['pattern'], call_name, re.IGNORECASE):
                         v = Vulnerability(
                             type=pinfo['type'], function_name=function_name,
-                            line_number=0, line_content=f"(via AST) chamada: {call_name}",
+                            line_number=0, line_content=f"(via AST) call: {call_name}",
                             confidence=0.85,
                             description=f"{pinfo['description']} (via AST)",
                             remediation=pinfo['remediation'],
-                            context_notes=["chamada extraída da AST"],
+                            context_notes=["call extracted from AST"],
                         )
                         v.severity = self._compute_severity(v.type, v.confidence, None)
                         vulnerabilities.append(v)
@@ -1356,11 +1670,11 @@ int main(int argc, char **argv) {{
                     v = Vulnerability(
                         type=VulnerabilityType.CODE_EXECUTION,
                         function_name=function_name, line_number=0,
-                        line_content=f"(via AST) chamada perigosa: {call_name}",
+                        line_content=f"(via AST) dangerous call: {call_name}",
                         confidence=0.7,
-                        description=f"Chamada perigosa a {call_name} (via AST)",
-                        remediation=f"Revisar uso de {call_name}",
-                        context_notes=["chamada perigosa extraída da AST"],
+                        description=f"Dangerous call to {call_name} (via AST)",
+                        remediation=f"Review usage of {call_name}",
+                        context_notes=["dangerous call extracted from AST"],
                     )
                     v.severity = self._compute_severity(v.type, v.confidence, None)
                     vulnerabilities.append(v)
@@ -1411,8 +1725,8 @@ int main(int argc, char **argv) {{
                     type=VulnerabilityType.CODE_EXECUTION,
                     function_name=function_name, line_number=i + 1,
                     line_content=line, confidence=confidence,
-                    description=f"Uso de função potencialmente perigosa: {call}",
-                    remediation=f"Evitar uso direto de {call}",
+                    description=f"Dangerous function usage: {call}",
+                    remediation=f"Avoid direct use of {call}",
                     context_notes=notes, taint_flow=flow,
                 )
                 v.severity = self._compute_severity(v.type, v.confidence, flow)
@@ -1426,8 +1740,8 @@ int main(int argc, char **argv) {{
                             type=VulnerabilityType.MEMORY_LEAK,
                             function_name=function_name, line_number=i + 1,
                             line_content=line, confidence=confidence,
-                            description=f"Uso de alocação: {pattern}",
-                            remediation="Verificar se a memória é liberada",
+                            description=f"Memory allocation usage: {pattern}",
+                            remediation="Verify memory is properly freed",
                         )
                         v.severity = self._compute_severity(v.type, v.confidence, None)
                         vulnerabilities.append(v)
@@ -1464,7 +1778,7 @@ int main(int argc, char **argv) {{
                 decompiler_used=decompiler_used, params=params,
             )
         except Exception as e:
-            logger.error(f"Erro analisando {func_info.get('name', '?')}: {e}")
+            logger.error(f"Error analyzing {func_info.get('name', '?')}: {e}")
             return FunctionAnalysis(
                 name=func_info.get('name', 'unknown'),
                 address=func_info.get('addr', '0x0'),
@@ -1515,7 +1829,7 @@ int main(int argc, char **argv) {{
                 if not fa.reachable:
                     v.confidence = round(max(0.05, v.confidence - 0.2), 2)
                     v.severity = round(max(0.0, v.severity - 2.0), 1)
-                    v.context_notes.append("função não alcançável a partir de entry points")
+                    v.context_notes.append("function not reachable from entry points")
             if fa.name in inter_taint:
                 for pos, info in inter_taint[fa.name].items():
                     param = info['param']
@@ -1523,14 +1837,14 @@ int main(int argc, char **argv) {{
                         if param and re.search(r'\b' + re.escape(param) + r'\b', v.line_content):
                             if not v.taint_flow:
                                 v.taint_flow = (
-                                    f"[interproc] {info['from']}(linha {info['line']}) "
-                                    f"passa '{info['arg']}' -> param '{param}' -> {v.function_name}"
+                                    f"[interproc] {info['from']}(line {info['line']}) "
+                                    f"passes '{info['arg']}' -> param '{param}' -> {v.function_name}"
                                 )
                                 v.confidence = round(min(1.0, v.confidence + 0.15), 2)
                                 v.severity = round(min(10.0, v.severity + 1.0), 1)
                                 v.context_notes.append(
-                                    f"taint interprocedural: parâmetro '{param}' recebe entrada "
-                                    f"tainted de '{info['from']}'"
+                                    f"interprocedural taint: param '{param}' receives tainted "
+                                    f"input from '{info['from']}'"
                                 )
             for v in fa.vulnerabilities:
                 if v.confidence < 0.6 and v.severity < 5.0:
@@ -1544,17 +1858,17 @@ int main(int argc, char **argv) {{
                 n_dec, dec_names = self._cross_decompiler_agreement(fa.address, sink_name)
                 if n_dec >= 2:
                     v.context_notes.append(
-                        f"cross-decompiler: '{sink_name}' visto em {', '.join(dec_names)}"
+                        f"cross-decompiler: '{sink_name}' seen in {', '.join(dec_names)}"
                     )
                 elif n_dec == 1:
                     v.confidence = round(max(0.05, v.confidence - 0.1), 2)
                     v.severity = round(max(0.0, v.severity - 0.5), 1)
                     v.context_notes.append(
-                        f"cross-decompiler: '{sink_name}' visto apenas em {dec_names[0]}"
+                        f"cross-decompiler: '{sink_name}' seen only in {dec_names[0]}"
                     )
                 else:
                     v.context_notes.append(
-                        f"cross-decompiler: '{sink_name}' não confirmado em outros decompiladores"
+                        f"cross-decompiler: '{sink_name}' not confirmed in other decompilers"
                     )
     def _scan_interesting_strings(self) -> List[Dict]:
         findings = []
@@ -1566,12 +1880,12 @@ int main(int argc, char **argv) {{
         if not isinstance(strings, list):
             return findings
         patterns = {
-            'shell': (r'(/bin/(sh|bash|dash)|bash -c|sh -c)', 'Referência a shell'),
-            'sqlish': (r'\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\s+', 'String SQL'),
-            'creds': (r'(?i)(password|passwd|secret|api[_-]?key|token)\s*[=:]', 'Possível credencial'),
-            'format': (r'%[0-9]*[nsx]', 'Format specifier perigoso'),
-            'paths': (r'(/etc/(passwd|shadow)|/tmp/|\.\./)', 'Caminho sensível'),
-            'debug': (r'(?i)(debug|internal error|assert)', 'Marcador de debug'),
+            'shell': (r'(/bin/(sh|bash|dash)|bash -c|sh -c)', 'Shell reference'),
+            'sqlish': (r'\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\s+', 'SQL string'),
+            'creds': (r'(?i)(password|passwd|secret|api[_-]?key|token)\s*[=:]', 'Possible credential'),
+            'format': (r'%[0-9]*[nsx]', 'Dangerous format specifier'),
+            'paths': (r'(/etc/(passwd|shadow)|/tmp/|\.\./)', 'Sensitive path'),
+            'debug': (r'(?i)(debug|internal error|assert)', 'Debug marker'),
         }
         for s in strings:
             if not isinstance(s, dict):
@@ -1602,6 +1916,9 @@ int main(int argc, char **argv) {{
                     })
                     break
         return findings
+    # =================================================================
+    # Entropy / section inspection
+    # =================================================================
     def _compute_entropy(self, data: bytes) -> float:
         if not data:
             return 0.0
@@ -1670,6 +1987,9 @@ int main(int argc, char **argv) {{
             return addrs
         except Exception:
             return []
+    # =================================================================
+    # Packing detection
+    # =================================================================
     def _detect_packing(self) -> Dict:
         result = {
             'is_packed': False,
@@ -1692,7 +2012,6 @@ int main(int argc, char **argv) {{
             'petite':     r'(?i)petite',
         }
         ep = self._get_entrypoint()
-        high_entropy = []
         for sec in sections:
             if not isinstance(sec, dict):
                 continue
@@ -1717,7 +2036,6 @@ int main(int argc, char **argv) {{
                 if not result['packer_name']:
                     result['packer_name'] = 'unknown (W+X section)'
             if ent is not None and ent > 7.2 and name.lower() not in ('.rodata', '.rdata', '.data'):
-                high_entropy.append({'name': name, 'entropy': ent})
                 result['is_packed'] = True
                 if not result['packer_name']:
                     result['packer_name'] = 'unknown (high-entropy section)'
@@ -1732,6 +2050,9 @@ int main(int argc, char **argv) {{
                 if ent is not None and ent > 7.2 and 'text' not in name.lower():
                     result['entrypoint_anomaly'] = True
         return result
+    # =================================================================
+    # Crypto detection
+    # =================================================================
     def _detect_crypto_constants(self) -> List[Dict]:
         found: List[Dict] = []
         seen = set()
@@ -1766,6 +2087,9 @@ int main(int argc, char **argv) {{
                             'pattern': needle[:30],
                         })
         return found
+    # =================================================================
+    # IOC extraction
+    # =================================================================
     def _extract_iocs(self) -> Dict:
         iocs = {
             'ips': [], 'urls': [], 'domains': [], 'emails': [],
@@ -1917,6 +2241,9 @@ int main(int argc, char **argv) {{
                 anomalies.append({'type': 'writable_executable',
                                   'section': name, 'perm': perm})
         return anomalies
+    # =================================================================
+    # API cross-reference helper (for persistence/anti-debug/injection)
+    # =================================================================
     def _check_api_referenced_by(self, api_name: str) -> Dict:
         result = {'imported': False, 'called_in': [], 'reachable_calls': []}
         try:
@@ -1995,10 +2322,14 @@ int main(int argc, char **argv) {{
         if refs:
             return 'medium'
         return 'low'
+    # =================================================================
+    # Threat classification
+    # =================================================================
     def _classify_threat(self, analysis_results: Dict) -> ThreatReport:
         packing = self._detect_packing()
         crypto = self._detect_crypto_constants()
         iocs = self._extract_iocs()
+        shellcode = self._scan_shellcode()
         imports_raw = analysis_results.get('import_export', {}).get('imports', [])
         imports_str = ' '.join(imports_raw).lower() if imports_raw else ''
         try:
@@ -2006,9 +2337,6 @@ int main(int argc, char **argv) {{
             strings_data = json.loads(raw) if raw else []
         except Exception:
             strings_data = []
-        all_strings = ' '.join(
-            s.get('string', '') for s in strings_data
-            if isinstance(s, dict)).lower()
         persistence, anti_debug, injection = [], [], []
         for pat, desc, tid in PERSISTENCE_PATTERNS:
             matches = self._find_string_matches(strings_data, pat)
@@ -2075,7 +2403,7 @@ int main(int argc, char **argv) {{
             reasons.append(f"packed: {packing.get('packer_name', 'unknown')}")
         if packing.get('entrypoint_anomaly'):
             score += 20
-            reasons.append("entry point em seção anômala")
+            reasons.append("entry point in anomalous section")
         if crypto:
             score += min(10, len(crypto) * 5)
             reasons.append(f"crypto: {', '.join(c['algo'] for c in crypto)}")
@@ -2098,23 +2426,32 @@ int main(int argc, char **argv) {{
             score += min(35, _weight(persistence))
             reasons.append(
                 f"persistence: {len(persistence)} "
-                f"(alta: {sum(1 for p in persistence if p['confidence']=='high')})")
+                f"(high: {sum(1 for p in persistence if p['confidence']=='high')})")
             for p in persistence:
                 mitre.add(p['mitre'])
         if anti_debug:
             score += min(30, _weight(anti_debug))
             reasons.append(
                 f"anti-debug/VM: {len(anti_debug)} "
-                f"(alta: {sum(1 for a in anti_debug if a['confidence']=='high')})")
+                f"(high: {sum(1 for a in anti_debug if a['confidence']=='high')})")
             for a in anti_debug:
                 mitre.add(a['mitre'])
         if injection:
             score += min(35, _weight(injection))
             reasons.append(
                 f"injection: {', '.join(i['api'] for i in injection)} "
-                f"(alta: {sum(1 for i in injection if i['confidence']=='high')})")
+                f"(high: {sum(1 for i in injection if i['confidence']=='high')})")
             for i in injection:
                 mitre.add(i['mitre'])
+        # Shellcode adds a lot: this is a strong signal even without network
+        if shellcode:
+            high_sc = sum(1 for s in shellcode if s.get('confidence') == 'high')
+            score += min(40, len(shellcode) * 8 + high_sc * 5)
+            reasons.append(
+                f"shellcode patterns: {len(shellcode)} "
+                f"(high: {high_sc})")
+            for s in shellcode:
+                mitre.add(s.get('mitre', 'T1027'))
         if any(x in imports_str for x in ('createfile', 'writefile', 'fopen', 'fwrite')):
             score += 3
         if any(x in imports_str for x in ('socket', 'connect', 'send', 'recv',
@@ -2124,17 +2461,17 @@ int main(int argc, char **argv) {{
                 score += 5
         if crypto and (n_urls > 0 or n_ips > 0):
             score += 15
-            reasons.append("crypto + rede: possível C2")
+            reasons.append("crypto + network: possible C2")
         if overlay > 0:
             score += 10 if overlay > 1024 else 0
             reasons.append(f"overlay: {overlay} bytes")
         if anomalies:
             score += min(15, len(anomalies) * 5)
-            reasons.append(f"seções anômalas: {len(anomalies)}")
+            reasons.append(f"anomalous sections: {len(anomalies)}")
         m = self.mitigations or {}
         if not m.get('pie') and not m.get('canary') and not m.get('nx'):
             score += 5
-            reasons.append("sem mitigações modernas")
+            reasons.append("no modern mitigations")
         normal_apis = ['printf', 'malloc', 'free', 'read', 'write', 'exit',
                        'strlen', 'memcpy', 'fopen', 'fwrite']
         n_normal = sum(1 for x in normal_apis if x in imports_str)
@@ -2149,7 +2486,7 @@ int main(int argc, char **argv) {{
         else:
             verdict = 'NORMAL'
         if (packing.get('is_packed') and score < 41
-                and not (persistence or injection or anti_debug)):
+                and not (persistence or injection or anti_debug or shellcode)):
             verdict = 'PACKED_PROGRAM'
         return ThreatReport(
             verdict=verdict,
@@ -2165,9 +2502,13 @@ int main(int argc, char **argv) {{
             persistence_indicators=persistence,
             anti_debug_indicators=anti_debug,
             injection_indicators=injection,
+            shellcode_indicators=shellcode,
             mitre_techniques=sorted(mitre),
             notes=[],
         )
+    # =================================================================
+    # YARA rule generation
+    # =================================================================
     def _generate_yara_rule(self, analysis_results: Dict,
                             name: Optional[str] = None) -> str:
         threat = analysis_results.get('threat_analysis') or {}
@@ -2246,15 +2587,21 @@ int main(int argc, char **argv) {{
                     f'        $crypto_{idx} = {{ {pat} }}')
                 idx += 1
                 crypto_group_used = True
+        for sc in (threat.get('shellcode_indicators') or [])[:4]:
+            hexstr = sc.get('hex') or ''
+            if hexstr and len(hexstr) >= 4:
+                strings_block.append(
+                    f'        $shellcode_{idx} = {{ {hexstr} }}')
+                idx += 1
         if idx == 0:
             header = [
                 f'rule {name}',
                 '{',
             ] + meta_lines + [
                 '',
-                '    // Sem strings IOCs únicas o suficiente.',
-                '    // Sugestão: complementar manualmente com hex patterns',
-                '    // extraídos do .text via `r2 -c "/x ..."`',
+                '    // No sufficiently unique IOC strings found.',
+                '    // Suggestion: add hex patterns extracted from .text',
+                '    // via `r2 -c "/x ..."` manually.',
                 '    condition:',
                 '        false',
                 '}',
@@ -2288,22 +2635,25 @@ int main(int argc, char **argv) {{
             '}',
         ]
         return '\n'.join(rule_lines) + '\n'
+    # =================================================================
+    # Full analysis pipeline
+    # =================================================================
     def run_full_analysis(self) -> Dict:
-        logger.info("Iniciando análise completa...")
+        logger.info("Starting full analysis...")
         start_time = time.time()
         try:
             binary_info = self._get_binary_info()
             functions = self._get_functions()
             if not functions:
-                logger.warning("Nenhuma função encontrada")
-                return {'error': 'Nenhuma função encontrada'}
+                logger.warning("No functions found")
+                return {'error': 'No functions found'}
             self._call_graph = self._build_call_graph()
             n_edges = sum(len(v) for v in self._call_graph['forward'].values())
-            logger.info(f"Grafo de chamadas: {n_edges} arestas")
+            logger.info(f"Call graph: {n_edges} edges")
             self._reachable = self._compute_reachability(functions)
-            logger.info(f"Funções alcançáveis: {len(self._reachable)}")
+            logger.info(f"Reachable functions: {len(self._reachable)}")
             functions = functions[:self.max_functions]
-            logger.info(f"Analisando {len(functions)} funções...")
+            logger.info(f"Analyzing {len(functions)} functions...")
             analyzed_functions = []
             for i, func in enumerate(functions):
                 try:
@@ -2311,16 +2661,16 @@ int main(int argc, char **argv) {{
                         logger.info(f"[pass1] {i+1}/{len(functions)}: {func.get('name', '?')}")
                     analyzed_functions.append(self._analyze_function(func))
                 except Exception as e:
-                    logger.error(f"Erro analisando {i}: {e}")
+                    logger.error(f"Error analyzing {i}: {e}")
                     continue
-            logger.info("[pass2] propagando taint interprocedural (1 nível)...")
+            logger.info("[pass2] propagating interprocedural taint (1 level)...")
             inter_taint = self._propagate_taint_interprocedural(analyzed_functions)
-            logger.info(f"[pass2] {len(inter_taint)} funções com params tainted")
+            logger.info(f"[pass2] {len(inter_taint)} functions with tainted params")
             logger.info("[pass3] re-scoring (cross-decompiler + reachability)...")
             self._rescore_with_context(analyzed_functions, inter_taint)
-            logger.info("Escaneando strings interessantes...")
+            logger.info("Scanning interesting strings...")
             interesting_strings = self._scan_interesting_strings()
-            logger.info(f"Strings interessantes: {len(interesting_strings)}")
+            logger.info(f"Interesting strings: {len(interesting_strings)}")
             import_export_info = self._get_imports_and_exports()
             total_vulns = sum(len(f.vulnerabilities) for f in analyzed_functions)
             total_funcs = len(analyzed_functions)
@@ -2347,27 +2697,28 @@ int main(int argc, char **argv) {{
                 },
                 'timestamp': time.strftime('%Y-%m-%d %H:%M:%S')
             }
-            logger.info(f"Concluído em {analysis_results['statistics']['analysis_time_seconds']:.2f}s")
-            logger.info(f"Funções: {total_funcs} | Vulnerabilidades: {total_vulns}")
-            logger.info(f"Funções complexas: {len(complex_funcs)} | Vulneráveis: {len(vuln_funcs)}")
+            logger.info(
+                f"Done in {analysis_results['statistics']['analysis_time_seconds']:.2f}s")
+            logger.info(f"Functions: {total_funcs} | Vulnerabilities: {total_vulns}")
+            logger.info(f"Complex functions: {len(complex_funcs)} | Vulnerable: {len(vuln_funcs)}")
             if unreachable_vulns:
-                logger.info(f"Achados em funções não alcançáveis: {unreachable_vulns}")
+                logger.info(f"Findings in unreachable functions: {unreachable_vulns}")
             if getattr(self, 'enable_threat_classification', True):
-                logger.info("Classificando ameaça (packing/crypto/IOC)...")
+                logger.info("Classifying threat (packing/crypto/IOC/shellcode)...")
                 try:
                     threat = self._classify_threat(analysis_results)
                     analysis_results['threat_analysis'] = asdict(threat)
                     logger.info(
-                        f"Veredito: {threat.verdict} "
+                        f"Verdict: {threat.verdict} "
                         f"(score {threat.score:.1f}/100) — "
-                        f"{'; '.join(threat.reasons[:3]) if threat.reasons else 'sem sinais'}"
+                        f"{'; '.join(threat.reasons[:3]) if threat.reasons else 'no signals'}"
                     )
                 except Exception as e:
-                    logger.warning(f"Falha na classificação de ameaça: {e}")
+                    logger.warning(f"Threat classification failed: {e}")
                     analysis_results['threat_analysis'] = None
             return analysis_results
         except Exception as e:
-            logger.error(f"Erro na análise: {e}")
+            logger.error(f"Analysis error: {e}")
             return {'error': str(e)}
     def _get_imports_and_exports(self) -> Dict:
         try:
@@ -2378,7 +2729,7 @@ int main(int argc, char **argv) {{
                 'exports': exports.split('\n') if exports else []
             }
         except Exception as e:
-            logger.error(f"Erro imports/exports: {e}")
+            logger.error(f"Imports/exports error: {e}")
             return {'imports': [], 'exports': []}
     def _get_binary_info(self) -> Dict:
         try:
@@ -2391,6 +2742,9 @@ int main(int argc, char **argv) {{
             }
         except Exception as e:
             return {'error': str(e)}
+    # =================================================================
+    # Resume (top findings) file
+    # =================================================================
     def generate_resume_file(self, analysis_results: Dict, filename: str = "resume.txt") -> str:
         min_conf = self.resume_min_confidence
         max_findings = self.resume_max_findings
@@ -2407,33 +2761,33 @@ int main(int argc, char **argv) {{
         strings = analysis_results.get('interesting_strings', [])
         lines = []
         lines.append("=" * 80)
-        lines.append("RESUME — PRINCIPAIS ACHADOS")
+        lines.append("RESUME — TOP FINDINGS")
         lines.append("=" * 80)
         bin_info = analysis_results.get('binary_info', {})
-        lines.append(f"Binário   : {bin_info.get('name', '?')}")
-        lines.append(f"Caminho   : {bin_info.get('path', '?')}")
+        lines.append(f"Binary    : {bin_info.get('name', '?')}")
+        lines.append(f"Path      : {bin_info.get('path', '?')}")
         lines.append(f"Timestamp : {analysis_results.get('timestamp', '?')}")
         lines.append(
-            f"Mitigações: PIE={'yes' if mitigations.get('pie') else 'no'}  "
+            f"Mitigations: PIE={'yes' if mitigations.get('pie') else 'no'}  "
             f"NX={'yes' if mitigations.get('nx') else 'no'}  "
             f"Canary={'yes' if mitigations.get('canary') else 'no'}  "
             f"RELRO={mitigations.get('relro', 'unknown')}  "
             f"Fortify={'yes' if mitigations.get('fortify') else 'no'}")
-        lines.append(f"Filtro    : confiança > {min_conf}")
-        lines.append(f"Exibindo  : {len(top)} de {len(all_findings)} achados (por severidade)")
+        lines.append(f"Filter     : confidence > {min_conf}")
+        lines.append(f"Showing    : {len(top)} of {len(all_findings)} qualifying findings (by severity)")
         stats = analysis_results.get('statistics', {})
         if stats.get('unreachable_findings'):
-            lines.append(f"Aviso     : {stats['unreachable_findings']} achado(s) em funções não alcançáveis")
+            lines.append(f"Warning    : {stats['unreachable_findings']} finding(s) in unreachable functions")
         lines.append("")
         threat = analysis_results.get('threat_analysis') or {}
         if threat:
             lines.append("=" * 80)
-            lines.append("CLASSIFICAÇÃO DE AMEAÇA")
+            lines.append("THREAT CLASSIFICATION")
             lines.append("=" * 80)
-            lines.append(f"Veredito : {threat.get('verdict', 'UNKNOWN')} "
+            lines.append(f"Verdict  : {threat.get('verdict', 'UNKNOWN')} "
                          f"(score {threat.get('score', 0):.1f}/100)")
             if threat.get('reasons'):
-                lines.append("Motivos  :")
+                lines.append("Reasons  :")
                 for r in threat['reasons'][:10]:
                     lines.append(f"  - {r}")
             if threat.get('mitre_techniques'):
@@ -2453,7 +2807,7 @@ int main(int argc, char **argv) {{
                 for u in iocs['ips'][:5]:
                     lines.append(f"  - {u['value']}")
             if iocs.get('domains'):
-                lines.append(f"Domínios : {len(iocs['domains'])}")
+                lines.append(f"Domains  : {len(iocs['domains'])}")
                 for u in iocs['domains'][:5]:
                     lines.append(f"  - {u['value']}")
             if iocs.get('mutexes'):
@@ -2461,7 +2815,7 @@ int main(int argc, char **argv) {{
                 for u in iocs['mutexes'][:5]:
                     lines.append(f"  - {u['value']}")
             if threat.get('persistence_indicators'):
-                lines.append("Persistência:")
+                lines.append("Persistence:")
                 for p in threat['persistence_indicators'][:5]:
                     conf = p.get('confidence', '?')
                     lines.append(f"  - {p['indicator']} ({p['mitre']}, {conf})")
@@ -2475,27 +2829,34 @@ int main(int argc, char **argv) {{
                 for i in threat['injection_indicators'][:5]:
                     conf = i.get('confidence', '?')
                     lines.append(f"  - {i['api']} ({i['mitre']}, {conf})")
+            if threat.get('shellcode_indicators'):
+                lines.append("Shellcode:")
+                for s in threat['shellcode_indicators'][:5]:
+                    conf = s.get('confidence', '?')
+                    lines.append(
+                        f"  - {s.get('pattern', '?')} at {s.get('addr', '?')} "
+                        f"({s.get('section', '?')}, entropy {s.get('entropy', 0)}, {conf})")
             if threat.get('overlay_size', 0) > 0:
                 lines.append(f"Overlay  : {threat['overlay_size']} bytes")
             if threat.get('entrypoint_anomaly'):
-                lines.append("Entry    : ANOMALIA DETECTADA")
+                lines.append("Entry    : ANOMALY DETECTED")
             if threat.get('anomalous_sections'):
-                lines.append(f"Seções   : {len(threat['anomalous_sections'])} anômalas")
+                lines.append(f"Sections : {len(threat['anomalous_sections'])} anomalous")
             lines.append("")
         if strings:
             lines.append("=" * 80)
-            lines.append("STRINGS INTERESSANTES (sinais, não vulnerabilidades)")
+            lines.append("INTERESTING STRINGS (signals, not vulnerabilities)")
             lines.append("-" * 80)
             for s in strings[:15]:
                 lines.append(f"  [{s['kind']:8s}] {s['vaddr']}  {s['description']}")
-                lines.append(f"            texto: {s['string'][:100]}")
+                lines.append(f"            text: {s['string'][:100]}")
                 if s['referenced_by']:
-                    lines.append(f"            refs : {', '.join(s['referenced_by'])}")
+                    lines.append(f"            refs: {', '.join(s['referenced_by'])}")
             if len(strings) > 15:
-                lines.append(f"  ... (+{len(strings) - 15} outras)")
+                lines.append(f"  ... (+{len(strings) - 15} more)")
             lines.append("")
         if top:
-            lines.append("ÍNDICE:")
+            lines.append("INDEX:")
             for idx, v in enumerate(top, 1):
                 fr = func_by_name.get(v.function_name)
                 reach_mark = "" if (fr is None or fr.reachable) else " [UNREACHABLE]"
@@ -2510,34 +2871,34 @@ int main(int argc, char **argv) {{
             func = func_by_name.get(v.function_name)
             lines.append(f"[{idx}] {v.type.value}")
             lines.append("-" * 80)
-            lines.append(f"Função      : {v.function_name}")
+            lines.append(f"Function     : {v.function_name}")
             if func:
-                lines.append(f"Endereço    : {func.address}")
-                lines.append(f"Complexidade: {func.complexity}  |  Basic blocks: {func.basic_blocks}")
-                lines.append(f"Decompilador: {func.decompiler_used}")
-                lines.append(f"Alcançável  : {'sim' if func.reachable else 'NÃO'}")
-            lines.append(f"Severidade  : {v.severity:.1f}/10")
-            lines.append(f"Confiança   : {v.confidence:.2f}")
-            lines.append(f"Linha       : {v.line_number}")
-            lines.append(f"Trecho      : {v.line_content}")
-            lines.append(f"Descrição   : {v.description}")
-            lines.append(f"Remediação  : {v.remediation}")
+                lines.append(f"Address      : {func.address}")
+                lines.append(f"Complexity   : {func.complexity}  |  Basic blocks: {func.basic_blocks}")
+                lines.append(f"Decompiler   : {func.decompiler_used}")
+                lines.append(f"Reachable    : {'yes' if func.reachable else 'NO'}")
+            lines.append(f"Severity     : {v.severity:.1f}/10")
+            lines.append(f"Confidence   : {v.confidence:.2f}")
+            lines.append(f"Line         : {v.line_number}")
+            lines.append(f"Snippet      : {v.line_content}")
+            lines.append(f"Description  : {v.description}")
+            lines.append(f"Remediation  : {v.remediation}")
             if v.taint_flow:
-                lines.append(f"Fluxo       : {v.taint_flow}")
+                lines.append(f"Flow         : {v.taint_flow}")
             if v.context_notes:
-                lines.append(f"Contexto    : {'; '.join(v.context_notes)}")
+                lines.append(f"Context      : {'; '.join(v.context_notes)}")
             lines.append("")
             if func is None or func.name in shown_functions:
                 if func is None:
-                    lines.append("(sem pseudocódigo)")
+                    lines.append("(no pseudocode)")
                 else:
-                    lines.append(f"(pseudocódigo de '{func.name}' já exibido)")
+                    lines.append(f"(pseudocode for '{func.name}' already shown above)")
                 lines.append("")
                 continue
             shown_functions.add(func.name)
             code = func.code_lines
             if not code:
-                lines.append("(pseudocódigo vazio)")
+                lines.append("(empty pseudocode)")
                 lines.append("")
                 continue
             if len(code) > max_code:
@@ -2546,45 +2907,45 @@ int main(int argc, char **argv) {{
                     half = max_code // 2
                     start = max(0, center - half)
                     end = min(len(code), start + max_code)
-                    lines.append(f"--- Pseudocódigo (linhas {start+1}-{end} de {len(code)}) ---")
+                    lines.append(f"--- Pseudocode (lines {start+1}-{end} of {len(code)}) ---")
                     window = list(enumerate(code[start:end], start=start + 1))
                 else:
-                    lines.append(f"--- Pseudocódigo (primeiras {max_code} de {len(code)}) ---")
+                    lines.append(f"--- Pseudocode (first {max_code} of {len(code)} lines) ---")
                     window = list(enumerate(code[:max_code], start=1))
             else:
-                lines.append(f"--- Pseudocódigo completo ({len(code)} linhas) ---")
+                lines.append(f"--- Full pseudocode ({len(code)} lines) ---")
                 window = list(enumerate(code, start=1))
             for line_no, ln in window:
                 marker = " >> " if line_no == v.line_number else "    "
                 lines.append(f"{marker}{line_no:4d}: {ln}")
             lines.append("")
         lines.append("=" * 80)
-        lines.append("FIM DO RESUME")
+        lines.append("END OF RESUME")
         lines.append("=" * 80)
         resume_path = self.output_dir / filename
         with open(resume_path, 'w', encoding='utf-8') as f:
             f.write("\n".join(lines))
-        logger.info(f"Resume salvo em: {resume_path}")
+        logger.info(f"Resume saved to: {resume_path}")
         return str(resume_path)
     def generate_detailed_report(self, analysis_results: Dict) -> str:
         r = []
         r.append("=" * 80)
-        r.append("ANÁLISE REVERSE ENGINEERING DETALHADA")
+        r.append("DETAILED REVERSE ENGINEERING ANALYSIS")
         r.append("=" * 80)
         r.append("")
         bi = analysis_results.get('binary_info', {})
-        r.append("INFORMAÇÕES DO BINÁRIO:")
-        r.append(f"  Nome: {bi.get('name', '?')}")
-        r.append(f"  Caminho: {bi.get('path', '?')}")
-        r.append(f"  Arquitetura: {bi.get('architecture', '?')}")
+        r.append("BINARY INFO:")
+        r.append(f"  Name: {bi.get('name', '?')}")
+        r.append(f"  Path: {bi.get('path', '?')}")
+        r.append(f"  Architecture: {bi.get('architecture', '?')}")
         m = analysis_results.get('mitigations') or self.mitigations or {}
-        r.append("  Mitigações:")
+        r.append("  Mitigations:")
         r.append(f"    PIE={m.get('pie')}  NX={m.get('nx')}  Canary={m.get('canary')}  "
                  f"RELRO={m.get('relro')}  Fortify={m.get('fortify')}")
         threat = analysis_results.get('threat_analysis') or {}
         if threat:
-            r.append("CLASSIFICAÇÃO DE AMEAÇA:")
-            r.append(f"  Veredito: {threat.get('verdict', '?')} "
+            r.append("THREAT CLASSIFICATION:")
+            r.append(f"  Verdict: {threat.get('verdict', '?')} "
                      f"(score {threat.get('score', 0):.1f}/100)")
             r.append(f"  Packed: {threat.get('is_packed')} "
                      f"({threat.get('packer_name') or 'n/a'})")
@@ -2594,7 +2955,7 @@ int main(int argc, char **argv) {{
                 r.append("  Crypto: " + ", ".join(
                     c['algo'] for c in threat['crypto_detected']))
             if threat.get('reasons'):
-                r.append("  Motivos:")
+                r.append("  Reasons:")
                 for rr in threat['reasons'][:15]:
                     r.append(f"    - {rr}")
             iocs = threat.get('iocs', {}) or {}
@@ -2603,42 +2964,43 @@ int main(int argc, char **argv) {{
             if iocs.get('hashes'):
                 total_iocs += sum(len(v) for v in iocs['hashes'].values())
             if total_iocs:
-                r.append(f"  IOCs totais: {total_iocs}")
+                r.append(f"  Total IOCs: {total_iocs}")
+            if threat.get('shellcode_indicators'):
+                r.append(f"  Shellcode patterns: {len(threat['shellcode_indicators'])}")
             r.append("")
-        r.append("")
         st = analysis_results.get('statistics', {})
-        r.append("ESTATÍSTICAS:")
-        r.append(f"  Funções analisadas: {st.get('total_functions', 0)}")
-        r.append(f"  Vulnerabilidades: {st.get('total_vulnerabilities', 0)}")
-        r.append(f"  Em funções não alcançáveis: {st.get('unreachable_findings', 0)}")
-        r.append(f"  Strings interessantes: {st.get('interesting_strings', 0)}")
-        r.append(f"  Tempo: {st.get('analysis_time_seconds', 0):.2f}s")
+        r.append("STATISTICS:")
+        r.append(f"  Functions analyzed: {st.get('total_functions', 0)}")
+        r.append(f"  Vulnerabilities: {st.get('total_vulnerabilities', 0)}")
+        r.append(f"  In unreachable functions: {st.get('unreachable_findings', 0)}")
+        r.append(f"  Interesting strings: {st.get('interesting_strings', 0)}")
+        r.append(f"  Time: {st.get('analysis_time_seconds', 0):.2f}s")
         r.append("")
         funcs = analysis_results.get('functions', [])
         vuln_funcs = [f for f in funcs if f.vulnerabilities]
         if vuln_funcs:
-            r.append("FUNÇÕES COM VULNERABILIDADES:")
+            r.append("FUNCTIONS WITH VULNERABILITIES:")
             r.append("-" * 60)
             vuln_funcs.sort(key=lambda f: max((v.severity for v in f.vulnerabilities), default=0),
                             reverse=True)
             for i, f in enumerate(vuln_funcs, 1):
                 r.append(f"{i}. {f.name} @ {f.address}  (CC={f.complexity}, BB={f.basic_blocks}, "
                          f"reachable={'yes' if f.reachable else 'NO'})")
-                r.append(f"   Decompilador: {f.decompiler_used}")
+                r.append(f"   Decompiler: {f.decompiler_used}")
                 for j, v in enumerate(sorted(f.vulnerabilities, key=lambda v: v.severity, reverse=True), 1):
                     r.append(f"   {j}. [{v.severity:.1f}] {v.type.value} (conf {v.confidence:.2f})")
-                    r.append(f"      Linha {v.line_number}: {v.line_content}")
+                    r.append(f"      Line {v.line_number}: {v.line_content}")
                     if v.taint_flow:
-                        r.append(f"      Fluxo: {v.taint_flow}")
+                        r.append(f"      Flow: {v.taint_flow}")
                     if v.context_notes:
-                        r.append(f"      Notas: {'; '.join(v.context_notes)}")
+                        r.append(f"      Notes: {'; '.join(v.context_notes)}")
                 r.append("")
         else:
-            r.append("Nenhuma vulnerabilidade encontrada.")
+            r.append("No vulnerabilities found.")
             r.append("")
         strings = analysis_results.get('interesting_strings', [])
         if strings:
-            r.append("STRINGS INTERESSANTES:")
+            r.append("INTERESTING STRINGS:")
             r.append("-" * 60)
             for s in strings[:30]:
                 r.append(f"  [{s['kind']:8s}] {s['vaddr']}  {s['string'][:80]}")
@@ -2646,7 +3008,7 @@ int main(int argc, char **argv) {{
                     r.append(f"            refs: {', '.join(s['referenced_by'])}")
             r.append("")
         r.append("=" * 80)
-        r.append("FIM DO RELATÓRIO")
+        r.append("END OF REPORT")
         r.append("=" * 80)
         return "\n".join(r)
     @staticmethod
@@ -2670,137 +3032,421 @@ int main(int argc, char **argv) {{
             with open(fp, 'w', encoding='utf-8') as f:
                 f.write(self.generate_detailed_report(analysis_results))
             return str(fp)
+# =====================================================================
+# Batch mode — analyze a directory of samples and produce a consolidated report
+# =====================================================================
+def run_batch_mode(directory: str, output_dir: str,
+                   rules_dir: Optional[str] = None,
+                   max_workers: int = 1) -> Dict:
+    """Analyze every regular file in `directory` and produce a consolidated
+    summary. Files are processed sequentially (max_workers currently unused
+    but reserved for future parallelism; r2pipe is not thread-safe)."""
+    samples_dir = Path(directory)
+    if not samples_dir.is_dir():
+        logger.error(f"Batch mode: not a directory: {directory}")
+        return {'error': f'not a directory: {directory}'}
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    samples = [p for p in sorted(samples_dir.iterdir())
+               if p.is_file() and not p.is_symlink()]
+    if not samples:
+        logger.warning(f"Batch mode: no files in {directory}")
+        return {'error': 'no files'}
+    logger.info(f"Batch mode: {len(samples)} sample(s) in {directory}")
+    results: List[Dict] = []
+    errors: List[Dict] = []
+    for idx, sample in enumerate(samples, 1):
+        logger.info(f"[batch {idx}/{len(samples)}] {sample.name}")
+        sample_out = out_root / sample.name
+        sample_out.mkdir(parents=True, exist_ok=True)
+        try:
+            analyzer = ReverseEngineerAnalyzer(
+                str(sample), output_dir=str(sample_out), rules_dir=rules_dir)
+            res = analyzer.run_full_analysis()
+            if 'error' in res:
+                errors.append({'sample': sample.name, 'error': res['error']})
+                continue
+            analyzer.save_analysis_results(res, 'json')
+            analyzer.save_analysis_results(res, 'txt')
+            analyzer.generate_resume_file(res)
+            threat = res.get('threat_analysis') or {}
+            iocs = threat.get('iocs', {}) or {}
+            mitre = threat.get('mitre_techniques', []) or []
+            results.append({
+                'sample': sample.name,
+                'path': str(sample),
+                'verdict': threat.get('verdict', 'UNKNOWN'),
+                'score': threat.get('score', 0.0),
+                'is_packed': threat.get('is_packed', False),
+                'packer': threat.get('packer_name'),
+                'mitre': mitre,
+                'num_iocs': (
+                    len(iocs.get('urls', [])) + len(iocs.get('ips', []))
+                    + len(iocs.get('domains', [])) + len(iocs.get('mutexes', []))
+                ),
+                'total_vulns': res.get('statistics', {}).get('total_vulnerabilities', 0),
+                'vulnerable_functions': res.get('statistics', {}).get('vulnerable_functions', 0),
+                'crypto': [c.get('algo') for c in (threat.get('crypto_detected') or [])],
+                'shellcode': len(threat.get('shellcode_indicators') or []),
+                'persistence': len(threat.get('persistence_indicators') or []),
+                'anti_debug': len(threat.get('anti_debug_indicators') or []),
+                'injection': len(threat.get('injection_indicators') or []),
+            })
+        except Exception as e:
+            logger.error(f"Batch mode failed for {sample.name}: {e}")
+            errors.append({'sample': sample.name, 'error': str(e)})
+    # Family clustering: group samples by shared mutex strings
+    family_groups: Dict[str, List[str]] = defaultdict(list)
+    for r in results:
+        sample_name = r['sample']
+        try:
+            sample_out = out_root / sample_name
+            json_files = sorted(sample_out.glob('analysis_*.json'))
+            if not json_files:
+                continue
+            data = json.loads(json_files[-1].read_text(encoding='utf-8'))
+            threat = data.get('threat_analysis') or {}
+            iocs = threat.get('iocs', {}) or {}
+            for mx in iocs.get('mutexes', []):
+                family_groups[mx['value']].append(sample_name)
+        except Exception:
+            continue
+    families = [
+        {'mutex': mx, 'samples': sorted(set(samples_list))}
+        for mx, samples_list in family_groups.items()
+        if len(set(samples_list)) >= 2
+    ]
+    summary = {
+        'directory': str(samples_dir),
+        'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'total_samples': len(samples),
+        'analyzed': len(results),
+        'errors': errors,
+        'results': results,
+        'families': families,
+        'statistics': {
+            'normal': sum(1 for r in results if r['verdict'] == 'NORMAL'),
+            'suspicious': sum(1 for r in results if r['verdict'] == 'SUSPICIOUS'),
+            'possibly_infected': sum(1 for r in results if r['verdict'] == 'POSSIBLY_INFECTED'),
+            'likely_malware': sum(1 for r in results if r['verdict'] == 'LIKELY_MALWARE'),
+            'packed': sum(1 for r in results if r['verdict'] == 'PACKED_PROGRAM'),
+            'packed_total': sum(1 for r in results if r['is_packed']),
+            'with_shellcode': sum(1 for r in results if r['shellcode'] > 0),
+            'with_persistence': sum(1 for r in results if r['persistence'] > 0),
+            'with_injection': sum(1 for r in results if r['injection'] > 0),
+        },
+    }
+    # Write consolidated JSON
+    summary_json = out_root / "batch_summary.json"
+    summary_json.write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2, default=str),
+        encoding='utf-8')
+    # Write Markdown table
+    md_lines = []
+    md_lines.append(f"# Batch Analysis — {samples_dir}")
+    md_lines.append("")
+    md_lines.append(f"**Timestamp**: {summary['timestamp']}")
+    md_lines.append(f"**Samples analyzed**: {summary['analyzed']}/{summary['total_samples']}")
+    md_lines.append("")
+    st = summary['statistics']
+    md_lines.append("## Verdict Distribution")
+    md_lines.append("")
+    md_lines.append(f"- NORMAL: {st['normal']}")
+    md_lines.append(f"- SUSPICIOUS: {st['suspicious']}")
+    md_lines.append(f"- POSSIBLY_INFECTED: {st['possibly_infected']}")
+    md_lines.append(f"- LIKELY_MALWARE: {st['likely_malware']}")
+    md_lines.append(f"- PACKED_PROGRAM: {st['packed']}")
+    md_lines.append("")
+    md_lines.append("## Samples")
+    md_lines.append("")
+    md_lines.append("| Sample | Verdict | Score | Packed | Packer | Crypto | IOCs | Shellcode | Persist | Inject | Vulns |")
+    md_lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    for r in sorted(results, key=lambda x: x['score'], reverse=True):
+        md_lines.append(
+            f"| {r['sample']} | {r['verdict']} | {r['score']:.1f} | "
+            f"{'yes' if r['is_packed'] else 'no'} | {r['packer'] or '-'} | "
+            f"{','.join(r['crypto']) or '-'} | {r['num_iocs']} | {r['shellcode']} | "
+            f"{r['persistence']} | {r['injection']} | {r['total_vulns']} |")
+    md_lines.append("")
+    if families:
+        md_lines.append("## Family Clusters (shared mutexes)")
+        md_lines.append("")
+        for fam in families:
+            md_lines.append(f"- **{fam['mutex']}** — samples: {', '.join(fam['samples'])}")
+        md_lines.append("")
+    if errors:
+        md_lines.append("## Errors")
+        md_lines.append("")
+        for e in errors:
+            md_lines.append(f"- {e['sample']}: {e['error']}")
+        md_lines.append("")
+    summary_md = out_root / "batch_summary.md"
+    summary_md.write_text("\n".join(md_lines), encoding='utf-8')
+    logger.info(f"Batch summary saved: {summary_json}")
+    logger.info(f"Batch summary saved: {summary_md}")
+    return summary
+# =====================================================================
+# CLI
+# =====================================================================
 def main():
     parser = argparse.ArgumentParser(
-        description="Análise reversa de binários com Radare2.",
+        description="Reverse-engineering of binaries with Radare2.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "Exemplos:\n"
+            "Examples:\n"
             "  python rpda.py /usr/bin/ls\n"
             "  python rpda.py -L -V --llm-stream /usr/bin/ls\n"
             "  python rpda.py --gen-harnesses /usr/bin/ls\n"
             "  python rpda.py --gen-yara /usr/bin/ls\n"
             "  python rpda.py --compare analysis_output/analysis_OLD.json /usr/bin/ls\n"
+            "  python rpda.py --rules ./rules /usr/bin/ls\n"
+            "  python rpda.py --ghidra /usr/bin/ls\n"
+            "  python rpda.py --emulate 0x401234 --emulate-arg rdi=buf --emulate-dump rdi /usr/bin/ls\n"
+            "  python rpda.py --batch ./samples -o ./batch_output\n"
             "\n"
-            "Variáveis de ambiente suportadas (LLM):\n"
-            "  RPDA_LLM_URL      URL base    (default: http://127.0.0.1:8000/v1)\n"
-            "  RPDA_LLM_API_KEY  API key     (default: vazio = sem Authorization)\n"
-            "  RPDA_LLM_MODEL    modelo      (default: qwen3-colibri)\n"
-            "  RPDA_LLM_TIMEOUT  timeout seg (default: 600)\n"
+            "Supported environment variables (LLM):\n"
+            "  RPDA_LLM_URL      base URL    (default: http://127.0.0.1:8000/v1)\n"
+            "  RPDA_LLM_API_KEY  API key     (default: empty = no Authorization)\n"
+            "  RPDA_LLM_MODEL    model       (default: qwen3-colibri)\n"
+            "  RPDA_LLM_TIMEOUT  timeout sec (default: 600)\n"
             "  RPDA_LLM_TOP      top-N       (default: 10)\n"
-            "  RPDA_LLM_MAX_LINES limite de linhas (default: 300)\n"
+            "  RPDA_LLM_MAX_LINES line limit (default: 300)\n"
             "\n"
-            "Flags --llm-* têm precedência sobre as variáveis.\n"
+            "Flags --llm-* have precedence over environment variables.\n"
         ),
     )
-    parser.add_argument("binary_path")
+    parser.add_argument("binary_path", nargs='?', help="Path to binary (or directory in --batch mode)")
     parser.add_argument("--output-dir", "-o", default="./analysis_output")
+    # Plugin system
+    parser.add_argument("--rules", default=None,
+                        help="Directory with custom rules (*.yaml, *.yml, *.json)")
+    # LLM
     parser.add_argument("--llm", "-L", "--L", action="store_true", dest="llm",
-                        help="Verifica achados com LLM local (Colibri)")
+                        help="Verify findings with local LLM (Colibri)")
     parser.add_argument("--llm-top", type=int,
                         default=_env_int("RPDA_LLM_TOP", 10),
-                        help="Top-N achados (ou RPDA_LLM_TOP)")
+                        help="Top-N findings (or RPDA_LLM_TOP)")
     parser.add_argument("--llm-max-lines", type=int,
                         default=_env_int("RPDA_LLM_MAX_LINES", 300),
-                        help="Máx. linhas de pseudocódigo (ou RPDA_LLM_MAX_LINES)")
+                        help="Max pseudocode lines (or RPDA_LLM_MAX_LINES)")
     parser.add_argument("--llm-model",
                         default=_env_str("RPDA_LLM_MODEL", "qwen3-colibri"),
-                        help="Modelo (ou RPDA_LLM_MODEL)")
+                        help="Model (or RPDA_LLM_MODEL)")
     parser.add_argument("--llm-url",
                         default=_env_str("RPDA_LLM_URL", "http://127.0.0.1:8000/v1"),
-                        help="URL base (ou RPDA_LLM_URL)")
+                        help="Base URL (or RPDA_LLM_URL)")
     parser.add_argument("--llm-api-key",
                         default=_env_str("RPDA_LLM_API_KEY", ""),
-                        help="API key (ou RPDA_LLM_API_KEY). Vazio = sem Authorization")
+                        help="API key (or RPDA_LLM_API_KEY). Empty = no Authorization")
     parser.add_argument("--llm-timeout", type=int,
                         default=_env_int("RPDA_LLM_TIMEOUT", 600),
-                        help="Timeout (seg) (ou RPDA_LLM_TIMEOUT)")
+                        help="Timeout (sec) (or RPDA_LLM_TIMEOUT)")
     parser.add_argument("--llm-no-tools", action="store_true")
     parser.add_argument("--llm-tool-rounds", type=int, default=3)
     parser.add_argument("--llm-verbose", "-V", action="store_true")
     parser.add_argument("--llm-stream", action="store_true")
     parser.add_argument("--llm-audit", action="store_true",
-                        help="Segunda passada: busca falsos negativos (audit)")
+                        help="Second pass: search for false negatives (audit)")
     parser.add_argument("--llm-audit-only", action="store_true",
-                        help="Só faz audit (pula verificação)")
+                        help="Only audit (skip verification)")
+    # Harnesses
     parser.add_argument("--gen-harnesses", action="store_true",
-                        help="Gera harness C para cada achado confirmado com entrada")
+                        help="Generate C harness for each high-confidence finding")
     parser.add_argument("--harness-min-conf", type=float, default=0.8)
+    # Delta
     parser.add_argument("--compare", metavar="BASELINE_JSON",
-                        help="Compara com análise anterior e gera delta")
+                        help="Compare with previous analysis and produce delta")
+    # Threat classification
     parser.add_argument("--no-threat", action="store_true",
-                        help="Pula a classificação de ameaça (packing/crypto/IOC)")
+                        help="Skip threat classification (packing/crypto/IOC/shellcode)")
+    # YARA
     parser.add_argument("--gen-yara", action="store_true",
-                        help="Gera regra YARA para o binário")
+                        help="Generate a YARA rule for this binary")
     parser.add_argument("--yara-name", default=None,
-                        help="Nome customizado para a regra YARA")
+                        help="Custom name for the YARA rule")
+    # Ghidra export
+    parser.add_argument("--ghidra", action="store_true",
+                        help="Export bookmarks/comments as a Ghidra Python script")
+    # ESIL emulation
+    parser.add_argument("--emulate", metavar="ADDR", default=None,
+                        help="Emulate the function at ADDR using ESIL")
+    parser.add_argument("--emulate-arg", action="append", default=None,
+                        metavar="REG=VAL",
+                        help="Register setup for emulation (e.g. rdi=0x10000). "
+                             "Can be repeated.")
+    parser.add_argument("--emulate-mem", action="append", default=None,
+                        metavar="ADDR=DATA",
+                        help="Memory setup for emulation (e.g. 0x10000=AAAA). "
+                             "Can be repeated.")
+    parser.add_argument("--emulate-dump", default=None,
+                        help="Register or address to dump 64 bytes after emulation")
+    parser.add_argument("--emulate-steps", type=int, default=2000,
+                        help="Max ESIL steps (default: 2000)")
+    # Batch mode
+    parser.add_argument("--batch", action="store_true",
+                        help="Batch mode: analyze every file in binary_path directory")
     args = parser.parse_args()
+    # Batch mode does not require binary_path to be a single file
+    if args.batch:
+        if not args.binary_path:
+            print("Error: --batch requires a directory path as first argument")
+            sys.exit(1)
+        if not os.path.isdir(args.binary_path):
+            print(f"Error: not a directory: {args.binary_path}")
+            sys.exit(1)
+        try:
+            summary = run_batch_mode(
+                args.binary_path, args.output_dir,
+                rules_dir=args.rules)
+            if 'error' in summary:
+                print(f"Error: {summary['error']}")
+                sys.exit(1)
+            st = summary['statistics']
+            print("\n" + "=" * 80)
+            print("BATCH SUMMARY")
+            print("=" * 80)
+            print(f"Samples analyzed : {summary['analyzed']}/{summary['total_samples']}")
+            print(f"NORMAL           : {st['normal']}")
+            print(f"SUSPICIOUS       : {st['suspicious']}")
+            print(f"POSSIBLY_INFECTED: {st['possibly_infected']}")
+            print(f"LIKELY_MALWARE   : {st['likely_malware']}")
+            print(f"PACKED_PROGRAM   : {st['packed']}")
+            print(f"With shellcode   : {st['with_shellcode']}")
+            print(f"With persistence : {st['with_persistence']}")
+            print(f"With injection   : {st['with_injection']}")
+            if summary.get('families'):
+                print(f"\nFamily clusters : {len(summary['families'])}")
+                for fam in summary['families']:
+                    print(f"  - {fam['mutex']}: {', '.join(fam['samples'])}")
+            print(f"\nSummary: {args.output_dir}/batch_summary.json")
+            print(f"         {args.output_dir}/batch_summary.md")
+            sys.exit(0)
+        except Exception as e:
+            print(f"Error in batch mode: {e}")
+            logger.error(f"Batch mode error: {e}")
+            traceback.print_exc()
+            sys.exit(1)
+    # Single-file mode
+    if not args.binary_path:
+        print("Usage: python rpda.py <binary_path> [options]")
+        print("       python rpda.py --batch <directory> [options]")
+        sys.exit(1)
     if not os.path.exists(args.binary_path):
-        print(f"Erro: arquivo não encontrado: {args.binary_path}")
+        print(f"Error: file not found: {args.binary_path}")
         sys.exit(1)
     try:
-        analyzer = ReverseEngineerAnalyzer(args.binary_path, output_dir=args.output_dir)
+        analyzer = ReverseEngineerAnalyzer(
+            args.binary_path, output_dir=args.output_dir,
+            rules_dir=args.rules)
         analyzer.enable_threat_classification = not args.no_threat
-        print(f"Iniciando análise: {args.binary_path}")
+        if args.rules:
+            logger.info(f"Custom rules loaded: {analyzer.rules_loaded}")
+        print(f"Starting analysis: {args.binary_path}")
         results = analyzer.run_full_analysis()
         if 'error' in results:
-            print(f"Erro: {results['error']}")
+            print(f"Error: {results['error']}")
             sys.exit(1)
         print("\n" + "=" * 80)
         print(analyzer.generate_detailed_report(results))
         jf = analyzer.save_analysis_results(results, 'json')
         tf = analyzer.save_analysis_results(results, 'txt')
         rf = analyzer.generate_resume_file(results)
-        print(f"\nArquivos salvos:")
+        print(f"\nFiles saved:")
         print(f"  JSON  : {jf}")
         print(f"  TXT   : {tf}")
         print(f"  RESUME: {rf}")
+        # Ghidra export
+        if args.ghidra:
+            print("\n" + "=" * 80)
+            print("GHIDRA EXPORT")
+            print("=" * 80)
+            ghidra_path = analyzer._export_ghidra_script(results)
+            print(f"Ghidra script: {ghidra_path}")
+            print("Load it in Ghidra via: Window > Script Manager > Run Script")
+        # ESIL emulation
+        if args.emulate:
+            print("\n" + "=" * 80)
+            print("ESIL EMULATION")
+            print("=" * 80)
+            reg_setup = {}
+            if args.emulate_arg:
+                for pair in args.emulate_arg:
+                    if '=' in pair:
+                        k, v = pair.split('=', 1)
+                        reg_setup[k.strip()] = v.strip()
+            mem_setup = {}
+            if args.emulate_mem:
+                for pair in args.emulate_mem:
+                    if '=' in pair:
+                        k, v = pair.split('=', 1)
+                        mem_setup[k.strip()] = v.strip()
+            emu = analyzer._emulate_function(
+                args.emulate,
+                register_setup=reg_setup or None,
+                memory_setup=mem_setup or None,
+                max_steps=args.emulate_steps,
+                dump_at=args.emulate_dump,
+            )
+            if emu.get('success'):
+                print(f"Emulation of {args.emulate}: OK")
+                interesting = ('rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi',
+                               'rip', 'rsp', 'rbp', 'eax', 'ebx', 'ecx',
+                               'edx', 'eip', 'esp', 'ebp')
+                for reg in interesting:
+                    if reg in emu['registers']:
+                        print(f"  {reg} = {emu['registers'][reg]}")
+                if emu.get('memory_dump'):
+                    print(f"  memory[{args.emulate_dump}] = {emu['memory_dump']}")
+            else:
+                print(f"Emulation failed: {emu.get('error')}")
+        # Harnesses
         if args.gen_harnesses:
             print("\n" + "=" * 80)
-            print("GERAÇÃO DE HARNESSES")
+            print("FUZZ HARNESS GENERATION")
             print("=" * 80)
             harnesses = analyzer._generate_fuzz_harnesses(
                 results, min_conf=args.harness_min_conf)
             if harnesses:
                 for h in harnesses:
                     print(f"  {h}")
-                print(f"\nTotal: {len(harnesses)} harness(es) em "
+                print(f"\nTotal: {len(harnesses)} harness(es) in "
                       f"{analyzer.output_dir / 'harnesses'}/")
             else:
-                print("  Nenhum harness gerado.")
+                print("  No harness generated.")
+        # Delta
         if args.compare:
             print("\n" + "=" * 80)
             print("DELTA ANALYSIS")
             print("=" * 80)
             delta = analyzer.compare_analyses(args.compare, results)
             s = delta['summary']
-            print(f"Baseline : {s['baseline_total']}")
-            print(f"Atual    : {s['current_total']}")
-            print(f"Novos    : {s['new']}")
-            print(f"Corrigidos: {s['fixed']}")
-            print(f"Iguais   : {s['unchanged']}")
+            print(f"Baseline  : {s['baseline_total']}")
+            print(f"Current   : {s['current_total']}")
+            print(f"New       : {s['new']}")
+            print(f"Fixed     : {s['fixed']}")
+            print(f"Unchanged : {s['unchanged']}")
             if delta['new']:
-                print("\nNOVOS ACHADOS:")
+                print("\nNEW FINDINGS:")
                 for v in delta['new'][:20]:
                     print(f"  [{v['severity']:.1f}] {v['type']} — {v['function']}")
             if delta['fixed']:
-                print("\nACHADOS CORRIGIDOS:")
+                print("\nFIXED FINDINGS:")
                 for v in delta['fixed'][:20]:
                     print(f"  [{v['severity']:.1f}] {v['type']} — {v['function']}")
-            import time as _t
-            delta_path = analyzer.output_dir / f"delta_{_t.strftime('%Y%m%d_%H%M%S')}.json"
+            delta_path = analyzer.output_dir / f"delta_{time.strftime('%Y%m%d_%H%M%S')}.json"
             delta_path.write_text(
                 json.dumps(delta, ensure_ascii=False, indent=2, default=str),
                 encoding='utf-8')
-            print(f"\nDelta salvo: {delta_path}")
+            print(f"\nDelta saved: {delta_path}")
+        # LLM verification
         if args.llm:
             print("\n" + "=" * 80)
-            print("VERIFICAÇÃO POR LLM")
+            print("LLM VERIFICATION")
             print("=" * 80)
             try:
                 from llm_verify import LLMVerifier
             except ImportError:
-                print("Erro: llm_verify.py não encontrado no diretório.")
+                print("Error: llm_verify.py not found in current directory.")
                 sys.exit(1)
             verifier = LLMVerifier(
                 base_url=args.llm_url,
@@ -2823,12 +3469,13 @@ def main():
                 out_json="verified.json",
                 out_txt="resume_verified.txt",
             )
-            print(f"\nVerificação concluída:")
-            print(f"  Vereditos: {analyzer.output_dir / 'verified.json'}")
-            print(f"  Resumo   : {analyzer.output_dir / 'resume_verified.txt'}")
+            print(f"\nVerification completed:")
+            print(f"  Verdicts: {analyzer.output_dir / 'verified.json'}")
+            print(f"  Summary : {analyzer.output_dir / 'resume_verified.txt'}")
+        # YARA generation
         if args.gen_yara:
             print("\n" + "=" * 80)
-            print("GERAÇÃO DE REGRA YARA")
+            print("YARA RULE GENERATION")
             print("=" * 80)
             yara_text = analyzer._generate_yara_rule(results, name=args.yara_name)
             safe = re.sub(r'[^A-Za-z0-9_]', '_',
@@ -2836,12 +3483,11 @@ def main():
             yara_path = analyzer.output_dir / f"{safe}.yar"
             yara_path.write_text(yara_text, encoding='utf-8')
             print(yara_text)
-            print(f"Regra salva em: {yara_path}")
-        print("\nAnálise concluída!")
+            print(f"Rule saved: {yara_path}")
+        print("\nAnalysis completed!")
     except Exception as e:
-        print(f"Erro: {e}")
-        logger.error(f"Erro: {e}")
-        import traceback
+        print(f"Error: {e}")
+        logger.error(f"Error: {e}")
         traceback.print_exc()
         sys.exit(1)
 if __name__ == "__main__":
