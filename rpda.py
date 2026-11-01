@@ -23,6 +23,17 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+def _env_str(name: str, default: str = "") -> str:
+    v = os.environ.get(name)
+    return v if v else default
+def _env_int(name: str, default: int) -> int:
+    v = os.environ.get(name)
+    if not v:
+        return default
+    try:
+        return int(v)
+    except ValueError:
+        return default
 class VulnerabilityType(Enum):
     BUFFER_OVERFLOW = "Buffer Overflow"
     FORMAT_STRING = "Format String Vulnerability"
@@ -1738,7 +1749,7 @@ int main(int argc, char **argv) {{
         for s in strings:
             if not isinstance(s, dict):
                 continue
-            text = s.get('string', '') or ''
+            text = s.get('string', '')
             for algo, needle in CRYPTO_STRING_PATTERNS:
                 if needle in text:
                     if algo not in seen:
@@ -1994,7 +2005,6 @@ int main(int argc, char **argv) {{
             s.get('string', '') for s in strings_data
             if isinstance(s, dict)).lower()
         persistence, anti_debug, injection = [], [], []
-        
         for pat, desc, tid in PERSISTENCE_PATTERNS:
             matches = self._find_string_matches(strings_data, pat)
             if not matches:
@@ -2666,18 +2676,40 @@ def main():
             "  python rpda.py --gen-harnesses /usr/bin/ls\n"
             "  python rpda.py --gen-yara /usr/bin/ls\n"
             "  python rpda.py --compare analysis_output/analysis_OLD.json /usr/bin/ls\n"
+            "\n"
+            "Variáveis de ambiente suportadas (LLM):\n"
+            "  RPDA_LLM_URL      URL base    (default: http://127.0.0.1:8000/v1)\n"
+            "  RPDA_LLM_API_KEY  API key     (default: vazio = sem Authorization)\n"
+            "  RPDA_LLM_MODEL    modelo      (default: qwen3-colibri)\n"
+            "  RPDA_LLM_TIMEOUT  timeout seg (default: 600)\n"
+            "  RPDA_LLM_TOP      top-N       (default: 10)\n"
+            "  RPDA_LLM_MAX_LINES limite de linhas (default: 300)\n"
+            "\n"
+            "Flags --llm-* têm precedência sobre as variáveis.\n"
         ),
     )
     parser.add_argument("binary_path")
     parser.add_argument("--output-dir", "-o", default="./analysis_output")
     parser.add_argument("--llm", "-L", "--L", action="store_true", dest="llm",
                         help="Verifica achados com LLM local (Colibri)")
-    parser.add_argument("--llm-top", type=int, default=10)
-    parser.add_argument("--llm-max-lines", type=int, default=300)
-    parser.add_argument("--llm-model", default="qwen3-colibri")
-    parser.add_argument("--llm-url", default="http://127.0.0.1:8000/v1")
-    parser.add_argument("--llm-api-key", default="REDACTED")
-    parser.add_argument("--llm-timeout", type=int, default=600)
+    parser.add_argument("--llm-top", type=int,
+                        default=_env_int("RPDA_LLM_TOP", 10),
+                        help="Top-N achados (ou RPDA_LLM_TOP)")
+    parser.add_argument("--llm-max-lines", type=int,
+                        default=_env_int("RPDA_LLM_MAX_LINES", 300),
+                        help="Máx. linhas de pseudocódigo (ou RPDA_LLM_MAX_LINES)")
+    parser.add_argument("--llm-model",
+                        default=_env_str("RPDA_LLM_MODEL", "qwen3-colibri"),
+                        help="Modelo (ou RPDA_LLM_MODEL)")
+    parser.add_argument("--llm-url",
+                        default=_env_str("RPDA_LLM_URL", "http://127.0.0.1:8000/v1"),
+                        help="URL base (ou RPDA_LLM_URL)")
+    parser.add_argument("--llm-api-key",
+                        default=_env_str("RPDA_LLM_API_KEY", ""),
+                        help="API key (ou RPDA_LLM_API_KEY). Vazio = sem Authorization")
+    parser.add_argument("--llm-timeout", type=int,
+                        default=_env_int("RPDA_LLM_TIMEOUT", 600),
+                        help="Timeout (seg) (ou RPDA_LLM_TIMEOUT)")
     parser.add_argument("--llm-no-tools", action="store_true")
     parser.add_argument("--llm-tool-rounds", type=int, default=3)
     parser.add_argument("--llm-verbose", "-V", action="store_true")
