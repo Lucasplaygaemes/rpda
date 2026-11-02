@@ -89,8 +89,23 @@ class FunctionAnalysis:
     reachable: bool = True
     params: List[str] = field(default_factory=list)
 @dataclass
+class PlaybookMatch:
+    name: str
+    category: str
+    description: str
+    confidence: float
+    matched_signals: List[str] = field(default_factory=list)
+@dataclass
+class DecryptedString:
+    encrypted_addr: str
+    encrypted_hex: str
+    decrypted: str
+    method: str
+    decrypt_function: str
+    confidence: float
+@dataclass
 class ThreatReport:
-    verdict: str               # NORMAL | SUSPICIOUS | LIKELY_MALWARE | POSSIBLY_INFECTED | PACKED_PROGRAM
+    verdict: str
     score: float
     reasons: List[str]
     is_packed: bool
@@ -104,6 +119,7 @@ class ThreatReport:
     anti_debug_indicators: List[Dict] = field(default_factory=list)
     injection_indicators: List[Dict] = field(default_factory=list)
     shellcode_indicators: List[Dict] = field(default_factory=list)
+    playbook_matches: List[Dict] = field(default_factory=list)
     mitre_techniques: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
 SINK_SEMANTICS: Dict[str, Dict] = {
@@ -202,7 +218,104 @@ SHELLCODE_INSTR_PATTERNS = [
     (r'\bsysenter\b',   'sysenter'),
     (r'\bsyscall\b',    'syscall'),
 ]
-DEFAULT_RULES_DIR = "rules"
+# ---------------------------------------------------------------------------
+# Default playbooks — match behavior families from threat signals
+# ---------------------------------------------------------------------------
+DEFAULT_PLAYBOOKS: Dict = {
+    'playbooks': [
+        {
+            'name': 'rat',
+            'category': 'RAT',
+            'description': 'Remote Access Trojan — C2 + persistence + injection',
+            'requires_any': ['network', 'persistence'],
+            'boosts': [
+                {'category': 'injection', 'weight': 0.15},
+                {'category': 'anti_debug', 'weight': 0.10},
+                {'category': 'mutex', 'weight': 0.05},
+            ],
+            'min_signals': 2,
+        },
+        {
+            'name': 'ransomware',
+            'category': 'Ransomware',
+            'description': 'Ransomware — crypto + file operations + anti-recovery',
+            'requires_any': ['crypto', 'file_io'],
+            'boosts': [
+                {'category': 'anti_debug', 'weight': 0.10},
+                {'category': 'registry', 'weight': 0.05},
+                {'category': 'persistence', 'weight': 0.10},
+            ],
+            'min_signals': 1,
+        },
+        {
+            'name': 'dropper',
+            'category': 'Dropper',
+            'description': 'Dropper — packed/obfuscated binary that writes payloads',
+            'requires_any': ['packing', 'overlay'],
+            'boosts': [
+                {'category': 'file_io', 'weight': 0.15},
+                {'category': 'shellcode', 'weight': 0.15},
+                {'category': 'crypto', 'weight': 0.10},
+            ],
+            'min_signals': 1,
+        },
+        {
+            'name': 'loader',
+            'category': 'Loader',
+            'description': 'Loader — packed + shellcode, no persistence',
+            'requires_any': ['packing', 'shellcode'],
+            'boosts': [
+                {'category': 'anomalous_sections', 'weight': 0.10},
+                {'category': 'entrypoint_anomaly', 'weight': 0.10},
+            ],
+            'min_signals': 1,
+        },
+        {
+            'name': 'stealer',
+            'category': 'Stealer',
+            'description': 'Infostealer — credential access + network exfiltration',
+            'requires_any': ['network'],
+            'boosts': [
+                {'category': 'crypto', 'weight': 0.10},
+                {'category': 'registry', 'weight': 0.05},
+                {'category': 'file_io', 'weight': 0.10},
+            ],
+            'min_signals': 1,
+        },
+        {
+            'name': 'coinminer',
+            'category': 'Coinminer',
+            'description': 'Coinminer — crypto mining + network + threading',
+            'requires_any': ['crypto', 'network'],
+            'boosts': [
+                {'category': 'persistence', 'weight': 0.10},
+            ],
+            'min_signals': 2,
+        },
+        {
+            'name': 'backdoor',
+            'category': 'Backdoor',
+            'description': 'Backdoor — network listener + persistence',
+            'requires_any': ['network', 'persistence'],
+            'boosts': [
+                {'category': 'injection', 'weight': 0.10},
+                {'category': 'mutex', 'weight': 0.05},
+            ],
+            'min_signals': 2,
+        },
+        {
+            'name': 'rootkit',
+            'category': 'Rootkit',
+            'description': 'Rootkit — injection + anti-debug + persistence',
+            'requires_any': ['injection', 'anti_debug'],
+            'boosts': [
+                {'category': 'persistence', 'weight': 0.10},
+                {'category': 'network', 'weight': 0.05},
+            ],
+            'min_signals': 2,
+        },
+    ]
+}
 def _normalize_to_dict(obj):
     if obj is None or isinstance(obj, (str, int, float, bool)):
         return obj
@@ -229,10 +342,11 @@ class ReverseEngineerAnalyzer:
         self.max_functions = 1000
         self.vulnerability_patterns = self._load_vulnerability_patterns()
         self.security_rules = self._load_security_rules()
-        # Load custom rules from directory if provided
         self.rules_loaded = 0
+        self._playbooks: List[Dict] = list(DEFAULT_PLAYBOOKS.get('playbooks', []))
         if rules_dir:
             self._load_external_rules(rules_dir)
+            self._load_external_playbooks(rules_dir)
         self._decompiler_chain = self._detect_available_decompilers()
         logger.info(f"Decompiler chain detected: {self._decompiler_chain}")
         self.mitigations = self._get_mitigations()
@@ -248,32 +362,28 @@ class ReverseEngineerAnalyzer:
         self.resume_max_findings = 30
         self.resume_max_code_lines = 300
         self.enable_threat_classification = True
+        self.enable_playbooks = True
+        self.enable_auto_decrypt = True
+        self.auto_decrypt_max = 20
     # =================================================================
-    # Plugin system — external YAML/JSON rules
+    # External rules and playbooks loading
     # =================================================================
     def _load_external_rules(self, rules_dir: str):
-        """Load custom rules from YAML/JSON files in rules_dir.
-        Rule schema (each rule in a `rules:` list):
-            name: my_rule_id
-            pattern: regex
-            type: BUFFER_OVERFLOW | FORMAT_STRING | ... (VulnerabilityType)
-            description: "..."
-            remediation: "..."
-        """
         rules_path = Path(rules_dir)
         if not rules_path.is_dir():
             logger.warning(f"Rules directory not found: {rules_dir}")
             return
         for pattern in ('*.yaml', '*.yml', '*.json'):
             for rule_file in sorted(rules_path.glob(pattern)):
+                if rule_file.name in ('playbooks.yaml', 'playbooks.yml', 'playbooks.json'):
+                    continue
                 try:
                     if rule_file.suffix == '.json':
                         data = json.loads(rule_file.read_text(encoding='utf-8'))
                     else:
                         if not HAS_YAML:
                             logger.warning(
-                                f"PyYAML not installed, skipping {rule_file.name}. "
-                                f"Run `pip install pyyaml` to enable YAML rules.")
+                                f"PyYAML not installed, skipping {rule_file.name}.")
                             continue
                         data = _yaml.safe_load(rule_file.read_text(encoding='utf-8'))
                     if not isinstance(data, dict):
@@ -287,6 +397,32 @@ class ReverseEngineerAnalyzer:
                     logger.warning(f"Failed to load {rule_file.name}: {e}")
         if self.rules_loaded:
             logger.info(f"Loaded {self.rules_loaded} custom rules from {rules_dir}")
+    def _load_external_playbooks(self, rules_dir: str):
+        rules_path = Path(rules_dir)
+        if not rules_path.is_dir():
+            return
+        for name in ('playbooks.yaml', 'playbooks.yml', 'playbooks.json'):
+            pb_file = rules_path / name
+            if not pb_file.exists():
+                continue
+            try:
+                if pb_file.suffix == '.json':
+                    data = json.loads(pb_file.read_text(encoding='utf-8'))
+                else:
+                    if not HAS_YAML:
+                        logger.warning(
+                            f"PyYAML not installed, skipping {pb_file.name}.")
+                        continue
+                    data = _yaml.safe_load(pb_file.read_text(encoding='utf-8'))
+                playbooks = data.get('playbooks', []) if isinstance(data, dict) else []
+                valid = [p for p in playbooks if isinstance(p, dict) and p.get('name')]
+                if valid:
+                    # User-defined playbooks augment defaults
+                    self._playbooks.extend(valid)
+                    logger.info(
+                        f"Loaded {len(valid)} custom playbooks from {pb_file.name}")
+            except Exception as e:
+                logger.warning(f"Failed to load playbooks from {pb_file.name}: {e}")
     def _add_custom_rule(self, rule: Dict) -> bool:
         name = rule.get('name')
         pattern = rule.get('pattern', '')
@@ -328,7 +464,6 @@ class ReverseEngineerAnalyzer:
                 }
         return None
     def _scan_shellcode(self) -> List[Dict]:
-        """Detect shellcode patterns in executable sections."""
         findings: List[Dict] = []
         seen_addrs: Set[int] = set()
         for hexpat, desc in SHELLCODE_BYTE_PATTERNS:
@@ -353,7 +488,6 @@ class ReverseEngineerAnalyzer:
                     'confidence': conf,
                     'mitre': 'T1027',
                 })
-        # RWX section with high entropy is a strong shellcode indicator
         for sec in self._get_sections():
             if not isinstance(sec, dict):
                 continue
@@ -377,21 +511,10 @@ class ReverseEngineerAnalyzer:
                     })
         return findings
     # =================================================================
-    # Emulation via ESIL
+    # ESIL emulation
     # =================================================================
     def _emulate_function(self, addr, register_setup=None, memory_setup=None,
                           max_steps=2000, dump_at=None) -> Dict:
-        """Emulate a function using r2's ESIL engine.
-        Args:
-            addr: function address (hex string or int)
-            register_setup: dict reg_name -> value (hex or int), e.g. {"rdi": "0x10000"}
-            memory_setup: dict address -> data (str or bytes),
-                          e.g. {"0x10000": "AAAA"}
-            max_steps: max ESIL steps before stopping
-            dump_at: register name or hex address to dump 64 bytes from
-        Returns:
-            dict with keys: success, registers, memory_dump, steps, error
-        """
         result = {
             'success': False, 'registers': {}, 'memory_dump': None,
             'steps': 0, 'error': None, 'addr': str(addr),
@@ -399,9 +522,9 @@ class ReverseEngineerAnalyzer:
         try:
             addr_hex = self._normalize_addr(addr) or str(addr)
             self._execute_radare2_command(f's {addr_hex}')
-            self._execute_radare2_command('aei')   # init ESIL
-            self._execute_radare2_command('aeim')  # init memory
-            self._execute_radare2_command('aeip')  # set PC = current seek
+            self._execute_radare2_command('aei')
+            self._execute_radare2_command('aeim')
+            self._execute_radare2_command('aeip')
             if register_setup:
                 for reg, val in register_setup.items():
                     if isinstance(val, int):
@@ -430,11 +553,7 @@ class ReverseEngineerAnalyzer:
                     continue
                 result['registers'][k] = v
             if dump_at:
-                target = None
-                if dump_at in result['registers']:
-                    target = result['registers'][dump_at]
-                else:
-                    target = dump_at
+                target = result['registers'].get(dump_at) if dump_at in result['registers'] else dump_at
                 if target:
                     try:
                         raw = self._execute_radare2_command(f'p8 64 @ {target}')
@@ -449,12 +568,251 @@ class ReverseEngineerAnalyzer:
             result['error'] = str(e)
         return result
     # =================================================================
-    # Export Ghidra script
+    # Auto-decrypt via ESIL + XOR heuristic
+    # =================================================================
+    def _detect_xor_decryptors(self) -> List[Dict]:
+        """Find functions whose body contains a XOR-with-constant loop,
+        characteristic of string decryption routines."""
+        candidates = []
+        try:
+            functions = self._get_functions()
+        except Exception:
+            return candidates
+        for func in functions[:self.max_functions]:
+            name = func.get('name', '')
+            addr = self._normalize_addr(func.get('addr'))
+            if not addr or name.startswith(('sym.imp.', 'imp.', 'reloc.')):
+                continue
+            code, _ = self._get_decompiled_code(addr)
+            if not code or len(code) < 50:
+                continue
+            if not re.search(r'\b(for|while)\s*\(', code):
+                continue
+            xor_matches = re.findall(r'(?:\^=|[\^])\s*(0x[0-9a-fA-F]+|\b\d+\b)', code)
+            if not xor_matches:
+                continue
+            keys: Set[int] = set()
+            for m in xor_matches:
+                try:
+                    key = int(m, 0) if m.lower().startswith('0x') else int(m)
+                    if 1 <= key <= 255:
+                        keys.add(key)
+                except ValueError:
+                    pass
+            if len(keys) == 1:
+                candidates.append({
+                    'func_name': name,
+                    'addr': addr,
+                    'key': next(iter(keys)),
+                    'method': 'xor_single_byte',
+                })
+        return candidates
+    def _find_encrypted_string_candidates(
+            self, min_entropy: float = 4.0, min_len: int = 8,
+            max_len: int = 200) -> List[Dict]:
+        """Return strings that look encrypted (high entropy, low printable ratio)."""
+        candidates = []
+        try:
+            raw = self._execute_radare2_command('izzj')
+            strings = json.loads(raw) if raw else []
+        except Exception:
+            return candidates
+        if not isinstance(strings, list):
+            return candidates
+        for s in strings:
+            if not isinstance(s, dict):
+                continue
+            text = s.get('string', '') or ''
+            vaddr = s.get('vaddr')
+            length = s.get('length') or s.get('size') or len(text)
+            try:
+                length = int(length)
+            except (TypeError, ValueError):
+                length = len(text)
+            if length < min_len or length > max_len:
+                continue
+            if not text:
+                continue
+            printable = sum(1 for c in text if 32 <= ord(c) < 127)
+            ratio = printable / len(text)
+            if ratio > 0.7:
+                continue
+            data = self._read_bytes_at(vaddr, length) if isinstance(vaddr, int) else b''
+            if not data:
+                data = text.encode('utf-8', errors='ignore')
+            if not data or len(data) < min_len:
+                continue
+            ent = self._compute_entropy(data)
+            if ent < min_entropy or ent > 7.5:
+                continue
+            candidates.append({
+                'addr': hex(vaddr) if isinstance(vaddr, int) else str(vaddr or '?'),
+                'vaddr': vaddr,
+                'length': len(data),
+                'entropy': round(ent, 2),
+                'data': data,
+            })
+        return candidates
+    @staticmethod
+    def _looks_like_plaintext(text: str) -> bool:
+        if not text or len(text) < 4:
+            return False
+        printable = sum(1 for c in text if 32 <= ord(c) < 127)
+        if printable / len(text) < 0.85:
+            return False
+        if not re.search(r'[A-Za-z]{3,}', text):
+            return False
+        return True
+    def _try_xor_decrypt(self, encrypted_data: bytes, key: int) -> Optional[str]:
+        decrypted = bytes(b ^ key for b in encrypted_data)
+        try:
+            text = decrypted.decode('utf-8', errors='strict')
+        except UnicodeDecodeError:
+            # Try splitting on NUL (common terminator)
+            text = decrypted.split(b'\x00', 1)[0].decode('utf-8', errors='ignore')
+        text = text.rstrip('\x00').strip()
+        if self._looks_like_plaintext(text):
+            return text
+        return None
+    def _auto_decrypt_strings(self, max_results: int = 20) -> List[DecryptedString]:
+        """Detect encrypted strings and try to recover plaintexts via
+        XOR heuristic and ESIL emulation."""
+        results: List[DecryptedString] = []
+        seen_addrs: Set[Any] = set()
+        decryptors = self._detect_xor_decryptors()
+        encrypted = self._find_encrypted_string_candidates()
+        if not decryptors or not encrypted:
+            return results
+        logger.info(
+            f"[decrypt] {len(decryptors)} decryptor(s), "
+            f"{len(encrypted)} encrypted string candidate(s)")
+        # 1) Direct XOR decryption
+        for dec in decryptors:
+            key = dec['key']
+            for enc in encrypted:
+                if enc['vaddr'] in seen_addrs:
+                    continue
+                plaintext = self._try_xor_decrypt(enc['data'], key)
+                if plaintext:
+                    seen_addrs.add(enc['vaddr'])
+                    results.append(DecryptedString(
+                        encrypted_addr=enc['addr'],
+                        encrypted_hex=enc['data'][:32].hex(),
+                        decrypted=plaintext[:300],
+                        method=dec['method'],
+                        decrypt_function=f"{dec['func_name']} @ {dec['addr']}",
+                        confidence=0.75,
+                    ))
+                    if len(results) >= max_results:
+                        break
+            if len(results) >= max_results:
+                break
+        # 2) ESIL emulation on top decryptors
+        if len(results) < max_results:
+            for dec in decryptors[:3]:
+                for enc in encrypted[:5]:
+                    if enc['vaddr'] in seen_addrs:
+                        continue
+                    emu = self._emulate_function(
+                        dec['addr'],
+                        register_setup={'rdi': enc['addr']},
+                        memory_setup={enc['addr']: enc['data']},
+                        max_steps=500,
+                        dump_at='rdi',
+                    )
+                    if not emu.get('success') or not emu.get('memory_dump'):
+                        continue
+                    try:
+                        raw_bytes = bytes.fromhex(emu['memory_dump'])
+                    except ValueError:
+                        continue
+                    text = raw_bytes.split(b'\x00', 1)[0].decode('utf-8', errors='ignore').strip()
+                    if self._looks_like_plaintext(text):
+                        seen_addrs.add(enc['vaddr'])
+                        results.append(DecryptedString(
+                            encrypted_addr=enc['addr'],
+                            encrypted_hex=enc['data'][:32].hex(),
+                            decrypted=text[:300],
+                            method='esil_emulation',
+                            decrypt_function=f"{dec['func_name']} @ {dec['addr']}",
+                            confidence=0.65,
+                        ))
+                        if len(results) >= max_results:
+                            break
+                if len(results) >= max_results:
+                    break
+        logger.info(f"[decrypt] recovered {len(results)} plaintext string(s)")
+        return results
+    # =================================================================
+    # Playbooks — behavioral family classification
+    # =================================================================
+    def _extract_signals_from_threat(self, threat: Dict) -> Set[str]:
+        """Convert a threat report dict into a flat set of present signals."""
+        signals: Set[str] = set()
+        if threat.get('persistence_indicators'):
+            signals.add('persistence')
+        if threat.get('anti_debug_indicators'):
+            signals.add('anti_debug')
+        if threat.get('injection_indicators'):
+            signals.add('injection')
+        if threat.get('shellcode_indicators'):
+            signals.add('shellcode')
+        if threat.get('crypto_detected'):
+            signals.add('crypto')
+        if threat.get('is_packed'):
+            signals.add('packing')
+        if threat.get('overlay_size', 0) > 0:
+            signals.add('overlay')
+        if threat.get('anomalous_sections'):
+            signals.add('anomalous_sections')
+        if threat.get('entrypoint_anomaly'):
+            signals.add('entrypoint_anomaly')
+        iocs = threat.get('iocs', {}) or {}
+        if iocs.get('urls') or iocs.get('ips') or iocs.get('domains'):
+            signals.add('network')
+        if iocs.get('registry_paths'):
+            signals.add('registry')
+        if iocs.get('file_paths'):
+            signals.add('file_io')
+        if iocs.get('mutexes'):
+            signals.add('mutex')
+        return signals
+    def _match_playbooks(self, threat: Dict) -> List[PlaybookMatch]:
+        """Match playbooks against threat signals, ranked by confidence."""
+        signals = self._extract_signals_from_threat(threat)
+        matches: List[PlaybookMatch] = []
+        for pb in self._playbooks:
+            required = pb.get('requires_any', []) or []
+            matched_required = [r for r in required if r in signals]
+            min_signals = int(pb.get('min_signals', 1))
+            if len(matched_required) < min_signals:
+                continue
+            base = min(0.55 + 0.15 * len(matched_required), 0.85)
+            boost_score = 0.0
+            boost_names: List[str] = []
+            for b in pb.get('boosts', []) or []:
+                cat = b.get('category')
+                if not cat:
+                    continue
+                if cat in signals:
+                    weight = float(b.get('weight', 0.10))
+                    boost_score += weight
+                    boost_names.append(cat)
+            confidence = round(min(base + boost_score, 0.95), 2)
+            matches.append(PlaybookMatch(
+                name=pb.get('name', '?'),
+                category=pb.get('category', 'Unknown'),
+                description=pb.get('description', ''),
+                confidence=confidence,
+                matched_signals=matched_required + boost_names,
+            ))
+        matches.sort(key=lambda m: m.confidence, reverse=True)
+        return matches
+    # =================================================================
+    # Export Ghidra
     # =================================================================
     def _export_ghidra_script(self, analysis_results: Dict,
                               output_path: Optional[str] = None) -> str:
-        """Generate a Ghidra Python script (Script Manager) with bookmarks
-        and plate comments for each finding."""
         if output_path is None:
             safe = re.sub(
                 r'[^A-Za-z0-9_]', '_',
@@ -492,6 +850,10 @@ class ReverseEngineerAnalyzer:
                 f"(score {threat.get('score', 0):.1f}/100)")
             if threat.get('mitre_techniques'):
                 lines.append(f"# MITRE: {' '.join(threat['mitre_techniques'])}")
+            for pb in threat.get('playbook_matches', []):
+                lines.append(
+                    f"# Playbook: {pb.get('category', '?')} "
+                    f"({pb.get('confidence', 0):.2f})")
         count = 0
         for func in analysis_results.get('functions', []):
             if is_dataclass(func):
@@ -517,8 +879,7 @@ class ReverseEngineerAnalyzer:
                     comment += f" (decompiled line {v['line_number']})"
                 cat = "rpda_" + str(vtype).replace(' ', '_').replace('/', '_')
                 safe_comment = comment.replace('"', "'").replace('\\', '/').replace('\n', ' ')
-                lines.append(
-                    f'add_bookmark("{faddr}", "{cat}", "{safe_comment}")')
+                lines.append(f'add_bookmark("{faddr}", "{cat}", "{safe_comment}")')
                 count += 1
         lines.append("")
         lines.append(f"print(f'rpda: {count} bookmarks added')")
@@ -1916,9 +2277,6 @@ int main(int argc, char **argv) {{
                     })
                     break
         return findings
-    # =================================================================
-    # Entropy / section inspection
-    # =================================================================
     def _compute_entropy(self, data: bytes) -> float:
         if not data:
             return 0.0
@@ -1987,9 +2345,6 @@ int main(int argc, char **argv) {{
             return addrs
         except Exception:
             return []
-    # =================================================================
-    # Packing detection
-    # =================================================================
     def _detect_packing(self) -> Dict:
         result = {
             'is_packed': False,
@@ -2050,9 +2405,6 @@ int main(int argc, char **argv) {{
                 if ent is not None and ent > 7.2 and 'text' not in name.lower():
                     result['entrypoint_anomaly'] = True
         return result
-    # =================================================================
-    # Crypto detection
-    # =================================================================
     def _detect_crypto_constants(self) -> List[Dict]:
         found: List[Dict] = []
         seen = set()
@@ -2087,9 +2439,6 @@ int main(int argc, char **argv) {{
                             'pattern': needle[:30],
                         })
         return found
-    # =================================================================
-    # IOC extraction
-    # =================================================================
     def _extract_iocs(self) -> Dict:
         iocs = {
             'ips': [], 'urls': [], 'domains': [], 'emails': [],
@@ -2241,9 +2590,6 @@ int main(int argc, char **argv) {{
                 anomalies.append({'type': 'writable_executable',
                                   'section': name, 'perm': perm})
         return anomalies
-    # =================================================================
-    # API cross-reference helper (for persistence/anti-debug/injection)
-    # =================================================================
     def _check_api_referenced_by(self, api_name: str) -> Dict:
         result = {'imported': False, 'called_in': [], 'reachable_calls': []}
         try:
@@ -2322,9 +2668,6 @@ int main(int argc, char **argv) {{
         if refs:
             return 'medium'
         return 'low'
-    # =================================================================
-    # Threat classification
-    # =================================================================
     def _classify_threat(self, analysis_results: Dict) -> ThreatReport:
         packing = self._detect_packing()
         crypto = self._detect_crypto_constants()
@@ -2443,7 +2786,6 @@ int main(int argc, char **argv) {{
                 f"(high: {sum(1 for i in injection if i['confidence']=='high')})")
             for i in injection:
                 mitre.add(i['mitre'])
-        # Shellcode adds a lot: this is a strong signal even without network
         if shellcode:
             high_sc = sum(1 for s in shellcode if s.get('confidence') == 'high')
             score += min(40, len(shellcode) * 8 + high_sc * 5)
@@ -2488,7 +2830,7 @@ int main(int argc, char **argv) {{
         if (packing.get('is_packed') and score < 41
                 and not (persistence or injection or anti_debug or shellcode)):
             verdict = 'PACKED_PROGRAM'
-        return ThreatReport(
+        report = ThreatReport(
             verdict=verdict,
             score=round(score, 1),
             reasons=reasons,
@@ -2503,12 +2845,24 @@ int main(int argc, char **argv) {{
             anti_debug_indicators=anti_debug,
             injection_indicators=injection,
             shellcode_indicators=shellcode,
+            playbook_matches=[],
             mitre_techniques=sorted(mitre),
             notes=[],
         )
-    # =================================================================
-    # YARA rule generation
-    # =================================================================
+        # Playbook matching (behavioral families)
+        if getattr(self, 'enable_playbooks', True):
+            try:
+                threat_dict = asdict(report)
+                matches = self._match_playbooks(threat_dict)
+                report.playbook_matches = [asdict(m) for m in matches]
+                if matches:
+                    top = matches[0]
+                    logger.info(
+                        f"Playbook match: {top.category} "
+                        f"({top.confidence:.2f}) — signals: {', '.join(top.matched_signals[:4])}")
+            except Exception as e:
+                logger.warning(f"Playbook matching failed: {e}")
+        return report
     def _generate_yara_rule(self, analysis_results: Dict,
                             name: Optional[str] = None) -> str:
         threat = analysis_results.get('threat_analysis') or {}
@@ -2529,6 +2883,10 @@ int main(int argc, char **argv) {{
                 f'        mitre = "{" ".join(threat["mitre_techniques"])}"')
         if threat.get('packer_name'):
             meta_lines.append(f'        packer = "{threat["packer_name"]}"')
+        if threat.get('playbook_matches'):
+            top = threat['playbook_matches'][0]
+            meta_lines.append(
+                f'        family = "{top.get("category", "unknown")}"')
         meta_lines.append(
             f'        date = "{time.strftime("%Y-%m-%d")}"')
         strings_block: List[str] = []
@@ -2593,6 +2951,16 @@ int main(int argc, char **argv) {{
                 strings_block.append(
                     f'        $shellcode_{idx} = {{ {hexstr} }}')
                 idx += 1
+        # Decrypted strings are strong IOCs
+        for ds in (analysis_results.get('decrypted_strings') or [])[:5]:
+            plain = ds.get('decrypted', '') or ''
+            if len(plain) >= 8 and len(plain) <= 200:
+                safe_v = plain.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ')
+                strings_block.append(
+                    f'        $decrypted_{idx} = "{safe_v}" ascii wide')
+                idx += 1
+                if '$decrypted_*' not in strong_groups:
+                    strong_groups.append('$decrypted_*')
         if idx == 0:
             header = [
                 f'rule {name}',
@@ -2671,6 +3039,17 @@ int main(int argc, char **argv) {{
             logger.info("Scanning interesting strings...")
             interesting_strings = self._scan_interesting_strings()
             logger.info(f"Interesting strings: {len(interesting_strings)}")
+            # Auto-decrypt strings
+            decrypted_strings: List[Dict] = []
+            if getattr(self, 'enable_auto_decrypt', True):
+                logger.info("Attempting auto-decrypt of encrypted strings...")
+                try:
+                    ds_list = self._auto_decrypt_strings(
+                        max_results=self.auto_decrypt_max)
+                    decrypted_strings = [asdict(d) for d in ds_list]
+                    logger.info(f"Decrypted strings: {len(decrypted_strings)}")
+                except Exception as e:
+                    logger.warning(f"Auto-decrypt failed: {e}")
             import_export_info = self._get_imports_and_exports()
             total_vulns = sum(len(f.vulnerabilities) for f in analyzed_functions)
             total_funcs = len(analyzed_functions)
@@ -2686,6 +3065,7 @@ int main(int argc, char **argv) {{
                 'import_export': import_export_info,
                 'functions': analyzed_functions,
                 'interesting_strings': interesting_strings,
+                'decrypted_strings': decrypted_strings,
                 'statistics': {
                     'total_functions': total_funcs,
                     'total_vulnerabilities': total_vulns,
@@ -2693,6 +3073,7 @@ int main(int argc, char **argv) {{
                     'vulnerable_functions': len(vuln_funcs),
                     'unreachable_findings': unreachable_vulns,
                     'interesting_strings': len(interesting_strings),
+                    'decrypted_strings': len(decrypted_strings),
                     'analysis_time_seconds': time.time() - start_time,
                 },
                 'timestamp': time.strftime('%Y-%m-%d %H:%M:%S')
@@ -2704,7 +3085,7 @@ int main(int argc, char **argv) {{
             if unreachable_vulns:
                 logger.info(f"Findings in unreachable functions: {unreachable_vulns}")
             if getattr(self, 'enable_threat_classification', True):
-                logger.info("Classifying threat (packing/crypto/IOC/shellcode)...")
+                logger.info("Classifying threat (packing/crypto/IOC/shellcode/playbooks)...")
                 try:
                     threat = self._classify_threat(analysis_results)
                     analysis_results['threat_analysis'] = asdict(threat)
@@ -2713,6 +3094,11 @@ int main(int argc, char **argv) {{
                         f"(score {threat.score:.1f}/100) — "
                         f"{'; '.join(threat.reasons[:3]) if threat.reasons else 'no signals'}"
                     )
+                    if threat.playbook_matches:
+                        top_pb = threat.playbook_matches[0]
+                        logger.info(
+                            f"Likely family: {top_pb.get('category', '?')} "
+                            f"({top_pb.get('confidence', 0):.2f})")
                 except Exception as e:
                     logger.warning(f"Threat classification failed: {e}")
                     analysis_results['threat_analysis'] = None
@@ -2759,6 +3145,7 @@ int main(int argc, char **argv) {{
         top = all_findings[:max_findings]
         mitigations = analysis_results.get('mitigations') or self.mitigations or {}
         strings = analysis_results.get('interesting_strings', [])
+        decrypted = analysis_results.get('decrypted_strings', [])
         lines = []
         lines.append("=" * 80)
         lines.append("RESUME — TOP FINDINGS")
@@ -2797,6 +3184,17 @@ int main(int argc, char **argv) {{
             if threat.get('crypto_detected'):
                 lines.append("Crypto   : " + ", ".join(
                     c['algo'] for c in threat['crypto_detected']))
+            # Playbook matches (families)
+            if threat.get('playbook_matches'):
+                lines.append("Likely family:")
+                for pb in threat['playbook_matches'][:3]:
+                    lines.append(
+                        f"  - {pb.get('category', '?')} "
+                        f"(confidence {pb.get('confidence', 0):.2f}) — "
+                        f"{pb.get('description', '')}")
+                    signals = pb.get('matched_signals', [])
+                    if signals:
+                        lines.append(f"      signals: {', '.join(signals)}")
             iocs = threat.get('iocs', {}) or {}
             if iocs.get('urls'):
                 lines.append(f"URLs     : {len(iocs['urls'])}")
@@ -2842,6 +3240,21 @@ int main(int argc, char **argv) {{
                 lines.append("Entry    : ANOMALY DETECTED")
             if threat.get('anomalous_sections'):
                 lines.append(f"Sections : {len(threat['anomalous_sections'])} anomalous")
+            lines.append("")
+        # Decrypted strings section
+        if decrypted:
+            lines.append("=" * 80)
+            lines.append("DECRYPTED STRINGS")
+            lines.append("-" * 80)
+            for ds in decrypted[:20]:
+                lines.append(
+                    f"  [{ds.get('method', '?')}] {ds.get('encrypted_addr', '?')} "
+                    f"-> {ds.get('decrypted', '')!r}")
+                lines.append(
+                    f"      decrypt function: {ds.get('decrypt_function', '?')} "
+                    f"(confidence {ds.get('confidence', 0):.2f})")
+            if len(decrypted) > 20:
+                lines.append(f"  ... (+{len(decrypted) - 20} more)")
             lines.append("")
         if strings:
             lines.append("=" * 80)
@@ -2958,6 +3371,16 @@ int main(int argc, char **argv) {{
                 r.append("  Reasons:")
                 for rr in threat['reasons'][:15]:
                     r.append(f"    - {rr}")
+            if threat.get('playbook_matches'):
+                r.append("  Likely families:")
+                for pb in threat['playbook_matches'][:3]:
+                    r.append(
+                        f"    - {pb.get('category', '?')} "
+                        f"({pb.get('confidence', 0):.2f}): "
+                        f"{pb.get('description', '')}")
+                    signals = pb.get('matched_signals', [])
+                    if signals:
+                        r.append(f"      signals: {', '.join(signals)}")
             iocs = threat.get('iocs', {}) or {}
             total_iocs = sum(len(v) for k, v in iocs.items()
                              if isinstance(v, list) and k != 'hashes')
@@ -2974,8 +3397,19 @@ int main(int argc, char **argv) {{
         r.append(f"  Vulnerabilities: {st.get('total_vulnerabilities', 0)}")
         r.append(f"  In unreachable functions: {st.get('unreachable_findings', 0)}")
         r.append(f"  Interesting strings: {st.get('interesting_strings', 0)}")
+        r.append(f"  Decrypted strings: {st.get('decrypted_strings', 0)}")
         r.append(f"  Time: {st.get('analysis_time_seconds', 0):.2f}s")
         r.append("")
+        decrypted = analysis_results.get('decrypted_strings', [])
+        if decrypted:
+            r.append("DECRYPTED STRINGS:")
+            r.append("-" * 60)
+            for ds in decrypted[:30]:
+                r.append(
+                    f"  [{ds.get('method', '?')}] {ds.get('encrypted_addr', '?')} "
+                    f"-> {ds.get('decrypted', '')!r}")
+                r.append(f"      via {ds.get('decrypt_function', '?')}")
+            r.append("")
         funcs = analysis_results.get('functions', [])
         vuln_funcs = [f for f in funcs if f.vulnerabilities]
         if vuln_funcs:
@@ -3033,14 +3467,11 @@ int main(int argc, char **argv) {{
                 f.write(self.generate_detailed_report(analysis_results))
             return str(fp)
 # =====================================================================
-# Batch mode — analyze a directory of samples and produce a consolidated report
+# Batch mode
 # =====================================================================
 def run_batch_mode(directory: str, output_dir: str,
                    rules_dir: Optional[str] = None,
                    max_workers: int = 1) -> Dict:
-    """Analyze every regular file in `directory` and produce a consolidated
-    summary. Files are processed sequentially (max_workers currently unused
-    but reserved for future parallelism; r2pipe is not thread-safe)."""
     samples_dir = Path(directory)
     if not samples_dir.is_dir():
         logger.error(f"Batch mode: not a directory: {directory}")
@@ -3072,6 +3503,7 @@ def run_batch_mode(directory: str, output_dir: str,
             threat = res.get('threat_analysis') or {}
             iocs = threat.get('iocs', {}) or {}
             mitre = threat.get('mitre_techniques', []) or []
+            top_pb = (threat.get('playbook_matches') or [{}])[0]
             results.append({
                 'sample': sample.name,
                 'path': str(sample),
@@ -3079,11 +3511,14 @@ def run_batch_mode(directory: str, output_dir: str,
                 'score': threat.get('score', 0.0),
                 'is_packed': threat.get('is_packed', False),
                 'packer': threat.get('packer_name'),
+                'family': top_pb.get('category'),
+                'family_conf': top_pb.get('confidence', 0.0),
                 'mitre': mitre,
                 'num_iocs': (
                     len(iocs.get('urls', [])) + len(iocs.get('ips', []))
                     + len(iocs.get('domains', [])) + len(iocs.get('mutexes', []))
                 ),
+                'decrypted': len(res.get('decrypted_strings', [])),
                 'total_vulns': res.get('statistics', {}).get('total_vulnerabilities', 0),
                 'vulnerable_functions': res.get('statistics', {}).get('vulnerable_functions', 0),
                 'crypto': [c.get('algo') for c in (threat.get('crypto_detected') or [])],
@@ -3095,7 +3530,7 @@ def run_batch_mode(directory: str, output_dir: str,
         except Exception as e:
             logger.error(f"Batch mode failed for {sample.name}: {e}")
             errors.append({'sample': sample.name, 'error': str(e)})
-    # Family clustering: group samples by shared mutex strings
+    # Family clustering by shared mutex
     family_groups: Dict[str, List[str]] = defaultdict(list)
     for r in results:
         sample_name = r['sample']
@@ -3134,14 +3569,13 @@ def run_batch_mode(directory: str, output_dir: str,
             'with_shellcode': sum(1 for r in results if r['shellcode'] > 0),
             'with_persistence': sum(1 for r in results if r['persistence'] > 0),
             'with_injection': sum(1 for r in results if r['injection'] > 0),
+            'with_decrypted_strings': sum(1 for r in results if r['decrypted'] > 0),
         },
     }
-    # Write consolidated JSON
     summary_json = out_root / "batch_summary.json"
     summary_json.write_text(
         json.dumps(summary, ensure_ascii=False, indent=2, default=str),
         encoding='utf-8')
-    # Write Markdown table
     md_lines = []
     md_lines.append(f"# Batch Analysis — {samples_dir}")
     md_lines.append("")
@@ -3157,16 +3591,22 @@ def run_batch_mode(directory: str, output_dir: str,
     md_lines.append(f"- LIKELY_MALWARE: {st['likely_malware']}")
     md_lines.append(f"- PACKED_PROGRAM: {st['packed']}")
     md_lines.append("")
+    md_lines.append(f"- With shellcode: {st['with_shellcode']}")
+    md_lines.append(f"- With persistence: {st['with_persistence']}")
+    md_lines.append(f"- With injection: {st['with_injection']}")
+    md_lines.append(f"- With decrypted strings: {st['with_decrypted_strings']}")
+    md_lines.append("")
     md_lines.append("## Samples")
     md_lines.append("")
-    md_lines.append("| Sample | Verdict | Score | Packed | Packer | Crypto | IOCs | Shellcode | Persist | Inject | Vulns |")
-    md_lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    md_lines.append("| Sample | Verdict | Score | Family | Packed | Crypto | IOCs | Decrypt | Shellcode | Persist | Inject | Vulns |")
+    md_lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in sorted(results, key=lambda x: x['score'], reverse=True):
+        family_str = f"{r['family']} ({r['family_conf']:.2f})" if r['family'] else "-"
         md_lines.append(
-            f"| {r['sample']} | {r['verdict']} | {r['score']:.1f} | "
-            f"{'yes' if r['is_packed'] else 'no'} | {r['packer'] or '-'} | "
-            f"{','.join(r['crypto']) or '-'} | {r['num_iocs']} | {r['shellcode']} | "
-            f"{r['persistence']} | {r['injection']} | {r['total_vulns']} |")
+            f"| {r['sample']} | {r['verdict']} | {r['score']:.1f} | {family_str} | "
+            f"{'yes' if r['is_packed'] else 'no'} | "
+            f"{','.join(r['crypto']) or '-'} | {r['num_iocs']} | {r['decrypted']} | "
+            f"{r['shellcode']} | {r['persistence']} | {r['injection']} | {r['total_vulns']} |")
     md_lines.append("")
     if families:
         md_lines.append("## Family Clusters (shared mutexes)")
@@ -3215,12 +3655,12 @@ def main():
             "Flags --llm-* have precedence over environment variables.\n"
         ),
     )
-    parser.add_argument("binary_path", nargs='?', help="Path to binary (or directory in --batch mode)")
+    parser.add_argument("binary_path", nargs='?',
+                        help="Path to binary (or directory in --batch mode)")
     parser.add_argument("--output-dir", "-o", default="./analysis_output")
-    # Plugin system
     parser.add_argument("--rules", default=None,
-                        help="Directory with custom rules (*.yaml, *.yml, *.json)")
-    # LLM
+                        help="Directory with custom rules and playbooks "
+                             "(*.yaml, *.yml, *.json)")
     parser.add_argument("--llm", "-L", "--L", action="store_true", dest="llm",
                         help="Verify findings with local LLM (Colibri)")
     parser.add_argument("--llm-top", type=int,
@@ -3249,44 +3689,41 @@ def main():
                         help="Second pass: search for false negatives (audit)")
     parser.add_argument("--llm-audit-only", action="store_true",
                         help="Only audit (skip verification)")
-    # Harnesses
     parser.add_argument("--gen-harnesses", action="store_true",
                         help="Generate C harness for each high-confidence finding")
     parser.add_argument("--harness-min-conf", type=float, default=0.8)
-    # Delta
     parser.add_argument("--compare", metavar="BASELINE_JSON",
                         help="Compare with previous analysis and produce delta")
-    # Threat classification
     parser.add_argument("--no-threat", action="store_true",
                         help="Skip threat classification (packing/crypto/IOC/shellcode)")
-    # YARA
+    parser.add_argument("--no-playbooks", action="store_true",
+                        help="Skip playbook matching (behavioral family classification)")
+    parser.add_argument("--no-decrypt", action="store_true",
+                        help="Skip auto-decrypt of encrypted strings via ESIL")
+    parser.add_argument("--decrypt-max", type=int, default=20,
+                        help="Max decrypted strings to recover (default: 20)")
     parser.add_argument("--gen-yara", action="store_true",
                         help="Generate a YARA rule for this binary")
     parser.add_argument("--yara-name", default=None,
                         help="Custom name for the YARA rule")
-    # Ghidra export
     parser.add_argument("--ghidra", action="store_true",
                         help="Export bookmarks/comments as a Ghidra Python script")
-    # ESIL emulation
     parser.add_argument("--emulate", metavar="ADDR", default=None,
                         help="Emulate the function at ADDR using ESIL")
     parser.add_argument("--emulate-arg", action="append", default=None,
                         metavar="REG=VAL",
-                        help="Register setup for emulation (e.g. rdi=0x10000). "
-                             "Can be repeated.")
+                        help="Register setup for emulation (e.g. rdi=0x10000). Repeatable.")
     parser.add_argument("--emulate-mem", action="append", default=None,
                         metavar="ADDR=DATA",
-                        help="Memory setup for emulation (e.g. 0x10000=AAAA). "
-                             "Can be repeated.")
+                        help="Memory setup for emulation (e.g. 0x10000=AAAA). Repeatable.")
     parser.add_argument("--emulate-dump", default=None,
                         help="Register or address to dump 64 bytes after emulation")
     parser.add_argument("--emulate-steps", type=int, default=2000,
                         help="Max ESIL steps (default: 2000)")
-    # Batch mode
     parser.add_argument("--batch", action="store_true",
                         help="Batch mode: analyze every file in binary_path directory")
     args = parser.parse_args()
-    # Batch mode does not require binary_path to be a single file
+    # Batch mode
     if args.batch:
         if not args.binary_path:
             print("Error: --batch requires a directory path as first argument")
@@ -3314,6 +3751,7 @@ def main():
             print(f"With shellcode   : {st['with_shellcode']}")
             print(f"With persistence : {st['with_persistence']}")
             print(f"With injection   : {st['with_injection']}")
+            print(f"With decrypts    : {st['with_decrypted_strings']}")
             if summary.get('families'):
                 print(f"\nFamily clusters : {len(summary['families'])}")
                 for fam in summary['families']:
@@ -3339,8 +3777,12 @@ def main():
             args.binary_path, output_dir=args.output_dir,
             rules_dir=args.rules)
         analyzer.enable_threat_classification = not args.no_threat
+        analyzer.enable_playbooks = not args.no_playbooks
+        analyzer.enable_auto_decrypt = not args.no_decrypt
+        analyzer.auto_decrypt_max = args.decrypt_max
         if args.rules:
             logger.info(f"Custom rules loaded: {analyzer.rules_loaded}")
+            logger.info(f"Playbooks available: {len(analyzer._playbooks)}")
         print(f"Starting analysis: {args.binary_path}")
         results = analyzer.run_full_analysis()
         if 'error' in results:
@@ -3355,15 +3797,13 @@ def main():
         print(f"  JSON  : {jf}")
         print(f"  TXT   : {tf}")
         print(f"  RESUME: {rf}")
-        # Ghidra export
         if args.ghidra:
             print("\n" + "=" * 80)
             print("GHIDRA EXPORT")
             print("=" * 80)
             ghidra_path = analyzer._export_ghidra_script(results)
             print(f"Ghidra script: {ghidra_path}")
-            print("Load it in Ghidra via: Window > Script Manager > Run Script")
-        # ESIL emulation
+            print("Load in Ghidra via: Window > Script Manager > Run Script")
         if args.emulate:
             print("\n" + "=" * 80)
             print("ESIL EMULATION")
@@ -3399,7 +3839,6 @@ def main():
                     print(f"  memory[{args.emulate_dump}] = {emu['memory_dump']}")
             else:
                 print(f"Emulation failed: {emu.get('error')}")
-        # Harnesses
         if args.gen_harnesses:
             print("\n" + "=" * 80)
             print("FUZZ HARNESS GENERATION")
@@ -3413,7 +3852,6 @@ def main():
                       f"{analyzer.output_dir / 'harnesses'}/")
             else:
                 print("  No harness generated.")
-        # Delta
         if args.compare:
             print("\n" + "=" * 80)
             print("DELTA ANALYSIS")
@@ -3438,7 +3876,6 @@ def main():
                 json.dumps(delta, ensure_ascii=False, indent=2, default=str),
                 encoding='utf-8')
             print(f"\nDelta saved: {delta_path}")
-        # LLM verification
         if args.llm:
             print("\n" + "=" * 80)
             print("LLM VERIFICATION")
@@ -3472,7 +3909,6 @@ def main():
             print(f"\nVerification completed:")
             print(f"  Verdicts: {analyzer.output_dir / 'verified.json'}")
             print(f"  Summary : {analyzer.output_dir / 'resume_verified.txt'}")
-        # YARA generation
         if args.gen_yara:
             print("\n" + "=" * 80)
             print("YARA RULE GENERATION")
