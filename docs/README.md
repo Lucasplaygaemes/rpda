@@ -69,4 +69,4 @@ python rdpa.py _program_name_
 
 And there you go! For a more detailed and comprehensive guide go to [USAGE.](/docs/USAGE.MD).
 
-The output file is massive, and can be confusing at firts, It's highly recommandable you go chefe the [GUIDE.md](/docs/GUIDE.md) file.
+The output file is massive, and can be confusing at first, It's highly recommendable you go check the [GUIDE.md](/docs/GUIDE.md) file.
