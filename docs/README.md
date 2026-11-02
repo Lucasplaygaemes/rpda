@@ -56,6 +56,7 @@ git clone https://github.com/lucasplaygaemes/rpda
 cd rpda
 pip install r2pipe pyyaml
 ```
+
 To see the full installation guide go to [INSTALL.md](/docs/.INSTALL.md)
 
 ## Usage
@@ -65,9 +66,7 @@ The main syntax is pretty simple.
 ```
 python rdpa.py _program_name_
 ```
-And there you go! For a more detailed and comprehensive guide go to [USAGE.MD](/docs/USAGE.MD).
 
+And there you go! For a more detailed and comprehensive guide go to [USAGE.](/docs/USAGE.MD).
 
-
-
-For a more detailed u
+The output file is massive, and can be confusing at firts, It's highly recommandable you go chefe the [GUIDE.md](/docs/GUIDE.md) file.
