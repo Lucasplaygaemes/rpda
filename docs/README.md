@@ -54,7 +54,7 @@ sudo apt install radare2            # Debian/Ubuntu
 r2pm init
 r2pm -ci r2ghidra r2dec
 # RPDA
-git clone https://github.com/<you>/rpda
+git clone https://github.com/lucasplaygaemes/rpda
 cd rpda
 pip install r2pipe pyyaml
 ```
