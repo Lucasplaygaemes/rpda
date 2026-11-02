@@ -1,0 +1,322 @@
+import argparse
+import traceback
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import defaultdict, deque
+from dataclasses import asdict, is_dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+from .config import HAS_YAML, _yaml, logger
+from .constants import *
+from .models import *
+from .models import _normalize_to_dict
+from .analyzer import ReverseEngineerAnalyzer
+from .batch import run_batch_mode
+from .config import _env_int, _env_str
+def main():
+    parser = argparse.ArgumentParser(
+        description="Reverse-engineering of binaries with Radare2.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  python rpda.py /usr/bin/ls\n"
+            "  python rpda.py -L -V --llm-stream /usr/bin/ls\n"
+            "  python rpda.py --gen-harnesses /usr/bin/ls\n"
+            "  python rpda.py --gen-yara /usr/bin/ls\n"
+            "  python rpda.py --compare analysis_output/analysis_OLD.json /usr/bin/ls\n"
+            "  python rpda.py --rules ./rules /usr/bin/ls\n"
+            "  python rpda.py --ghidra /usr/bin/ls\n"
+            "  python rpda.py --emulate 0x401234 --emulate-arg rdi=buf --emulate-dump rdi /usr/bin/ls\n"
+            "  python rpda.py --batch ./samples -o ./batch_output\n"
+            "\n"
+            "Supported environment variables (LLM):\n"
+            "  RPDA_LLM_URL      base URL    (default: http://127.0.0.1:8000/v1)\n"
+            "  RPDA_LLM_API_KEY  API key     (default: empty = no Authorization)\n"
+            "  RPDA_LLM_MODEL    model       (default: qwen3-colibri)\n"
+            "  RPDA_LLM_TIMEOUT  timeout sec (default: 600)\n"
+            "  RPDA_LLM_TOP      top-N       (default: 10)\n"
+            "  RPDA_LLM_MAX_LINES line limit (default: 300)\n"
+            "\n"
+            "Flags --llm-* have precedence over environment variables.\n"
+        ),
+    )
+    parser.add_argument("binary_path", nargs='?',
+                        help="Path to binary (or directory in --batch mode)")
+    parser.add_argument("--output-dir", "-o", default="./analysis_output")
+    parser.add_argument("--rules", default=None,
+                        help="Directory with custom rules and playbooks "
+                             "(*.yaml, *.yml, *.json)")
+    parser.add_argument("--llm", "-L", "--L", action="store_true", dest="llm",
+                        help="Verify findings with local LLM (Colibri)")
+    parser.add_argument("--llm-top", type=int,
+                        default=_env_int("RPDA_LLM_TOP", 10),
+                        help="Top-N findings (or RPDA_LLM_TOP)")
+    parser.add_argument("--llm-max-lines", type=int,
+                        default=_env_int("RPDA_LLM_MAX_LINES", 300),
+                        help="Max pseudocode lines (or RPDA_LLM_MAX_LINES)")
+    parser.add_argument("--llm-model",
+                        default=_env_str("RPDA_LLM_MODEL", "qwen3-colibri"),
+                        help="Model (or RPDA_LLM_MODEL)")
+    parser.add_argument("--llm-url",
+                        default=_env_str("RPDA_LLM_URL", "http://127.0.0.1:8000/v1"),
+                        help="Base URL (or RPDA_LLM_URL)")
+    parser.add_argument("--llm-api-key",
+                        default=_env_str("RPDA_LLM_API_KEY", ""),
+                        help="API key (or RPDA_LLM_API_KEY). Empty = no Authorization")
+    parser.add_argument("--llm-timeout", type=int,
+                        default=_env_int("RPDA_LLM_TIMEOUT", 600),
+                        help="Timeout (sec) (or RPDA_LLM_TIMEOUT)")
+    parser.add_argument("--llm-no-tools", action="store_true")
+    parser.add_argument("--llm-tool-rounds", type=int, default=3)
+    parser.add_argument("--llm-verbose", "-V", action="store_true")
+    parser.add_argument("--llm-stream", action="store_true")
+    parser.add_argument("--llm-audit", action="store_true",
+                        help="Second pass: search for false negatives (audit)")
+    parser.add_argument("--llm-audit-only", action="store_true",
+                        help="Only audit (skip verification)")
+    parser.add_argument("--gen-harnesses", action="store_true",
+                        help="Generate C harness for each high-confidence finding")
+    parser.add_argument("--harness-min-conf", type=float, default=0.8)
+    parser.add_argument("--compare", metavar="BASELINE_JSON",
+                        help="Compare with previous analysis and produce delta")
+    parser.add_argument("--no-threat", action="store_true",
+                        help="Skip threat classification (packing/crypto/IOC/shellcode)")
+    parser.add_argument("--no-playbooks", action="store_true",
+                        help="Skip playbook matching (behavioral family classification)")
+    parser.add_argument("--no-decrypt", action="store_true",
+                        help="Skip auto-decrypt of encrypted strings via ESIL")
+    parser.add_argument("--decrypt-max", type=int, default=20,
+                        help="Max decrypted strings to recover (default: 20)")
+    parser.add_argument("--gen-yara", action="store_true",
+                        help="Generate a YARA rule for this binary")
+    parser.add_argument("--yara-name", default=None,
+                        help="Custom name for the YARA rule")
+    parser.add_argument("--ghidra", action="store_true",
+                        help="Export bookmarks/comments as a Ghidra Python script")
+    parser.add_argument("--emulate", metavar="ADDR", default=None,
+                        help="Emulate the function at ADDR using ESIL")
+    parser.add_argument("--emulate-arg", action="append", default=None,
+                        metavar="REG=VAL",
+                        help="Register setup for emulation (e.g. rdi=0x10000). Repeatable.")
+    parser.add_argument("--emulate-mem", action="append", default=None,
+                        metavar="ADDR=DATA",
+                        help="Memory setup for emulation (e.g. 0x10000=AAAA). Repeatable.")
+    parser.add_argument("--emulate-dump", default=None,
+                        help="Register or address to dump 64 bytes after emulation")
+    parser.add_argument("--emulate-steps", type=int, default=2000,
+                        help="Max ESIL steps (default: 2000)")
+    parser.add_argument("--batch", action="store_true",
+                        help="Batch mode: analyze every file in binary_path directory")
+    args = parser.parse_args()
+    # Batch mode
+    if args.batch:
+        if not args.binary_path:
+            print("Error: --batch requires a directory path as first argument")
+            sys.exit(1)
+        if not os.path.isdir(args.binary_path):
+            print(f"Error: not a directory: {args.binary_path}")
+            sys.exit(1)
+        try:
+            summary = run_batch_mode(
+                args.binary_path, args.output_dir,
+                rules_dir=args.rules)
+            if 'error' in summary:
+                print(f"Error: {summary['error']}")
+                sys.exit(1)
+            st = summary['statistics']
+            print("\n" + "=" * 80)
+            print("BATCH SUMMARY")
+            print("=" * 80)
+            print(f"Samples analyzed : {summary['analyzed']}/{summary['total_samples']}")
+            print(f"NORMAL           : {st['normal']}")
+            print(f"SUSPICIOUS       : {st['suspicious']}")
+            print(f"POSSIBLY_INFECTED: {st['possibly_infected']}")
+            print(f"LIKELY_MALWARE   : {st['likely_malware']}")
+            print(f"PACKED_PROGRAM   : {st['packed']}")
+            print(f"With shellcode   : {st['with_shellcode']}")
+            print(f"With persistence : {st['with_persistence']}")
+            print(f"With injection   : {st['with_injection']}")
+            print(f"With decrypts    : {st['with_decrypted_strings']}")
+            if summary.get('families'):
+                print(f"\nFamily clusters : {len(summary['families'])}")
+                for fam in summary['families']:
+                    print(f"  - {fam['mutex']}: {', '.join(fam['samples'])}")
+            print(f"\nSummary: {args.output_dir}/batch_summary.json")
+            print(f"         {args.output_dir}/batch_summary.md")
+            sys.exit(0)
+        except Exception as e:
+            print(f"Error in batch mode: {e}")
+            logger.error(f"Batch mode error: {e}")
+            traceback.print_exc()
+            sys.exit(1)
+    # Single-file mode
+    if not args.binary_path:
+        print("Usage: python rpda.py <binary_path> [options]")
+        print("       python rpda.py --batch <directory> [options]")
+        sys.exit(1)
+    if not os.path.exists(args.binary_path):
+        print(f"Error: file not found: {args.binary_path}")
+        sys.exit(1)
+    try:
+        with ReverseEngineerAnalyzer(
+                args.binary_path, output_dir=args.output_dir,
+                rules_dir=args.rules) as analyzer:
+            analyzer.enable_threat_classification = not args.no_threat
+            analyzer.enable_playbooks = not args.no_playbooks
+            analyzer.enable_auto_decrypt = not args.no_decrypt
+            analyzer.auto_decrypt_max = args.decrypt_max
+            if args.rules:
+                logger.info(f"Custom rules loaded: {analyzer.rules_loaded}")
+                logger.info(f"Playbooks available: {len(analyzer._playbooks)}")
+            print(f"Starting analysis: {args.binary_path}")
+            results = analyzer.run_full_analysis()
+            if 'error' in results:
+                print(f"Error: {results['error']}")
+                sys.exit(1)
+            print("\n" + "=" * 80)
+            print(analyzer.generate_detailed_report(results))
+            jf = analyzer.save_analysis_results(results, 'json')
+            tf = analyzer.save_analysis_results(results, 'txt')
+            rf = analyzer.generate_resume_file(results)
+            print(f"\nFiles saved:")
+            print(f"  JSON  : {jf}")
+            print(f"  TXT   : {tf}")
+            print(f"  RESUME: {rf}")
+            if args.ghidra:
+                print("\n" + "=" * 80)
+                print("GHIDRA EXPORT")
+                print("=" * 80)
+                ghidra_path = analyzer._export_ghidra_script(results)
+                print(f"Ghidra script: {ghidra_path}")
+                print("Load in Ghidra via: Window > Script Manager > Run Script")
+            if args.emulate:
+                print("\n" + "=" * 80)
+                print("ESIL EMULATION")
+                print("=" * 80)
+                reg_setup = {}
+                if args.emulate_arg:
+                    for pair in args.emulate_arg:
+                        if '=' in pair:
+                            k, v = pair.split('=', 1)
+                            reg_setup[k.strip()] = v.strip()
+                mem_setup = {}
+                if args.emulate_mem:
+                    for pair in args.emulate_mem:
+                        if '=' in pair:
+                            k, v = pair.split('=', 1)
+                            mem_setup[k.strip()] = v.strip()
+                emu = analyzer._emulate_function(
+                    args.emulate,
+                    register_setup=reg_setup or None,
+                    memory_setup=mem_setup or None,
+                    max_steps=args.emulate_steps,
+                    dump_at=args.emulate_dump,
+                )
+                if emu.get('success'):
+                    print(f"Emulation of {args.emulate}: OK")
+                    interesting = ('rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi',
+                                   'rip', 'rsp', 'rbp', 'eax', 'ebx', 'ecx',
+                                   'edx', 'eip', 'esp', 'ebp')
+                    for reg in interesting:
+                        if reg in emu['registers']:
+                            print(f"  {reg} = {emu['registers'][reg]}")
+                    if emu.get('memory_dump'):
+                        print(f"  memory[{args.emulate_dump}] = {emu['memory_dump']}")
+                else:
+                    print(f"Emulation failed: {emu.get('error')}")
+            if args.gen_harnesses:
+                print("\n" + "=" * 80)
+                print("FUZZ HARNESS GENERATION")
+                print("=" * 80)
+                harnesses = analyzer._generate_fuzz_harnesses(
+                    results, min_conf=args.harness_min_conf)
+                if harnesses:
+                    for h in harnesses:
+                        print(f"  {h}")
+                    print(f"\nTotal: {len(harnesses)} harness(es) in "
+                          f"{analyzer.output_dir / 'harnesses'}/")
+                else:
+                    print("  No harness generated.")
+            if args.compare:
+                print("\n" + "=" * 80)
+                print("DELTA ANALYSIS")
+                print("=" * 80)
+                delta = analyzer.compare_analyses(args.compare, results)
+                s = delta['summary']
+                print(f"Baseline  : {s['baseline_total']}")
+                print(f"Current   : {s['current_total']}")
+                print(f"New       : {s['new']}")
+                print(f"Fixed     : {s['fixed']}")
+                print(f"Unchanged : {s['unchanged']}")
+                if delta['new']:
+                    print("\nNEW FINDINGS:")
+                    for v in delta['new'][:20]:
+                        print(f"  [{v['severity']:.1f}] {v['type']} — {v['function']}")
+                if delta['fixed']:
+                    print("\nFIXED FINDINGS:")
+                    for v in delta['fixed'][:20]:
+                        print(f"  [{v['severity']:.1f}] {v['type']} — {v['function']}")
+                delta_path = analyzer.output_dir / f"delta_{time.strftime('%Y%m%d_%H%M%S')}.json"
+                delta_path.write_text(
+                    json.dumps(delta, ensure_ascii=False, indent=2, default=str),
+                    encoding='utf-8')
+                print(f"\nDelta saved: {delta_path}")
+            if args.llm:
+                print("\n" + "=" * 80)
+                print("LLM VERIFICATION")
+                print("=" * 80)
+                try:
+                    from llm_verify import LLMVerifier
+                except ImportError:
+                    print("Error: llm_verify.py not found in current directory.")
+                    sys.exit(1)
+                verifier = LLMVerifier(
+                    base_url=args.llm_url,
+                    api_key=args.llm_api_key,
+                    model=args.llm_model,
+                    timeout=args.llm_timeout,
+                    max_code_lines=args.llm_max_lines,
+                    top_n=args.llm_top,
+                    output_dir=str(analyzer.output_dir),
+                    analyzer=analyzer,
+                    use_tools=not args.llm_no_tools,
+                    max_tool_rounds=args.llm_tool_rounds,
+                    verbose=args.llm_verbose,
+                    stream=args.llm_stream,
+                    audit=args.llm_audit,
+                    audit_only=args.llm_audit_only,
+                )
+                verifier.run_from_dict(
+                    results,
+                    out_json="verified.json",
+                    out_txt="resume_verified.txt",
+                )
+                print(f"\nVerification completed:")
+                print(f"  Verdicts: {analyzer.output_dir / 'verified.json'}")
+                print(f"  Summary : {analyzer.output_dir / 'resume_verified.txt'}")
+            if args.gen_yara:
+                print("\n" + "=" * 80)
+                print("YARA RULE GENERATION")
+                print("=" * 80)
+                yara_text = analyzer._generate_yara_rule(results, name=args.yara_name)
+                safe = re.sub(r'[^A-Za-z0-9_]', '_',
+                              (results.get('binary_info') or {}).get('name', 'unknown'))
+                yara_path = analyzer.output_dir / f"{safe}.yar"
+                yara_path.write_text(yara_text, encoding='utf-8')
+                print(yara_text)
+                print(f"Rule saved: {yara_path}")
+            print("\nAnalysis completed!")
+    except Exception as e:
+        print(f"Error: {e}")
+        logger.error(f"Error: {e}")
+        traceback.print_exc()
+        sys.exit(1)
+

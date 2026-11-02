@@ -1,0 +1,192 @@
+"""Classe principal ReverseEngineerAnalyzer: compõe os mixins e orquestra o pipeline."""
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import defaultdict, deque
+from dataclasses import asdict, is_dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+from .config import HAS_YAML, _yaml, logger
+from .constants import *
+from .models import *
+from .models import _normalize_to_dict
+from .radare import RadareMixin
+from .rules import RulesMixin
+from .vulnerabilities import VulnerabilityMixin
+from .threat import ThreatMixin
+from .decrypt import DecryptMixin
+from .reporting import ReportMixin
+class ReverseEngineerAnalyzer(RadareMixin, RulesMixin, VulnerabilityMixin, ThreatMixin, DecryptMixin, ReportMixin):
+    def __init__(self, binary_path: str, output_dir: str = "./analysis_output",
+                 rules_dir: Optional[str] = None):
+        self.binary_path = binary_path
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(exist_ok=True)
+        if not self._check_radare2():
+            raise Exception("Radare2 not found. Please install Radare2.")
+        self.r2 = None
+        self._connect_to_radare2()
+        self.analysis_timeout = 60
+        self.max_functions = 1000
+        self.vulnerability_patterns = self._load_vulnerability_patterns()
+        self.security_rules = self._load_security_rules()
+        self.rules_loaded = 0
+        self._playbooks: List[Dict] = list(DEFAULT_PLAYBOOKS.get('playbooks', []))
+        if rules_dir:
+            self._load_external_rules(rules_dir)
+            self._load_external_playbooks(rules_dir)
+        self._decompiler_chain = self._detect_available_decompilers()
+        logger.info(f"Decompiler chain detected: {self._decompiler_chain}")
+        self.mitigations = self._get_mitigations()
+        logger.info(f"Mitigations detected: {self.mitigations}")
+        self._layout_cache: Dict[str, Dict] = {}
+        self._taint_map: Dict[str, Dict] = {}
+        self._params_cache: Dict[str, List[str]] = {}
+        self._decompiler_calls_cache: Dict[str, Dict[str, Set[str]]] = {}
+        self._call_graph: Dict[str, Dict[str, Set[str]]] = {'forward': {}, 'reverse': {}}
+        self._reachable: Set[str] = set()
+        logger.info(f"Initializing analysis for: {binary_path}")
+        self.resume_min_confidence = 0.70
+        self.resume_max_findings = 30
+        self.resume_max_code_lines = 300
+        self.enable_threat_classification = True
+        self.enable_playbooks = True
+        self.enable_auto_decrypt = True
+        self.auto_decrypt_max = 20
+        # Cache and lifecycle
+        self._functions_cache: Optional[List[Dict]] = None
+        self._closed: bool = False
+    def quit(self):
+        """Close the Radare2 pipe and terminate the subprocess if still running."""
+        if getattr(self, '_closed', False):
+            return
+        self._closed = True
+        try:
+            if self.r2 is not None:
+                try:
+                    # r2pipe and r2mini both expose .quit()
+                    self.r2.quit()
+                except Exception:
+                    pass
+                self.r2 = None
+        except Exception:
+            pass
+    def __del__(self):
+        try:
+            self.quit()
+        except Exception:
+            pass
+    def __enter__(self):
+        return self
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.quit()
+        return False
+    def run_full_analysis(self) -> Dict:
+        logger.info("Starting full analysis...")
+        start_time = time.time()
+        try:
+            binary_info = self._get_binary_info()
+            functions = self._get_functions()
+            if not functions:
+                logger.warning("No functions found")
+                return {'error': 'No functions found'}
+            self._call_graph = self._build_call_graph()
+            n_edges = sum(len(v) for v in self._call_graph['forward'].values())
+            logger.info(f"Call graph: {n_edges} edges")
+            self._reachable = self._compute_reachability(functions)
+            logger.info(f"Reachable functions: {len(self._reachable)}")
+            functions = functions[:self.max_functions]
+            logger.info(f"Analyzing {len(functions)} functions...")
+            analyzed_functions = []
+            for i, func in enumerate(functions):
+                try:
+                    if i % 10 == 0:
+                        logger.info(f"[pass1] {i+1}/{len(functions)}: {func.get('name', '?')}")
+                    analyzed_functions.append(self._analyze_function(func))
+                except Exception as e:
+                    logger.error(f"Error analyzing {i}: {e}")
+                    continue
+            logger.info("[pass2] propagating interprocedural taint (1 level)...")
+            inter_taint = self._propagate_taint_interprocedural(analyzed_functions)
+            logger.info(f"[pass2] {len(inter_taint)} functions with tainted params")
+            logger.info("[pass3] re-scoring (cross-decompiler + reachability)...")
+            self._rescore_with_context(analyzed_functions, inter_taint)
+            logger.info("Scanning interesting strings...")
+            interesting_strings = self._scan_interesting_strings()
+            logger.info(f"Interesting strings: {len(interesting_strings)}")
+            # Auto-decrypt strings
+            decrypted_strings: List[Dict] = []
+            if getattr(self, 'enable_auto_decrypt', True):
+                logger.info("Attempting auto-decrypt of encrypted strings...")
+                try:
+                    ds_list = self._auto_decrypt_strings(
+                        analyzed_functions=analyzed_functions,
+                        max_results=self.auto_decrypt_max)
+                    decrypted_strings = [asdict(d) for d in ds_list]
+                    logger.info(f"Decrypted strings: {len(decrypted_strings)}")
+                except Exception as e:
+                    logger.warning(f"Auto-decrypt failed: {e}")
+            import_export_info = self._get_imports_and_exports()
+            total_vulns = sum(len(f.vulnerabilities) for f in analyzed_functions)
+            total_funcs = len(analyzed_functions)
+            complex_funcs = [f for f in analyzed_functions if f.complexity > 20]
+            vuln_funcs = [f for f in analyzed_functions if f.vulnerabilities]
+            unreachable_vulns = sum(
+                1 for f in analyzed_functions if not f.reachable
+                for _ in f.vulnerabilities
+            )
+            analysis_results = {
+                'binary_info': binary_info,
+                'mitigations': self.mitigations,
+                'import_export': import_export_info,
+                'functions': analyzed_functions,
+                'interesting_strings': interesting_strings,
+                'decrypted_strings': decrypted_strings,
+                'statistics': {
+                    'total_functions': total_funcs,
+                    'total_vulnerabilities': total_vulns,
+                    'complex_functions': len(complex_funcs),
+                    'vulnerable_functions': len(vuln_funcs),
+                    'unreachable_findings': unreachable_vulns,
+                    'interesting_strings': len(interesting_strings),
+                    'decrypted_strings': len(decrypted_strings),
+                    'analysis_time_seconds': time.time() - start_time,
+                },
+                'timestamp': time.strftime('%Y-%m-%d %H:%M:%S')
+            }
+            logger.info(
+                f"Done in {analysis_results['statistics']['analysis_time_seconds']:.2f}s")
+            logger.info(f"Functions: {total_funcs} | Vulnerabilities: {total_vulns}")
+            logger.info(f"Complex functions: {len(complex_funcs)} | Vulnerable: {len(vuln_funcs)}")
+            if unreachable_vulns:
+                logger.info(f"Findings in unreachable functions: {unreachable_vulns}")
+            if getattr(self, 'enable_threat_classification', True):
+                logger.info("Classifying threat (packing/crypto/IOC/shellcode/playbooks)...")
+                try:
+                    threat = self._classify_threat(analysis_results)
+                    analysis_results['threat_analysis'] = asdict(threat)
+                    logger.info(
+                        f"Verdict: {threat.verdict} "
+                        f"(score {threat.score:.1f}/100) — "
+                        f"{'; '.join(threat.reasons[:3]) if threat.reasons else 'no signals'}"
+                    )
+                    if threat.playbook_matches:
+                        top_pb = threat.playbook_matches[0]
+                        logger.info(
+                            f"Likely family: {top_pb.get('category', '?')} "
+                            f"({top_pb.get('confidence', 0):.2f})")
+                except Exception as e:
+                    logger.warning(f"Threat classification failed: {e}")
+                    analysis_results['threat_analysis'] = None
+            return analysis_results
+        except Exception as e:
+            logger.error(f"Analysis error: {e}")
+            return {'error': str(e)}
+            return {'error': str(e)}

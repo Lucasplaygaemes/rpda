@@ -1,0 +1,571 @@
+"""Interface com o radare2: conexão, comandos, decompiladores, call graph, emulação ESIL."""
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import defaultdict, deque
+from dataclasses import asdict, is_dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+from .config import HAS_YAML, _yaml, logger
+from .constants import *
+from .models import *
+from .models import _normalize_to_dict
+class RadareMixin:
+    def _check_radare2(self) -> bool:
+        try:
+            if shutil.which('r2') is not None:
+                return True
+            subprocess.run(['r2', '--version'],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,
+                           check=True)
+            return True
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            return False
+    def _connect_to_radare2(self):
+        try:
+            try:
+                import r2pipe
+                self.r2 = r2pipe.open(self.binary_path, ['-e', 'bin.relocs.apply=true'])
+                logger.info("Connected to Radare2 via r2pipe")
+            except ImportError:
+                logger.warning("r2pipe not installed; using internal r2mini")
+                import r2mini
+                self.r2 = r2mini.open(self.binary_path, ['-e', 'bin.relocs.apply=true'])
+                logger.info("Connected via r2mini (fallback)")
+        except Exception as e:
+            logger.error(f"Failed to connect to Radare2: {e}")
+            raise Exception("Failed to connect to Radare2")
+    def _execute_radare2_command(self, command: str, timeout: int = 30) -> str:
+        try:
+            if self.r2 is None:
+                self._connect_to_radare2()
+            return self.r2.cmd(command)
+        except Exception as e:
+            logger.error(f"Error in r2 command '{command}': {e}")
+            return ""
+    def _normalize_addr(self, addr) -> Optional[str]:
+        if addr is None:
+            return None
+        if isinstance(addr, int):
+            return hex(addr)
+        s = str(addr).strip()
+        if not s:
+            return None
+        try:
+            if s.isdigit():
+                return hex(int(s))
+            if s.lower().startswith('0x'):
+                return hex(int(s, 16))
+        except ValueError:
+            return None
+        return s.lower()
+    def _normalize_line(self, line: str) -> str:
+        if not line:
+            return line
+        line = re.sub(r'\b__\w+?_', '', line)
+        line = re.sub(r'(?<![\w])_([A-Za-z]\w*)', r'\1', line)
+        line = re.sub(
+            r'\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?'
+            r'[A-Za-z_]\w*(?:\s*\*+\s*|\s+)(?=[A-Za-z_*\s])\)', '', line)
+        line = re.sub(r'\(\s*\*\s*([A-Za-z_]\w*)\s*\)', r'\1', line)
+        line = re.sub(r'\s*\(\s*', '(', line)
+        line = re.sub(r'\s*\)\s*', ')', line)
+        line = re.sub(r'\s*,\s*', ', ', line)
+        line = re.sub(r'\s+', ' ', line).strip()
+        return line
+    def _detect_available_decompilers(self) -> List[str]:
+        chain = []
+        try:
+            core_plugins = self._execute_radare2_command('Lc')
+        except Exception:
+            core_plugins = ""
+        if re.search(r'\bpdg\b', core_plugins):
+            chain.append('pdg')
+        if re.search(r'\bpdd\b', core_plugins):
+            chain.append('pdd')
+        chain.append('pdc')
+        chain.append('pdf')
+        return chain
+    def _get_mitigations(self) -> Dict:
+        mitigations = {'pie': False, 'nx': False, 'canary': False,
+                       'relro': 'unknown', 'fortify': False}
+        try:
+            raw = self._execute_radare2_command('iIj')
+            info = {}
+            if raw:
+                try:
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        info = data.get('info', data) or {}
+                    elif isinstance(data, list) and data:
+                        info = data[0] if isinstance(data[0], dict) else {}
+                except json.JSONDecodeError:
+                    pass
+            mitigations['pie'] = bool(info.get('pic', False))
+            mitigations['nx'] = bool(info.get('nx', False))
+            mitigations['canary'] = bool(info.get('canary', False))
+            mitigations['relro'] = info.get('relro', 'unknown') or 'unknown'
+        except Exception:
+            pass
+        try:
+            chk = self._execute_radare2_command('ii~stack_chk')
+            if chk and 'stack_chk' in chk:
+                mitigations['canary'] = True
+            fort = self._execute_radare2_command('ii~_chk')
+            if fort and '_chk' in fort:
+                mitigations['fortify'] = True
+        except Exception:
+            pass
+        return mitigations
+    def _get_stack_layout(self, addr: str) -> Dict[str, Dict]:
+        if addr in self._layout_cache:
+            return self._layout_cache[addr]
+        layout: Dict[str, Dict] = {}
+        try:
+            self._execute_radare2_command(f's {addr}')
+            rawj = self._execute_radare2_command('afvj')
+            if rawj:
+                try:
+                    data = json.loads(rawj)
+                    items = None
+                    if isinstance(data, dict):
+                        items = []
+                        for k in ('vars', 'bpvars', 'spvars', 'regvars'):
+                            v = data.get(k)
+                            if isinstance(v, list):
+                                items.extend(v)
+                        if not items:
+                            for v in data.values():
+                                if isinstance(v, list):
+                                    items.extend(v)
+                    elif isinstance(data, list):
+                        items = data
+                    if items:
+                        for v in items:
+                            if not isinstance(v, dict):
+                                continue
+                            name = v.get('name')
+                            if not name:
+                                continue
+                            type_str = v.get('type', '') or ''
+                            size = v.get('size', 0)
+                            if isinstance(size, str):
+                                m = re.search(r'(\d+)', size)
+                                size = int(m.group(1)) if m else 0
+                            if not size:
+                                m = re.search(r'\[(\d+)\]', str(type_str))
+                                if m:
+                                    size = int(m.group(1))
+                            layout[name] = {'size': int(size) if size else 0, 'type': type_str}
+                        if layout:
+                            self._layout_cache[addr] = layout
+                            return layout
+                except json.JSONDecodeError:
+                    pass
+            raw = self._execute_radare2_command('afvd')
+            if raw:
+                for line in raw.split('\n'):
+                    m = re.match(r'\s*var\s+([A-Za-z_]\w*)\s+(.+?)\s+@\s+', line)
+                    if m:
+                        name = m.group(1)
+                        type_str = m.group(2).strip()
+                        size = 0
+                        tm = re.search(r'\[(\d+)\]', type_str)
+                        if tm:
+                            size = int(tm.group(1))
+                        layout[name] = {'size': size, 'type': type_str}
+        except Exception as e:
+            logger.debug(f"Failed to get stack layout of {addr}: {e}")
+        self._layout_cache[addr] = layout
+        return layout
+    def _get_decompiled_ast(self, addr: str) -> Optional[Dict]:
+        try:
+            self._execute_radare2_command(f's {addr}')
+            for cmd in ('pdgj', 'pddj', 'pdcj'):
+                raw = self._execute_radare2_command(cmd, timeout=45)
+                if not raw or not raw.strip():
+                    continue
+                lowered = raw.strip().lower()
+                if 'command not found' in lowered or 'unknown command' in lowered:
+                    continue
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(data, dict) and any(
+                    k in data for k in ('code', 'ops', 'nodes', 'instructions', 'functions')
+                ):
+                    return data
+                if isinstance(data, list) and data:
+                    return {'ops': data}
+        except Exception:
+            pass
+        return None
+    def _get_decompiled_code(self, addr: str) -> Tuple[str, str]:
+        try:
+            self._execute_radare2_command(f's {addr}')
+            for decompiler in self._decompiler_chain:
+                code = self._execute_radare2_command(decompiler, timeout=45)
+                if code and len(code.strip()) > 5:
+                    lowered = code.lower()
+                    if 'command not found' in lowered or 'unknown command' in lowered:
+                        continue
+                    return code, decompiler
+            return "", "none"
+        except Exception as e:
+            logger.error(f"Error decompiling {addr}: {e}")
+            return "", "error"
+    def _get_decompiled_code_and_ast(self, addr: str):
+        ast = self._get_decompiled_ast(addr)
+        code, decompiler_used = self._get_decompiled_code(addr)
+        return code, ast, decompiler_used
+    def _get_functions(self) -> List[Dict]:
+        if self._functions_cache is not None:
+            return self._functions_cache
+        try:
+            self._execute_radare2_command('aaaa')
+            functions_json = self._execute_radare2_command('aflj')
+            if functions_json:
+                try:
+                    functions = json.loads(functions_json)
+                    if isinstance(functions, list):
+                        self._functions_cache = functions
+                        return functions
+                except json.JSONDecodeError:
+                    pass
+            self._functions_cache = []
+            return []
+        except Exception as e:
+            logger.error(f"Error getting functions: {e}")
+            self._functions_cache = []
+            return []
+    def _get_function_metrics(self, addr: str) -> Dict:
+        try:
+            self._execute_radare2_command(f's {addr}')
+            info_raw = self._execute_radare2_command('afij')
+            if not info_raw:
+                return {}
+            info_list = json.loads(info_raw)
+            if isinstance(info_list, list) and info_list:
+                return info_list[0]
+        except Exception:
+            pass
+        return {}
+    def _parse_function_code(self, code: str) -> List[str]:
+        if not code:
+            return []
+        return [l.strip() for l in code.split('\n')
+                if l.strip() and not l.strip().startswith(';')]
+    def _get_decompiler_calls(self, addr: str) -> Dict[str, Set[str]]:
+        if addr in self._decompiler_calls_cache:
+            return self._decompiler_calls_cache[addr]
+        result: Dict[str, Set[str]] = {}
+        for d in self._decompiler_chain:
+            if d == 'pdf':
+                continue
+            try:
+                self._execute_radare2_command(f's {addr}')
+                code = self._execute_radare2_command(d, timeout=45)
+                if not code or len(code.strip()) < 5:
+                    continue
+                if 'command not found' in code.lower():
+                    continue
+                calls = set()
+                for cname, _ in self._extract_calls_from_line(code):
+                    calls.add(cname.lower())
+                result[d] = calls
+            except Exception:
+                continue
+        self._decompiler_calls_cache[addr] = result
+        return result
+    def _cross_decompiler_agreement(self, addr: str, sink_name: str) -> Tuple[int, List[str]]:
+        dec_calls = self._get_decompiler_calls(addr)
+        if not dec_calls:
+            return 0, []
+        sink_lower = sink_name.lower()
+        matching = [d for d, calls in dec_calls.items() if sink_lower in calls]
+        return len(matching), matching
+    def _build_call_graph(self) -> Dict[str, Dict[str, Set[str]]]:
+        graph = {'forward': defaultdict(set), 'reverse': defaultdict(set)}
+        try:
+            raw = self._execute_radare2_command('agCj')
+            if raw and raw.strip():
+                data = json.loads(raw)
+                edges = data.get('edges', []) if isinstance(data, dict) else []
+                for edge in edges:
+                    frm = edge.get('from') or edge.get('src')
+                    to = edge.get('to') or edge.get('dst')
+                    if frm is None or to is None:
+                        continue
+                    frm_s = self._normalize_addr(frm)
+                    to_s = self._normalize_addr(to)
+                    if not frm_s or not to_s:
+                        continue
+                    graph['forward'][frm_s].add(to_s)
+                    graph['reverse'][to_s].add(frm_s)
+        except Exception as e:
+            logger.warning(f"agCj failed ({e}); empty call graph")
+        return {'forward': dict(graph['forward']),
+                'reverse': dict(graph['reverse'])}
+    def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
+        entries = set()
+        by_name: Dict[str, str] = {}
+        for f in functions:
+            n = f.get('name')
+            a = self._normalize_addr(f.get('addr'))
+            if n and a:
+                by_name[n] = a
+        entry_re = re.compile(
+            r'^(?:sym\.|dbg\.|imp\.|fcn\.|reloc\.)?'
+            r'(main|_start|start|WinMain|wmain|entry0?|entry|init)$',
+            re.IGNORECASE)
+        for fname, faddr in by_name.items():
+            if entry_re.match(fname):
+                entries.add(faddr)
+        try:
+            raw = self._execute_radare2_command('iAj')
+            if raw:
+                info = json.loads(raw)
+                bin_info = info.get('bin', {}) if isinstance(info, dict) else {}
+                entry = bin_info.get('entry') or bin_info.get('baddr')
+                norm = self._normalize_addr(entry)
+                if norm:
+                    entries.add(norm)
+        except Exception:
+            pass
+        try:
+            raw = self._execute_radare2_command('iEj')
+            if raw:
+                exps = json.loads(raw)
+                if isinstance(exps, list):
+                    for e in exps:
+                        if isinstance(e, dict):
+                            v = e.get('vaddr') or e.get('addr')
+                            norm = self._normalize_addr(v)
+                            if norm:
+                                entries.add(norm)
+        except Exception:
+            pass
+        edges_count = sum(len(v) for v in self._call_graph['forward'].values())
+        n_funcs = len([f for f in functions if f.get('addr')])
+        if not entries:
+            logger.warning("No entry point recognized; assuming all reachable")
+            return {self._normalize_addr(f.get('addr')) for f in functions
+                    if f.get('addr')}
+        if edges_count == 0 and n_funcs > 5:
+            logger.warning(
+                f"Empty call graph ({n_funcs} functions, 0 edges); "
+                f"assuming all reachable")
+            return {self._normalize_addr(f.get('addr')) for f in functions
+                    if f.get('addr')}
+        reachable = set(entries)
+        queue = deque(entries)
+        while queue:
+            cur = queue.popleft()
+            for nxt in self._call_graph['forward'].get(cur, set()):
+                if nxt not in reachable:
+                    reachable.add(nxt)
+                    queue.append(nxt)
+        if n_funcs > 0 and len(reachable) < n_funcs * 0.2:
+            logger.warning(
+                f"Low coverage: {len(reachable)}/{n_funcs} "
+                f"({len(reachable)*100//max(n_funcs,1)}%). "
+                f"entries={len(entries)}, edges={edges_count}")
+        logger.info(
+            f"Reachability: entries={len(entries)}, "
+            f"reachable={len(reachable)}/{n_funcs}, "
+            f"edges={edges_count}")
+        return reachable
+    def _get_sections(self) -> List[Dict]:
+        try:
+            raw = self._execute_radare2_command('iSj')
+            data = json.loads(raw) if raw else []
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+    def _get_entrypoint(self) -> Optional[int]:
+        try:
+            raw = self._execute_radare2_command('iej')
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, list) and data:
+                    e = data[0]
+                    v = e.get('vaddr') or e.get('paddr')
+                    if v is not None:
+                        return int(v) if isinstance(v, int) else int(str(v), 16)
+        except Exception:
+            pass
+        return None
+    def _search_hex_pattern(self, hexstr: str, max_hits: int = 3) -> List[int]:
+        try:
+            res = self._execute_radare2_command(f'/x {hexstr}')
+            addrs = []
+            for line in (res or '').split('\n'):
+                m = re.search(r'0x[0-9a-fA-F]+', line)
+                if m:
+                    try:
+                        addrs.append(int(m.group(0), 16))
+                    except ValueError:
+                        pass
+                    if len(addrs) >= max_hits:
+                        break
+            return addrs
+        except Exception:
+            return []
+    def _get_imports_and_exports(self) -> Dict:
+        try:
+            imports = self._execute_radare2_command('ii')
+            exports = self._execute_radare2_command('iE')
+            return {
+                'imports': imports.split('\n') if imports else [],
+                'exports': exports.split('\n') if exports else []
+            }
+        except Exception as e:
+            logger.error(f"Imports/exports error: {e}")
+            return {'imports': [], 'exports': []}
+    def _get_binary_info(self) -> Dict:
+        try:
+            return {
+                'name': os.path.basename(self.binary_path),
+                'path': self.binary_path,
+                'size': self._execute_radare2_command('is'),
+                'architecture': self._execute_radare2_command('iA'),
+                'info': self._execute_radare2_command('i'),
+            }
+        except Exception as e:
+            return {'error': str(e)}
+    def _emulate_function(self, addr, register_setup=None, memory_setup=None,
+                          max_steps=2000, dump_at=None, dump_size: int = 64) -> Dict:
+        result = {
+            'success': False, 'registers': {}, 'memory_dump': None,
+            'steps': 0, 'error': None, 'addr': str(addr),
+        }
+        original_memory: Dict[str, bytes] = {}
+        try:
+            addr_hex = self._normalize_addr(addr) or str(addr)
+            self._execute_radare2_command(f's {addr_hex}')
+            self._execute_radare2_command('aei')
+            self._execute_radare2_command('aeim')
+            self._execute_radare2_command('aeip')
+            if register_setup:
+                for reg, val in register_setup.items():
+                    if isinstance(val, int):
+                        val = hex(val)
+                    self._execute_radare2_command(f'dr {reg}={val}')
+            if memory_setup:
+                for mem_addr, data in memory_setup.items():
+                    if isinstance(data, str):
+                        data_bytes = data.encode('utf-8', errors='ignore')
+                    elif isinstance(data, bytes):
+                        data_bytes = data
+                    else:
+                        continue
+                    if not data_bytes:
+                        continue
+                    # Save original bytes so we can restore after emulation
+                    try:
+                        if isinstance(mem_addr, str) and mem_addr.lower().startswith('0x'):
+                            maddr_int = int(mem_addr, 16)
+                        elif isinstance(mem_addr, int):
+                            maddr_int = mem_addr
+                        else:
+                            maddr_int = int(str(mem_addr), 0)
+                        orig = self._read_bytes_at(maddr_int, len(data_bytes))
+                        if orig:
+                            original_memory[str(mem_addr)] = orig
+                    except Exception:
+                        pass
+                    self._execute_radare2_command(
+                        f'wx {data_bytes.hex()} @ {mem_addr}')
+            self._execute_radare2_command(f'aes {max_steps}')
+            result['steps'] = max_steps
+            dr_out = self._execute_radare2_command('dr')
+            for line in (dr_out or '').split('\n'):
+                if '=' not in line:
+                    continue
+                k, v = line.split('=', 1)
+                k = k.strip()
+                v = v.strip()
+                if not k:
+                    continue
+                result['registers'][k] = v
+            if dump_at:
+                target = (result['registers'].get(dump_at)
+                          if dump_at in result['registers'] else dump_at)
+                if target:
+                    try:
+                        n = max(16, int(dump_size))
+                        raw = self._execute_radare2_command(f'p8 {n} @ {target}')
+                        hexs = re.sub(r'[^0-9a-fA-F]', '', raw or '')
+                        if len(hexs) % 2:
+                            hexs = hexs[:-1]
+                        result['memory_dump'] = hexs
+                    except Exception:
+                        pass
+            result['success'] = True
+        except Exception as e:
+            result['error'] = str(e)
+        finally:
+            # Restore original bytes to avoid corrupting the session state
+            for mem_addr, orig in original_memory.items():
+                try:
+                    self._execute_radare2_command(f'wx {orig.hex()} @ {mem_addr}')
+                except Exception:
+                    pass
+        return result
+    def _get_section_for_addr(self, addr: int) -> Optional[Dict]:
+        for sec in self._get_sections():
+            vaddr = sec.get('vaddr', 0)
+            vsize = sec.get('vsize', 0) or sec.get('size', 0)
+            if not (isinstance(vaddr, int) and isinstance(vsize, int)):
+                continue
+            if vaddr <= addr < vaddr + vsize:
+                perm = (sec.get('perm', '') or '').lower()
+                return {
+                    'name': sec.get('name', '?'),
+                    'perm': perm,
+                    'exec': 'x' in perm,
+                    'write': 'w' in perm,
+                }
+        return None
+    def _read_bytes_at(self, vaddr: int, size: int, cap: int = 4096) -> bytes:
+        if size <= 0:
+            return b''
+        n = min(size, cap)
+        try:
+            raw = self._execute_radare2_command(f'p8 {n} @ {vaddr}')
+            hexs = re.sub(r'[^0-9a-fA-F]', '', raw or '')
+            if len(hexs) % 2:
+                hexs = hexs[:-1]
+            return bytes.fromhex(hexs)
+        except Exception:
+            return b''
+    def _sample_section_bytes(self, vaddr: int, size: int, chunk: int = 1024) -> bytes:
+        if size <= 0:
+            return b''
+        if size <= chunk * 3:
+            return self._read_bytes_at(vaddr, size, size)
+        return (self._read_bytes_at(vaddr, chunk) +
+                self._read_bytes_at(vaddr + size // 2, chunk) +
+                self._read_bytes_at(vaddr + size - chunk, chunk))
+    def _compute_entropy(self, data: bytes) -> float:
+        if not data:
+            return 0.0
+        freq: Dict[int, int] = defaultdict(int)
+        for b in data:
+            freq[b] += 1
+        total = len(data)
+        ent = 0.0
+        for c in freq.values():
+            p = c / total
+            ent -= p * math.log2(p)
+        return ent
+        return ent

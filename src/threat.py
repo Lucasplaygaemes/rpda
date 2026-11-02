@@ -1,0 +1,624 @@
+"""Classificação de ameaça: packing, crypto, IOCs, shellcode, persistência, injeção."""
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import defaultdict, deque
+from dataclasses import asdict, is_dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+from .config import HAS_YAML, _yaml, logger
+from .constants import *
+from .models import *
+from .models import _normalize_to_dict
+class ThreatMixin:
+    def _scan_shellcode(self) -> List[Dict]:
+        findings: List[Dict] = []
+        seen_addrs: Set[int] = set()
+        for hexpat, desc in SHELLCODE_BYTE_PATTERNS:
+            addrs = self._search_hex_pattern(hexpat, max_hits=3)
+            for addr in addrs:
+                if addr in seen_addrs:
+                    continue
+                sec = self._get_section_for_addr(addr)
+                if not sec or not sec['exec']:
+                    continue
+                seen_addrs.add(addr)
+                sample = self._read_bytes_at(addr, 64)
+                entropy = round(self._compute_entropy(sample), 2) if sample else 0.0
+                conf = 'high' if sec['write'] else 'medium'
+                findings.append({
+                    'pattern': desc,
+                    'addr': hex(addr),
+                    'hex': hexpat,
+                    'entropy': entropy,
+                    'section': sec['name'],
+                    'section_perm': sec['perm'],
+                    'confidence': conf,
+                    'mitre': 'T1027',
+                })
+        for sec in self._get_sections():
+            if not isinstance(sec, dict):
+                continue
+            perm = (sec.get('perm', '') or '').lower()
+            if 'w' in perm and 'x' in perm:
+                vaddr = sec.get('vaddr', 0)
+                vsize = sec.get('vsize', 0) or sec.get('size', 0)
+                if not (isinstance(vaddr, int) and isinstance(vsize, int) and vsize > 64):
+                    continue
+                sample = self._sample_section_bytes(vaddr, vsize)
+                ent = round(self._compute_entropy(sample), 2) if sample else 0.0
+                if ent > 6.5:
+                    findings.append({
+                        'pattern': f"RWX section with high entropy ({ent})",
+                        'addr': hex(vaddr),
+                        'section': sec.get('name', '?'),
+                        'section_perm': perm,
+                        'entropy': ent,
+                        'confidence': 'high',
+                        'mitre': 'T1055',
+                    })
+        return findings
+    def _detect_packing(self) -> Dict:
+        result = {
+            'is_packed': False,
+            'packer_name': None,
+            'sections': [],
+            'entrypoint_anomaly': False,
+        }
+        sections = self._get_sections()
+        if not sections:
+            return result
+        packer_sigs = {
+            'upx':        r'(?i)^UPX',
+            'themida':    r'(?i)(themida|winlice)',
+            'vmprotect':  r'(?i)(\.vmp[0-9]?|vmp_)',
+            'aspack':     r'(?i)(aspack|\.adata)',
+            'mpress':     r'(?i)\.MPRESS',
+            'enigma':     r'(?i)\.enigma',
+            'obsidium':   r'(?i)\.obsidium',
+            'mew':        r'(?i)\.mew',
+            'petite':     r'(?i)petite',
+        }
+        ep = self._get_entrypoint()
+        for sec in sections:
+            if not isinstance(sec, dict):
+                continue
+            name = sec.get('name', '') or ''
+            vaddr = sec.get('vaddr', 0)
+            vsize = sec.get('vsize', 0) or sec.get('size', 0)
+            psize = sec.get('size', vsize)
+            for packer, sig in packer_sigs.items():
+                if re.search(sig, name):
+                    result['is_packed'] = True
+                    result['packer_name'] = packer
+                    break
+            ent = None
+            if psize and psize > 256:
+                data = self._sample_section_bytes(vaddr, psize)
+                if data:
+                    ent = round(self._compute_entropy(data), 2)
+            perm = sec.get('perm', '')
+            is_wx = isinstance(perm, str) and ('w' in perm.lower() and 'x' in perm.lower())
+            if is_wx:
+                result['is_packed'] = True
+                if not result['packer_name']:
+                    result['packer_name'] = 'unknown (W+X section)'
+            if ent is not None and ent > 7.2 and name.lower() not in ('.rodata', '.rdata', '.data'):
+                result['is_packed'] = True
+                if not result['packer_name']:
+                    result['packer_name'] = 'unknown (high-entropy section)'
+            result['sections'].append({
+                'name': name,
+                'vaddr': hex(vaddr) if isinstance(vaddr, int) else str(vaddr),
+                'size': psize,
+                'entropy': ent,
+                'wx': is_wx,
+            })
+            if ep is not None and isinstance(vaddr, int) and vaddr <= ep < vaddr + (vsize or psize or 0):
+                if ent is not None and ent > 7.2 and 'text' not in name.lower():
+                    result['entrypoint_anomaly'] = True
+        return result
+    def _detect_crypto_constants(self) -> List[Dict]:
+        found: List[Dict] = []
+        seen = set()
+        for label, hexpat in CRYPTO_HEX_PATTERNS:
+            addrs = self._search_hex_pattern(hexpat, max_hits=1)
+            if addrs:
+                algo = label.split()[0]
+                if algo not in seen:
+                    seen.add(algo)
+                found.append({
+                    'algo': label,
+                    'addr': hex(addrs[0]),
+                    'pattern': hexpat,
+                })
+        try:
+            raw = self._execute_radare2_command('izzj')
+            strings = json.loads(raw) if raw else []
+        except Exception:
+            strings = []
+        for s in strings:
+            if not isinstance(s, dict):
+                continue
+            text = s.get('string', '')
+            for algo, needle in CRYPTO_STRING_PATTERNS:
+                if needle in text:
+                    if algo not in seen:
+                        seen.add(algo)
+                        vaddr = s.get('vaddr')
+                        found.append({
+                            'algo': algo,
+                            'addr': hex(vaddr) if isinstance(vaddr, int) else str(vaddr or '?'),
+                            'pattern': needle[:30],
+                        })
+        return found
+    def _extract_iocs(self) -> Dict:
+        iocs = {
+            'ips': [], 'urls': [], 'domains': [], 'emails': [],
+            'mutexes': [], 'registry_paths': [], 'file_paths': [],
+            'hashes': {'md5': [], 'sha1': [], 'sha256': []},
+        }
+        seen = {k: set() for k in
+                ('ips', 'urls', 'domains', 'emails', 'mutexes', 'registry_paths', 'file_paths',
+                 'md5', 'sha1', 'sha256')}
+        try:
+            raw = self._execute_radare2_command('izzj')
+            strings = json.loads(raw) if raw else []
+        except Exception:
+            strings = []
+        if not isinstance(strings, list):
+            return iocs
+        ip_re = re.compile(
+            r'\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}'
+            r'(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b')
+        url_re = re.compile(r'https?://[A-Za-z0-9\-._~:/?#\[\]@!$&\'()*+,;=%]+')
+        domain_re = re.compile(
+            r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+'
+            r'(?:com|net|org|io|ru|cn|info|top|xyz|online|tech|site|club|gov|edu|mil|int|co|me|tv|cc|tk|ml|ga|cf|gq)\b',
+            re.IGNORECASE)
+        email_re = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
+        md5_re = re.compile(r'\b[0-9a-fA-F]{32}\b')
+        sha1_re = re.compile(r'\b[0-9a-fA-F]{40}\b')
+        sha256_re = re.compile(r'\b[0-9a-fA-F]{64}\b')
+        mutex_re = re.compile(r'(?:Global|Local)\\[A-Za-z0-9_\-\\{}.]+')
+        reg_re = re.compile(r'(?:SOFTWARE|SYSTEM|HKEY_[A-Z_]+)\\[A-Za-z0-9_\\{}. \-]{4,}')
+        path_re = re.compile(
+            r'(?:[A-Za-z]:\\|%(?:TEMP|APPDATA|USERPROFILE|SystemRoot|ProgramData)%)'
+            r'[A-Za-z0-9_\\{}. \-]{4,}')
+        FP_DOMAINS = {
+            'example.com', 'test.com', 'localhost.com', 'schema.org', 'w3.org',
+            'xml.org', 'json.org', 'apache.org', 'openssl.org', 'gnu.org',
+            'kernel.org', 'python.org', 'golang.org', 'rust-lang.org',
+            'microsoft.com', 'windows.com', 'apple.com',
+        }
+        for s in strings:
+            if not isinstance(s, dict):
+                continue
+            text = s.get('string', '') or ''
+            if len(text) < 4:
+                continue
+            vaddr = s.get('vaddr')
+            ah = hex(vaddr) if isinstance(vaddr, int) else str(vaddr or '?')
+            for m in url_re.finditer(text):
+                u = m.group(0)
+                if u not in seen['urls']:
+                    seen['urls'].add(u)
+                    iocs['urls'].append({'value': u, 'addr': ah})
+            for m in ip_re.finditer(text):
+                ip = m.group(0)
+                if ip in ('0.0.0.0', '127.0.0.1', '255.255.255.255'):
+                    continue
+                if ip not in seen['ips']:
+                    seen['ips'].add(ip)
+                    iocs['ips'].append({'value': ip, 'addr': ah})
+            for m in domain_re.finditer(text):
+                d = m.group(0).lower()
+                if d in FP_DOMAINS or d in seen['domains']:
+                    continue
+                if any(d in u['value'].lower() for u in iocs['urls']):
+                    continue
+                seen['domains'].add(d)
+                iocs['domains'].append({'value': d, 'addr': ah})
+            for m in email_re.finditer(text):
+                e = m.group(0)
+                if e not in seen['emails']:
+                    seen['emails'].add(e)
+                    iocs['emails'].append({'value': e, 'addr': ah})
+            for rx, key in ((md5_re, 'md5'), (sha1_re, 'sha1'), (sha256_re, 'sha256')):
+                for m in rx.finditer(text):
+                    h = m.group(0).lower()
+                    if all(c == h[0] for c in h):
+                        continue
+                    if h not in seen[key]:
+                        seen[key].add(h)
+                        iocs['hashes'][key].append({'value': h, 'addr': ah})
+            for m in mutex_re.finditer(text):
+                mx = m.group(0)
+                if mx not in seen['mutexes']:
+                    seen['mutexes'].add(mx)
+                    iocs['mutexes'].append({'value': mx, 'addr': ah})
+            for m in reg_re.finditer(text):
+                r = m.group(0).strip()
+                if len(r) > 15 and r not in seen['registry_paths']:
+                    seen['registry_paths'].add(r)
+                    iocs['registry_paths'].append({'value': r, 'addr': ah})
+            for m in path_re.finditer(text):
+                p = m.group(0).strip()
+                if len(p) > 10 and p not in seen['file_paths']:
+                    seen['file_paths'].add(p)
+                    iocs['file_paths'].append({'value': p, 'addr': ah})
+        for k in ('ips', 'urls', 'domains', 'emails', 'mutexes', 'registry_paths', 'file_paths'):
+            if len(iocs[k]) > 50:
+                iocs[k] = iocs[k][:50]
+        for k in ('md5', 'sha1', 'sha256'):
+            if len(iocs['hashes'][k]) > 20:
+                iocs['hashes'][k] = iocs['hashes'][k][:20]
+        return iocs
+    def _detect_overlay(self) -> int:
+        try:
+            sections = self._get_sections()
+            if not sections:
+                return 0
+            try:
+                file_size = os.path.getsize(self.binary_path)
+            except Exception:
+                file_size = 0
+            if file_size <= 0:
+                return 0
+            last_end = 0
+            for sec in sections:
+                if not isinstance(sec, dict):
+                    continue
+                paddr = sec.get('paddr', 0)
+                size = sec.get('size', 0) or 0
+                if isinstance(paddr, str):
+                    try:
+                        paddr = int(paddr, 16)
+                    except Exception:
+                        continue
+                if isinstance(size, str):
+                    try:
+                        size = int(size, 16)
+                    except Exception:
+                        continue
+                last_end = max(last_end, int(paddr) + int(size))
+            overlay = file_size - last_end
+            return overlay if overlay > 64 else 0
+        except Exception:
+            return 0
+    def _detect_anomalous_sections(self) -> List[Dict]:
+        anomalies = []
+        for sec in self._get_sections():
+            if not isinstance(sec, dict):
+                continue
+            name = (sec.get('name', '') or '').strip()
+            if not name:
+                continue
+            lname = name.lower()
+            if any(kw in lname for kw in ('code', 'exec', 'inv', 'mal', 'hack',
+                                          'shell', 'payload', 'stub')):
+                anomalies.append({'type': 'suspicious_name', 'section': name})
+            perm = sec.get('perm', '')
+            if isinstance(perm, str) and 'w' in perm.lower() and 'x' in perm.lower():
+                anomalies.append({'type': 'writable_executable',
+                                  'section': name, 'perm': perm})
+        return anomalies
+    def _check_api_referenced_by(self, api_name: str) -> Dict:
+        result = {'imported': False, 'called_in': [], 'reachable_calls': []}
+        try:
+            raw = self._execute_radare2_command(f'is~{api_name}')
+            if not raw:
+                return result
+            result['imported'] = True
+            # Collect all matching addresses (e.g. CreateFileA, CreateFileW)
+            api_addrs: List[str] = []
+            seen: Set[str] = set()
+            for line in raw.split('\n'):
+                if not line.strip():
+                    continue
+                m = re.search(r'0x[0-9a-fA-F]+', line)
+                if not m:
+                    continue
+                addr = m.group(0)
+                if addr in seen:
+                    continue
+                seen.add(addr)
+                api_addrs.append(addr)
+            api_addrs = api_addrs[:20]
+            seen_fcns: Set[str] = set()
+            for api_addr in api_addrs:
+                raw2 = self._execute_radare2_command(f'axtj @ {api_addr}')
+                if not raw2:
+                    continue
+                try:
+                    xrefs = json.loads(raw2)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(xrefs, list):
+                    continue
+                for r in xrefs:
+                    if not isinstance(r, dict):
+                        continue
+                    fcn = r.get('fcn_addr')
+                    fcn_name = r.get('fcn_name', '')
+                    if not fcn:
+                        continue
+                    fcn_hex = self._normalize_addr(fcn)
+                    if not fcn_hex or fcn_hex in seen_fcns:
+                        continue
+                    seen_fcns.add(fcn_hex)
+                    info = {'addr': fcn_hex, 'name': fcn_name}
+                    result['called_in'].append(info)
+                    if fcn_hex in self._reachable:
+                        result['reachable_calls'].append(info)
+        except Exception:
+            pass
+        return result
+    def _find_string_matches(self, strings_data: List[Dict],
+                             pattern: str) -> List[Dict]:
+        matches = []
+        for s in strings_data:
+            if not isinstance(s, dict):
+                continue
+            text = s.get('string', '') or ''
+            if re.search(pattern, text):
+                matches.append({
+                    'string': text[:200],
+                    'vaddr': s.get('vaddr'),
+                })
+                if len(matches) >= 5:
+                    break
+        return matches
+    def _check_refs_to_addr(self, vaddr) -> Tuple[List[Dict], List[Dict]]:
+        refs, reachable = [], []
+        try:
+            vaddr_hex = hex(vaddr) if isinstance(vaddr, int) else str(vaddr)
+            raw = self._execute_radare2_command(f'axtj @ {vaddr_hex}')
+            if not raw:
+                return refs, reachable
+            xrefs = json.loads(raw)
+            if not isinstance(xrefs, list):
+                return refs, reachable
+            for r in xrefs:
+                if isinstance(r, dict):
+                    fcn = r.get('fcn_addr')
+                    fcn_name = r.get('fcn_name', '')
+                    if fcn:
+                        fcn_hex = self._normalize_addr(fcn)
+                        if not fcn_hex:
+                            continue
+                        info = {'addr': fcn_hex, 'name': fcn_name}
+                        refs.append(info)
+                        if fcn_hex in self._reachable:
+                            reachable.append(info)
+        except Exception:
+            pass
+        return refs, reachable
+    @staticmethod
+    def _confidence_from_refs(refs: List[Dict],
+                              reachable: List[Dict]) -> str:
+        if reachable:
+            return 'high'
+        if refs:
+            return 'medium'
+        return 'low'
+    def _classify_threat(self, analysis_results: Dict) -> ThreatReport:
+        packing = self._detect_packing()
+        crypto = self._detect_crypto_constants()
+        iocs = self._extract_iocs()
+        shellcode = self._scan_shellcode()
+        imports_raw = analysis_results.get('import_export', {}).get('imports', [])
+        import_symbols: Set[str] = set()
+        for line in imports_raw:
+            if not isinstance(line, str) or not line.strip():
+                continue
+            # Typical `ii` output: "nth vaddr bind type lib symbol[@version]"
+            sym = line.split()[-1].split('@')[0].lower()
+            if sym:
+                import_symbols.add(sym)
+        def has_import(*names: str) -> bool:
+            lowered = {n.lower() for n in names}
+            return bool(lowered & import_symbols)
+        try:
+            raw = self._execute_radare2_command('izzj')
+            strings_data = json.loads(raw) if raw else []
+        except Exception:
+            strings_data = []
+        persistence, anti_debug, injection = [], [], []
+        for pat, desc, tid in PERSISTENCE_PATTERNS:
+            matches = self._find_string_matches(strings_data, pat)
+            if not matches:
+                continue
+            best = matches[0]
+            refs, reachable = self._check_refs_to_addr(best['vaddr'])
+            conf = self._confidence_from_refs(refs, reachable)
+            persistence.append({
+                'indicator': desc,
+                'mitre': tid,
+                'confidence': conf,
+                'string': best['string'][:80],
+                'referenced_by': refs[:3],
+                'reachable_refs': reachable[:3],
+            })
+        for pat, desc, tid in ANTI_DEBUG_PATTERNS:
+            api_match = re.match(r'\(\?i\)\\b(\w+)\\b', pat)
+            if api_match:
+                api_name = api_match.group(1)
+                usage = self._check_api_referenced_by(api_name)
+                if usage['imported']:
+                    conf = 'high' if usage['reachable_calls'] else (
+                        'medium' if usage['called_in'] else 'low')
+                    anti_debug.append({
+                        'indicator': f"{desc} (API)",
+                        'mitre': tid,
+                        'confidence': conf,
+                        'called_in': usage['called_in'][:3],
+                        'reachable_calls': usage['reachable_calls'][:3],
+                    })
+                    continue
+            matches = self._find_string_matches(strings_data, pat)
+            if matches:
+                refs, reachable = self._check_refs_to_addr(matches[0]['vaddr'])
+                conf = self._confidence_from_refs(refs, reachable)
+                anti_debug.append({
+                    'indicator': f"{desc} (string)",
+                    'mitre': tid,
+                    'confidence': conf,
+                    'string': matches[0]['string'][:80],
+                    'reachable_refs': reachable[:3],
+                })
+        for api, tid in INJECTION_APIS.items():
+            usage = self._check_api_referenced_by(api)
+            if not usage['imported']:
+                continue
+            conf = 'high' if usage['reachable_calls'] else (
+                'medium' if usage['called_in'] else 'low')
+            injection.append({
+                'api': api,
+                'mitre': tid,
+                'confidence': conf,
+                'called_in': usage['called_in'][:3],
+                'reachable_calls': usage['reachable_calls'][:3],
+            })
+        overlay = self._detect_overlay()
+        anomalies = self._detect_anomalous_sections()
+        score = 0.0
+        reasons: List[str] = []
+        mitre = set()
+        if packing.get('is_packed'):
+            score += 30
+            reasons.append(f"packed: {packing.get('packer_name', 'unknown')}")
+        if packing.get('entrypoint_anomaly'):
+            score += 20
+            reasons.append("entry point in anomalous section")
+        if crypto:
+            score += min(10, len(crypto) * 5)
+            reasons.append(f"crypto: {', '.join(c['algo'] for c in crypto)}")
+        n_urls = len(iocs.get('urls', []))
+        n_ips = len(iocs.get('ips', []))
+        n_domains = len(iocs.get('domains', []))
+        if n_urls + n_ips + n_domains > 0:
+            score += min(25, (n_urls + n_ips + n_domains) * 3)
+            reasons.append(f"IOCs: {n_urls} URLs, {n_ips} IPs, {n_domains} domains")
+        if iocs.get('mutexes'):
+            score += 5
+            reasons.append(f"mutexes: {len(iocs['mutexes'])}")
+        def _weight(items):
+            w = 0
+            for it in items:
+                c = it.get('confidence', 'low')
+                w += {'high': 15, 'medium': 8, 'low': 3}[c]
+            return w
+        if persistence:
+            score += min(35, _weight(persistence))
+            reasons.append(
+                f"persistence: {len(persistence)} "
+                f"(high: {sum(1 for p in persistence if p['confidence']=='high')})")
+            for p in persistence:
+                mitre.add(p['mitre'])
+        if anti_debug:
+            score += min(30, _weight(anti_debug))
+            reasons.append(
+                f"anti-debug/VM: {len(anti_debug)} "
+                f"(high: {sum(1 for a in anti_debug if a['confidence']=='high')})")
+            for a in anti_debug:
+                mitre.add(a['mitre'])
+        if injection:
+            score += min(35, _weight(injection))
+            reasons.append(
+                f"injection: {', '.join(i['api'] for i in injection)} "
+                f"(high: {sum(1 for i in injection if i['confidence']=='high')})")
+            for i in injection:
+                mitre.add(i['mitre'])
+        if shellcode:
+            high_sc = sum(1 for s in shellcode if s.get('confidence') == 'high')
+            score += min(40, len(shellcode) * 8 + high_sc * 5)
+            reasons.append(
+                f"shellcode patterns: {len(shellcode)} "
+                f"(high: {high_sc})")
+            for s in shellcode:
+                mitre.add(s.get('mitre', 'T1027'))
+        file_io_present = has_import(
+            'createfilea', 'createfilew', 'createfile2', 'writefile',
+            'fopen', 'fwrite', 'open', 'openat', 'open64')
+        net_present = has_import(
+            'socket', 'connect', 'send', 'recv', 'recvfrom', 'sendto',
+            'winhttpopen', 'winhttpconnect',
+            'internetopen', 'internetopenurla', 'internetopenurlw',
+            'wsastartup')
+        if file_io_present:
+            score += 3
+        if net_present:
+            score += 5
+            if n_urls + n_ips + n_domains > 0:
+                score += 5
+        if crypto and (n_urls > 0 or n_ips > 0):
+            score += 15
+            reasons.append("crypto + network: possible C2")
+        if overlay > 0:
+            score += 10 if overlay > 1024 else 0
+            reasons.append(f"overlay: {overlay} bytes")
+        if anomalies:
+            score += min(15, len(anomalies) * 5)
+            reasons.append(f"anomalous sections: {len(anomalies)}")
+        m = self.mitigations or {}
+        if not m.get('pie') and not m.get('canary') and not m.get('nx'):
+            score += 5
+            reasons.append("no modern mitigations")
+        normal_apis = {'printf', 'malloc', 'free', 'read', 'write', 'exit',
+                       'strlen', 'memcpy', 'fopen', 'fwrite'}
+        n_normal = len(normal_apis & import_symbols)
+        has_normal_base = n_normal >= 3
+        has_anomaly = overlay > 0 or bool(anomalies) or packing.get('entrypoint_anomaly', False)
+        if score >= 70:
+            verdict = 'LIKELY_MALWARE'
+        elif score >= 41:
+            verdict = 'POSSIBLY_INFECTED' if (has_normal_base and has_anomaly) else 'SUSPICIOUS'
+        elif score >= 21:
+            verdict = 'SUSPICIOUS'
+        else:
+            verdict = 'NORMAL'
+        if (packing.get('is_packed') and score < 41
+                and not (persistence or injection or anti_debug or shellcode)):
+            verdict = 'PACKED_PROGRAM'
+        report = ThreatReport(
+            verdict=verdict,
+            score=round(score, 1),
+            reasons=reasons,
+            is_packed=packing.get('is_packed', False),
+            packer_name=packing.get('packer_name'),
+            crypto_detected=crypto,
+            iocs=iocs,
+            anomalous_sections=anomalies,
+            overlay_size=overlay,
+            entrypoint_anomaly=packing.get('entrypoint_anomaly', False),
+            persistence_indicators=persistence,
+            anti_debug_indicators=anti_debug,
+            injection_indicators=injection,
+            shellcode_indicators=shellcode,
+            playbook_matches=[],
+            mitre_techniques=sorted(mitre),
+            notes=[],
+        )
+        # Playbook matching (behavioral families)
+        if getattr(self, 'enable_playbooks', True):
+            try:
+                threat_dict = asdict(report)
+                matches = self._match_playbooks(threat_dict)
+                report.playbook_matches = [asdict(m) for m in matches]
+                if matches:
+                    top = matches[0]
+                    logger.info(
+                        f"Playbook match: {top.category} "
+                        f"({top.confidence:.2f}) — signals: {', '.join(top.matched_signals[:4])}")
+            except Exception as e:
+                logger.warning(f"Playbook matching failed: {e}")
+        return report
+        return report
