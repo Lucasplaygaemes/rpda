@@ -127,7 +127,7 @@ python -c "import yaml; print('pyyaml OK')"   # optional
 ## 4. Getting RPDA
 
 ```bash
-git clone https://github.com/<you>/rpda
+git clone https://github.com/lucasplaygaemes/rpda
 cd rpda
 ```
 
