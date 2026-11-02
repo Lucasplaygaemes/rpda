@@ -5,8 +5,6 @@ RPDA is a beginner-friendly, AI-assisted tool for reverse engineering and malwar
 No cloud. No data leaves your machine (LLM is local, via any
 OpenAI-compatible endpoint: Colibri, Ollama, llama.cpp, vLLM).
 
----
-
 ## What it gives you
 
 **Static analysis**
