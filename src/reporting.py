@@ -1,5 +1,4 @@
 """Saídas: relatórios, resume, JSON, YARA, Ghidra, harnesses de fuzzing e comparação."""
-
 import hashlib
 import json
 import math
@@ -14,14 +13,57 @@ from dataclasses import asdict, is_dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-
 from .config import HAS_YAML, _yaml, logger
 from .constants import *
 from .models import *
 from .models import _normalize_to_dict
-
-
 class ReportMixin:
+    # ------------------------------------------------------------------
+    # Grouping helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _finding_identity(vd: dict) -> str:
+        snippet = re.sub(r'\s+', ' ', (vd.get('line_content') or '').strip())
+        snippet = re.sub(r'0x[0-9a-fA-F]+', '0xADDR', snippet)
+        snippet = re.sub(r'\b\d+\b', 'N', snippet)
+        key = (vd.get('function_name') or '') + '|' + \
+              (str(vd.get('type') or '')) + '|' + snippet
+        return hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]
+    def _group_findings(self, vulns: List[Any]) -> List[Dict]:
+        """Group identical findings: (function, type, snippet_signature)."""
+        groups: Dict[str, List[Any]] = defaultdict(list)
+        for v in vulns:
+            vd = asdict(v) if is_dataclass(v) else v
+            groups[self._finding_identity(vd)].append(vd)
+        out = []
+        for key, vs in groups.items():
+            first = dict(vs[0])
+            first['occurrences'] = len(vs)
+            first['lines'] = sorted({v.get('line_number', 0) for v in vs})
+            out.append(first)
+        return out
+    def _group_suppressed(self) -> List[Dict]:
+        groups: Dict[str, Dict] = {}
+        for entry in getattr(self, '_suppressed_log', []):
+            key = f"{entry.get('category', '?')}|{entry.get('reason', '?')}"
+            if key not in groups:
+                groups[key] = {
+                    'category': entry.get('category', '?'),
+                    'reason': entry.get('reason', '?'),
+                    'count': 0,
+                    'examples': [],
+                }
+            groups[key]['count'] += 1
+            if len(groups[key]['examples']) < 5:
+                groups[key]['examples'].append({
+                    'function': entry.get('function', '?'),
+                    'line': entry.get('line', 0),
+                    'snippet': entry.get('snippet', '')[:120],
+                })
+        return list(groups.values())
+    # ------------------------------------------------------------------
+    # Ghidra export (unchanged)
+    # ------------------------------------------------------------------
     def _export_ghidra_script(self, analysis_results: Dict,
                               output_path: Optional[str] = None) -> str:
         if output_path is None:
@@ -73,6 +115,8 @@ class ReportMixin:
             for v in func.get('vulnerabilities', []):
                 if is_dataclass(v):
                     v = asdict(v)
+                if v.get('suppressed_by'):
+                    continue
                 if v.get('confidence', 0) < 0.5:
                     continue
                 vtype = v.get('type', 'Unknown')
@@ -99,6 +143,9 @@ class ReportMixin:
         path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
         logger.info(f"Ghidra script saved to: {path}")
         return str(path)
+    # ------------------------------------------------------------------
+    # Fuzz harness (unchanged)
+    # ------------------------------------------------------------------
     def _generate_fuzz_harnesses(self, analysis_results, out_dir=None, min_conf=0.8):
         out_dir = Path(out_dir) if out_dir else (self.output_dir / "harnesses")
         out_dir.mkdir(exist_ok=True)
@@ -115,6 +162,8 @@ class ReportMixin:
             high = []
             for v in vulns:
                 vd = asdict(v) if is_dataclass(v) else v
+                if vd.get('suppressed_by'):
+                    continue
                 if vd.get('confidence', 0) >= min_conf:
                     high.append(vd)
             if not high:
@@ -135,7 +184,7 @@ class ReportMixin:
                     args_call.append('0')
             if not args_call:
                 continue
-            vuln_types = ', '.join(sorted(set(v['type'] for v in high)))
+            vuln_types = ', '.join(sorted(set(str(v['type']) for v in high)))
             addr_safe = addr.replace('0x', '').replace('sym.', '')
             harness_name = f"harness_{fname}_{addr_safe}.c"
             harness_path = out_dir / harness_name
@@ -181,14 +230,9 @@ int main(int argc, char **argv) {{
             except Exception as e:
                 logger.warning(f"Failed to generate harness for {fname}: {e}")
         return generated
-    @staticmethod
-    def _finding_identity(vd: dict) -> str:
-        snippet = re.sub(r'\s+', ' ', (vd.get('line_content') or '').strip())
-        snippet = re.sub(r'0x[0-9a-fA-F]+', '0xADDR', snippet)
-        snippet = re.sub(r'\b\d+\b', 'N', snippet)
-        key = (vd.get('function_name') or '') + '|' + \
-              (vd.get('type') or '') + '|' + snippet
-        return hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]
+    # ------------------------------------------------------------------
+    # Compare (unchanged)
+    # ------------------------------------------------------------------
     def compare_analyses(self, baseline_path, current_results):
         baseline = json.loads(Path(baseline_path).read_text(encoding='utf-8'))
         def collect(results):
@@ -200,12 +244,14 @@ int main(int argc, char **argv) {{
                 for v in f.get('vulnerabilities', []):
                     if is_dataclass(v):
                         v = asdict(v)
+                    if v.get('suppressed_by'):
+                        continue
                     if v.get('confidence', 0) < 0.5:
                         continue
                     ident = self._finding_identity(v)
                     out[ident] = {
                         'function': fname,
-                        'type': v.get('type'),
+                        'type': str(v.get('type')),
                         'confidence': v.get('confidence'),
                         'severity': v.get('severity'),
                         'line': v.get('line_number'),
@@ -229,6 +275,9 @@ int main(int argc, char **argv) {{
                 'unchanged': len(same),
             },
         }
+    # ------------------------------------------------------------------
+    # YARA (kept; filters decrypted and IOCs already)
+    # ------------------------------------------------------------------
     def _generate_yara_rule(self, analysis_results: Dict,
                             name: Optional[str] = None) -> str:
         threat = analysis_results.get('threat_analysis') or {}
@@ -253,12 +302,10 @@ int main(int argc, char **argv) {{
             top = threat['playbook_matches'][0]
             meta_lines.append(
                 f'        family = "{top.get("category", "unknown")}"')
-        meta_lines.append(
-            f'        date = "{time.strftime("%Y-%m-%d")}"')
+        meta_lines.append(f'        date = "{time.strftime("%Y-%m-%d")}"')
         strings_block: List[str] = []
         strong_groups: List[str] = []
         weak_groups: List[str] = []
-        crypto_group_used = False
         idx = 0
         iocs = threat.get('iocs', {}) or {}
         for url in iocs.get('urls', [])[:10]:
@@ -310,14 +357,12 @@ int main(int argc, char **argv) {{
                 strings_block.append(
                     f'        $crypto_{idx} = {{ {pat} }}')
                 idx += 1
-                crypto_group_used = True
         for sc in (threat.get('shellcode_indicators') or [])[:4]:
             hexstr = sc.get('hex') or ''
             if hexstr and len(hexstr) >= 4:
                 strings_block.append(
                     f'        $shellcode_{idx} = {{ {hexstr} }}')
                 idx += 1
-        # Decrypted strings are strong IOCs
         for ds in (analysis_results.get('decrypted_strings') or [])[:5]:
             plain = ds.get('decrypted', '') or ''
             if len(plain) >= 8 and len(plain) <= 200:
@@ -328,17 +373,9 @@ int main(int argc, char **argv) {{
                 if '$decrypted_*' not in strong_groups:
                     strong_groups.append('$decrypted_*')
         if idx == 0:
-            header = [
-                f'rule {name}',
-                '{',
-            ] + meta_lines + [
-                '',
-                '    // No sufficiently unique IOC strings found.',
-                '    // Suggestion: add hex patterns extracted from .text',
-                '    // via `r2 -c "/x ..."` manually.',
-                '    condition:',
-                '        false',
-                '}',
+            header = [f'rule {name}', '{'] + meta_lines + [
+                '', '    // No sufficiently unique IOC strings found.',
+                '    condition:', '        false', '}',
             ]
             return '\n'.join(header) + '\n'
         condition_parts = []
@@ -349,26 +386,19 @@ int main(int argc, char **argv) {{
                 condition_parts.append('(2 of (' + ', '.join(weak_groups) + '))')
             else:
                 condition_parts.append(f'(2 of ({weak_groups[0]}))')
-        if crypto_group_used:
-            if weak_groups:
-                condition_parts.append(
-                    f'(1 of ($crypto_*) and 2 of ({", ".join(weak_groups)}))')
-            else:
-                condition_parts.append('1 of ($crypto_*)')
         if not condition_parts:
             condition = 'any of them'
         else:
             condition = ' or '.join(condition_parts)
         rule_lines = [f'rule {name}', '{'] + meta_lines + [
-            '',
-            '    strings:',
+            '', '    strings:',
         ] + strings_block + [
-            '',
-            '    condition:',
-            f'        {condition}',
-            '}',
+            '', '    condition:', f'        {condition}', '}',
         ]
         return '\n'.join(rule_lines) + '\n'
+    # ------------------------------------------------------------------
+    # Resume
+    # ------------------------------------------------------------------
     def generate_resume_file(self, analysis_results: Dict, filename: str = "resume.txt") -> str:
         min_conf = self.resume_min_confidence
         max_findings = self.resume_max_findings
@@ -377,6 +407,8 @@ int main(int argc, char **argv) {{
         all_findings = []
         for func in analysis_results.get('functions', []):
             for v in func.vulnerabilities:
+                if v.suppressed_by:
+                    continue
                 if v.confidence > min_conf:
                     all_findings.append(v)
         all_findings.sort(key=lambda v: (v.severity, v.confidence), reverse=True)
@@ -384,6 +416,8 @@ int main(int argc, char **argv) {{
         mitigations = analysis_results.get('mitigations') or self.mitigations or {}
         strings = analysis_results.get('interesting_strings', [])
         decrypted = analysis_results.get('decrypted_strings', [])
+        profile = analysis_results.get('profile', {})
+        stats = analysis_results.get('statistics', {})
         lines = []
         lines.append("=" * 80)
         lines.append("RESUME — TOP FINDINGS")
@@ -393,6 +427,10 @@ int main(int argc, char **argv) {{
         lines.append(f"Path      : {bin_info.get('path', '?')}")
         lines.append(f"Timestamp : {analysis_results.get('timestamp', '?')}")
         lines.append(
+            f"Profile   : language={profile.get('language', '?')} "
+            f"framework={profile.get('framework') or '—'} "
+            f"({profile.get('confidence', '?')})")
+        lines.append(
             f"Mitigations: PIE={'yes' if mitigations.get('pie') else 'no'}  "
             f"NX={'yes' if mitigations.get('nx') else 'no'}  "
             f"Canary={'yes' if mitigations.get('canary') else 'no'}  "
@@ -400,10 +438,11 @@ int main(int argc, char **argv) {{
             f"Fortify={'yes' if mitigations.get('fortify') else 'no'}")
         lines.append(f"Filter     : confidence > {min_conf}")
         lines.append(f"Showing    : {len(top)} of {len(all_findings)} qualifying findings (by severity)")
-        stats = analysis_results.get('statistics', {})
+        lines.append(f"Suppressed : {stats.get('suppressed_findings', 0)} finding(s) filtered by profile")
         if stats.get('unreachable_findings'):
             lines.append(f"Warning    : {stats['unreachable_findings']} finding(s) in unreachable functions")
         lines.append("")
+        # Threat classification
         threat = analysis_results.get('threat_analysis') or {}
         if threat:
             lines.append("=" * 80)
@@ -419,10 +458,12 @@ int main(int argc, char **argv) {{
                 lines.append(f"MITRE    : {', '.join(threat['mitre_techniques'])}")
             if threat.get('packer_name'):
                 lines.append(f"Packer   : {threat['packer_name']}")
+            if threat.get('overlay_size'):
+                lines.append(f"Overlay  : {threat['overlay_size']} bytes "
+                             f"({threat.get('overlay_kind', 'unknown')})")
             if threat.get('crypto_detected'):
                 lines.append("Crypto   : " + ", ".join(
                     c['algo'] for c in threat['crypto_detected']))
-            # Playbook matches (families)
             if threat.get('playbook_matches'):
                 lines.append("Likely family:")
                 for pb in threat['playbook_matches'][:3]:
@@ -434,52 +475,52 @@ int main(int argc, char **argv) {{
                     if signals:
                         lines.append(f"      signals: {', '.join(signals)}")
             iocs = threat.get('iocs', {}) or {}
-            if iocs.get('urls'):
-                lines.append(f"URLs     : {len(iocs['urls'])}")
-                for u in iocs['urls'][:5]:
-                    lines.append(f"  - {u['value']}")
-            if iocs.get('ips'):
-                lines.append(f"IPs      : {len(iocs['ips'])}")
-                for u in iocs['ips'][:5]:
-                    lines.append(f"  - {u['value']}")
-            if iocs.get('domains'):
-                lines.append(f"Domains  : {len(iocs['domains'])}")
-                for u in iocs['domains'][:5]:
-                    lines.append(f"  - {u['value']}")
-            if iocs.get('mutexes'):
-                lines.append(f"Mutexes  : {len(iocs['mutexes'])}")
-                for u in iocs['mutexes'][:5]:
-                    lines.append(f"  - {u['value']}")
+            for label, key in (('URLs', 'urls'), ('IPs', 'ips'),
+                               ('Domains', 'domains'), ('Mutexes', 'mutexes')):
+                items = iocs.get(key) or []
+                if items:
+                    lines.append(f"{label:9s}: {len(items)}")
+                    for it in items[:5]:
+                        lines.append(f"  - {it['value']}")
             if threat.get('persistence_indicators'):
                 lines.append("Persistence:")
                 for p in threat['persistence_indicators'][:5]:
-                    conf = p.get('confidence', '?')
-                    lines.append(f"  - {p['indicator']} ({p['mitre']}, {conf})")
+                    lines.append(f"  - {p['indicator']} ({p['mitre']}, {p['confidence']})")
             if threat.get('anti_debug_indicators'):
                 lines.append("Anti-debug/VM:")
                 for a in threat['anti_debug_indicators'][:5]:
-                    conf = a.get('confidence', '?')
-                    lines.append(f"  - {a['indicator']} ({a['mitre']}, {conf})")
+                    lines.append(f"  - {a['indicator']} ({a['mitre']}, {a['confidence']})")
             if threat.get('injection_indicators'):
                 lines.append("Injection:")
                 for i in threat['injection_indicators'][:5]:
-                    conf = i.get('confidence', '?')
-                    lines.append(f"  - {i['api']} ({i['mitre']}, {conf})")
+                    lines.append(f"  - {i['api']} ({i['mitre']}, {i['confidence']})")
             if threat.get('shellcode_indicators'):
                 lines.append("Shellcode:")
                 for s in threat['shellcode_indicators'][:5]:
-                    conf = s.get('confidence', '?')
                     lines.append(
                         f"  - {s.get('pattern', '?')} at {s.get('addr', '?')} "
-                        f"({s.get('section', '?')}, entropy {s.get('entropy', 0)}, {conf})")
-            if threat.get('overlay_size', 0) > 0:
-                lines.append(f"Overlay  : {threat['overlay_size']} bytes")
-            if threat.get('entrypoint_anomaly'):
-                lines.append("Entry    : ANOMALY DETECTED")
-            if threat.get('anomalous_sections'):
-                lines.append(f"Sections : {len(threat['anomalous_sections'])} anomalous")
+                        f"({s.get('section', '?')}, entropy {s.get('entropy', 0)}, "
+                        f"{s.get('confidence', '?')})")
             lines.append("")
-        # Decrypted strings section
+        # Suppressed findings
+        suppressed_groups = self._group_suppressed()
+        if suppressed_groups:
+            lines.append("=" * 80)
+            lines.append("SUPPRESSED FINDINGS (profile-based filtering)")
+            lines.append("=" * 80)
+            for sg in sorted(suppressed_groups, key=lambda x: -x['count']):
+                lines.append(
+                    f"  [{sg['category']:12s}] ×{sg['count']:3d}  {sg['reason']}")
+                for ex in sg['examples'][:3]:
+                    lines.append(
+                        f"      {ex['function']}:{ex['line']}  {ex['snippet']}")
+                if sg['count'] > len(sg['examples']):
+                    lines.append(f"      ... and {sg['count'] - len(sg['examples'])} more")
+            lines.append("")
+            lines.append("Note: these findings were classified as benign I/O or")
+            lines.append("unrelated to the detected language/framework. If you")
+            lines.append("disagree, re-run with --no-fp-suppress (when available).")
+            lines.append("")
         if decrypted:
             lines.append("=" * 80)
             lines.append("DECRYPTED STRINGS")
@@ -488,9 +529,6 @@ int main(int argc, char **argv) {{
                 lines.append(
                     f"  [{ds.get('method', '?')}] {ds.get('encrypted_addr', '?')} "
                     f"-> {ds.get('decrypted', '')!r}")
-                lines.append(
-                    f"      decrypt function: {ds.get('decrypt_function', '?')} "
-                    f"(confidence {ds.get('confidence', 0):.2f})")
             if len(decrypted) > 20:
                 lines.append(f"  ... (+{len(decrypted) - 20} more)")
             lines.append("")
@@ -501,8 +539,6 @@ int main(int argc, char **argv) {{
             for s in strings[:15]:
                 lines.append(f"  [{s['kind']:8s}] {s['vaddr']}  {s['description']}")
                 lines.append(f"            text: {s['string'][:100]}")
-                if s['referenced_by']:
-                    lines.append(f"            refs: {', '.join(s['referenced_by'])}")
             if len(strings) > 15:
                 lines.append(f"  ... (+{len(strings) - 15} more)")
             lines.append("")
@@ -511,16 +547,18 @@ int main(int argc, char **argv) {{
             for idx, v in enumerate(top, 1):
                 fr = func_by_name.get(v.function_name)
                 reach_mark = "" if (fr is None or fr.reachable) else " [UNREACHABLE]"
+                vtype = v.type.value if isinstance(v.type, Enum) else str(v.type)
                 lines.append(
                     f"  [{idx:02d}] SEV {v.severity:4.1f}  CONF {v.confidence:.2f}  "
-                    f"{v.type.value}  —  {v.function_name}{reach_mark}")
+                    f"{vtype}  —  {v.function_name}{reach_mark}")
             lines.append("")
             lines.append("=" * 80)
             lines.append("")
         shown_functions = set()
         for idx, v in enumerate(top, 1):
             func = func_by_name.get(v.function_name)
-            lines.append(f"[{idx}] {v.type.value}")
+            vtype = v.type.value if isinstance(v.type, Enum) else str(v.type)
+            lines.append(f"[{idx}] {vtype}")
             lines.append("-" * 80)
             lines.append(f"Function     : {v.function_name}")
             if func:
@@ -578,6 +616,9 @@ int main(int argc, char **argv) {{
             f.write("\n".join(lines))
         logger.info(f"Resume saved to: {resume_path}")
         return str(resume_path)
+    # ------------------------------------------------------------------
+    # Detailed report
+    # ------------------------------------------------------------------
     def generate_detailed_report(self, analysis_results: Dict) -> str:
         r = []
         r.append("=" * 80)
@@ -585,21 +626,64 @@ int main(int argc, char **argv) {{
         r.append("=" * 80)
         r.append("")
         bi = analysis_results.get('binary_info', {})
-        r.append("BINARY INFO:")
-        r.append(f"  Name: {bi.get('name', '?')}")
-        r.append(f"  Path: {bi.get('path', '?')}")
-        r.append(f"  Architecture: {bi.get('architecture', '?')}")
-        m = analysis_results.get('mitigations') or self.mitigations or {}
-        r.append("  Mitigations:")
-        r.append(f"    PIE={m.get('pie')}  NX={m.get('nx')}  Canary={m.get('canary')}  "
-                 f"RELRO={m.get('relro')}  Fortify={m.get('fortify')}")
+        profile = analysis_results.get('profile', {})
+        stats = analysis_results.get('statistics', {})
         threat = analysis_results.get('threat_analysis') or {}
+        # ---- BINARY PROFILE ----
+        r.append("BINARY PROFILE:")
+        r.append(f"  Name        : {bi.get('name', '?')}")
+        r.append(f"  Path        : {bi.get('path', '?')}")
+        r.append(f"  Language    : {profile.get('language', '?')} "
+                 f"({profile.get('confidence', '?')} confidence)")
+        r.append(f"  Framework   : {profile.get('framework') or '—'}")
+        if profile.get('indicators'):
+            r.append(f"  Indicators  : {', '.join(profile['indicators'])}")
+        m = analysis_results.get('mitigations') or self.mitigations or {}
+        r.append(f"  Mitigations : PIE={m.get('pie')}  NX={m.get('nx')}  "
+                 f"Canary={m.get('canary')}  RELRO={m.get('relro')}  "
+                 f"Fortify={m.get('fortify')}")
+        r.append("")
+        # ---- EXECUTIVE SUMMARY ----
+        r.append("EXECUTIVE SUMMARY:")
+        if threat:
+            r.append(f"  Verdict     : {threat.get('verdict', '?')} "
+                     f"(score {threat.get('score', 0):.1f}/100)")
+            if threat.get('playbook_matches'):
+                top_pb = threat['playbook_matches'][0]
+                r.append(f"  Likely class: {top_pb.get('category', '?')} "
+                         f"({top_pb.get('confidence', 0):.2f})")
+            if threat.get('reasons'):
+                r.append("  Top signals :")
+                for rr in threat['reasons'][:3]:
+                    r.append(f"    - {rr}")
+        r.append(f"  Vulns       : {stats.get('total_vulnerabilities', 0)} "
+                 f"(suppressed: {stats.get('suppressed_findings', 0)})")
+        r.append(f"  Functions   : {stats.get('total_functions', 0)} analyzed")
+        r.append(f"  Time        : {stats.get('analysis_time_seconds', 0):.2f}s")
+        r.append("")
+        # ---- SUPPRESSED FINDINGS ----
+        suppressed_groups = self._group_suppressed()
+        if suppressed_groups:
+            r.append("SUPPRESSED FINDINGS (profile-based):")
+            r.append("-" * 60)
+            for sg in sorted(suppressed_groups, key=lambda x: -x['count']):
+                r.append(
+                    f"  [{sg['category']:12s}] ×{sg['count']:3d}  {sg['reason']}")
+                for ex in sg['examples'][:3]:
+                    r.append(f"      {ex['function']}:{ex['line']}  {ex['snippet']}")
+                if sg['count'] > len(sg['examples']):
+                    r.append(f"      ... and {sg['count'] - len(sg['examples'])} more")
+            r.append("")
+        # ---- THREAT ----
         if threat:
             r.append("THREAT CLASSIFICATION:")
             r.append(f"  Verdict: {threat.get('verdict', '?')} "
                      f"(score {threat.get('score', 0):.1f}/100)")
             r.append(f"  Packed: {threat.get('is_packed')} "
                      f"({threat.get('packer_name') or 'n/a'})")
+            if threat.get('overlay_size'):
+                r.append(f"  Overlay: {threat['overlay_size']} bytes "
+                         f"({threat.get('overlay_kind', 'unknown')})")
             if threat.get('mitre_techniques'):
                 r.append(f"  MITRE: {', '.join(threat['mitre_techniques'])}")
             if threat.get('crypto_detected'):
@@ -629,38 +713,30 @@ int main(int argc, char **argv) {{
             if threat.get('shellcode_indicators'):
                 r.append(f"  Shellcode patterns: {len(threat['shellcode_indicators'])}")
             r.append("")
-        st = analysis_results.get('statistics', {})
-        r.append("STATISTICS:")
-        r.append(f"  Functions analyzed: {st.get('total_functions', 0)}")
-        r.append(f"  Vulnerabilities: {st.get('total_vulnerabilities', 0)}")
-        r.append(f"  In unreachable functions: {st.get('unreachable_findings', 0)}")
-        r.append(f"  Interesting strings: {st.get('interesting_strings', 0)}")
-        r.append(f"  Decrypted strings: {st.get('decrypted_strings', 0)}")
-        r.append(f"  Time: {st.get('analysis_time_seconds', 0):.2f}s")
-        r.append("")
-        decrypted = analysis_results.get('decrypted_strings', [])
-        if decrypted:
-            r.append("DECRYPTED STRINGS:")
-            r.append("-" * 60)
-            for ds in decrypted[:30]:
-                r.append(
-                    f"  [{ds.get('method', '?')}] {ds.get('encrypted_addr', '?')} "
-                    f"-> {ds.get('decrypted', '')!r}")
-                r.append(f"      via {ds.get('decrypt_function', '?')}")
-            r.append("")
+        # ---- FUNCTIONS WITH VULNERABILITIES (non-suppressed only) ----
         funcs = analysis_results.get('functions', [])
-        vuln_funcs = [f for f in funcs if f.vulnerabilities]
+        vuln_funcs = [
+            f for f in funcs
+            if any(not v.suppressed_by for v in f.vulnerabilities)
+        ]
         if vuln_funcs:
             r.append("FUNCTIONS WITH VULNERABILITIES:")
             r.append("-" * 60)
-            vuln_funcs.sort(key=lambda f: max((v.severity for v in f.vulnerabilities), default=0),
-                            reverse=True)
+            vuln_funcs.sort(
+                key=lambda f: max((v.severity for v in f.vulnerabilities
+                                   if not v.suppressed_by), default=0),
+                reverse=True)
             for i, f in enumerate(vuln_funcs, 1):
-                r.append(f"{i}. {f.name} @ {f.address}  (CC={f.complexity}, BB={f.basic_blocks}, "
+                live_vulns = [v for v in f.vulnerabilities if not v.suppressed_by]
+                r.append(f"{i}. {f.name} @ {f.address}  "
+                         f"(CC={f.complexity}, BB={f.basic_blocks}, "
                          f"reachable={'yes' if f.reachable else 'NO'})")
                 r.append(f"   Decompiler: {f.decompiler_used}")
-                for j, v in enumerate(sorted(f.vulnerabilities, key=lambda v: v.severity, reverse=True), 1):
-                    r.append(f"   {j}. [{v.severity:.1f}] {v.type.value} (conf {v.confidence:.2f})")
+                for j, v in enumerate(
+                        sorted(live_vulns, key=lambda v: v.severity, reverse=True), 1):
+                    vtype = v.type.value if isinstance(v.type, Enum) else str(v.type)
+                    r.append(f"   {j}. [{v.severity:.1f}] {vtype} "
+                             f"(conf {v.confidence:.2f})")
                     r.append(f"      Line {v.line_number}: {v.line_content}")
                     if v.taint_flow:
                         r.append(f"      Flow: {v.taint_flow}")
@@ -670,14 +746,26 @@ int main(int argc, char **argv) {{
         else:
             r.append("No vulnerabilities found.")
             r.append("")
+        # ---- INTERESTING STRINGS (deduped) ----
         strings = analysis_results.get('interesting_strings', [])
         if strings:
+            # Dedup by (kind, string)
+            seen_str: Set[Tuple[str, str]] = set()
+            unique: List[Dict] = []
+            for s in strings:
+                key = (s.get('kind', ''), s.get('string', ''))
+                if key in seen_str:
+                    continue
+                seen_str.add(key)
+                unique.append(s)
             r.append("INTERESTING STRINGS:")
             r.append("-" * 60)
-            for s in strings[:30]:
+            for s in unique[:30]:
                 r.append(f"  [{s['kind']:8s}] {s['vaddr']}  {s['string'][:80]}")
-                if s['referenced_by']:
+                if s.get('referenced_by'):
                     r.append(f"            refs: {', '.join(s['referenced_by'])}")
+            if len(unique) < len(strings):
+                r.append(f"  ... ({len(strings) - len(unique)} duplicate(s) omitted)")
             r.append("")
         r.append("=" * 80)
         r.append("END OF REPORT")
@@ -704,3 +792,4 @@ int main(int argc, char **argv) {{
             with open(fp, 'w', encoding='utf-8') as f:
                 f.write(self.generate_detailed_report(analysis_results))
             return str(fp)
+
