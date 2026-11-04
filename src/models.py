@@ -1,9 +1,6 @@
-"""Modelos de dados: enum de vulnerabilidades e dataclasses de resultado."""
-
 from dataclasses import asdict, dataclass, field, is_dataclass
 from enum import Enum
-from typing import Dict, List, Optional
-
+from typing import Dict, List, Optional, Tuple
 
 class VulnerabilityType(Enum):
     BUFFER_OVERFLOW = "Buffer Overflow"
@@ -25,7 +22,6 @@ class VulnerabilityType(Enum):
     DOUBLE_FREE = "Double Free"
     SHELLCODE = "Shellcode / GetPC Pattern"
     UNKNOWN = "Unknown Vulnerability"
-
 @dataclass
 class Vulnerability:
     type: VulnerabilityType
@@ -38,7 +34,8 @@ class Vulnerability:
     context_notes: List[str] = field(default_factory=list)
     taint_flow: Optional[str] = None
     severity: float = 0.0
-
+    suppressed_by: Optional[str] = None
+    occurrences: int = 1
 @dataclass
 class FunctionAnalysis:
     name: str
@@ -54,7 +51,6 @@ class FunctionAnalysis:
     decompiler_used: str = "unknown"
     reachable: bool = True
     params: List[str] = field(default_factory=list)
-
 @dataclass
 class PlaybookMatch:
     name: str
@@ -62,7 +58,7 @@ class PlaybookMatch:
     description: str
     confidence: float
     matched_signals: List[str] = field(default_factory=list)
-
+    confidence_range: Optional[Tuple[float, float]] = None
 @dataclass
 class DecryptedString:
     encrypted_addr: str
@@ -71,7 +67,6 @@ class DecryptedString:
     method: str
     decrypt_function: str
     confidence: float
-
 @dataclass
 class ThreatReport:
     verdict: str
@@ -83,6 +78,7 @@ class ThreatReport:
     iocs: Dict = field(default_factory=dict)
     anomalous_sections: List[Dict] = field(default_factory=list)
     overlay_size: int = 0
+    overlay_kind: str = "none"
     entrypoint_anomaly: bool = False
     persistence_indicators: List[Dict] = field(default_factory=list)
     anti_debug_indicators: List[Dict] = field(default_factory=list)
@@ -91,7 +87,6 @@ class ThreatReport:
     playbook_matches: List[Dict] = field(default_factory=list)
     mitre_techniques: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
-
 def _normalize_to_dict(obj):
     if obj is None or isinstance(obj, (str, int, float, bool)):
         return obj
