@@ -1,7 +1,6 @@
-"""Constantes: semântica de sinks, padrões de crypto/persistência/anti-debug/shellcode e playbooks."""
-
+"""Constantes: semântica de sinks, categorias de classificação semântica,
+padrões de crypto/persistência/anti-debug/shellcode e playbooks."""
 from typing import Dict
-
 SINK_SEMANTICS: Dict[str, Dict] = {
     'strcpy':   {'dst_arg': 0, 'src_arg': 1, 'check': 'unbounded_src'},
     'strcat':   {'dst_arg': 0, 'src_arg': 1, 'check': 'unbounded_src'},
@@ -20,6 +19,68 @@ SINK_SEMANTICS: Dict[str, Dict] = {
     'open':     {'path_arg': 0, 'check': 'tainted_path'},
     'fopen':    {'path_arg': 0, 'check': 'tainted_path'},
     'sqlite3_exec': {'sql_arg': 1, 'check': 'tainted_sql'},
+}
+DANGEROUS_CALLS_GENERIC = [
+    'system', 'exec', 'execve', 'execl', 'execv', 'execvp', 'fork',
+    'popen', 'shell',
+]
+DANGEROUS_CALLS_BY_LANG = {
+    'c': [
+        'strcpy', 'strcat', 'gets', 'sprintf', 'vsprintf',
+        'scanf', 'sscanf', 'memcpy', 'alloca',
+    ],
+    'cpp': [
+        'strcpy', 'strcat', 'gets', 'sprintf', 'vsprintf', 'memcpy',
+    ],
+    'dotnet': [
+        'process.start', 'processstartinfo',
+        'assembly.load', 'assembly.loadfrom',
+    ],
+    'go': [
+        'os/exec', 'syscall.exec',
+    ],
+    'rust': [
+        'std::process::command', 'libc::system',
+    ],
+}
+BENIGN_CALL_CATEGORIES = frozenset({
+    'SERIAL_IO', 'FILE_IO', 'MEMORY_ALLOC', 'NETWORK_IO', 'CONSOLE_IO',
+})
+# Nomes que costumavam estar em `dangerous_calls` e agora são classificados
+# semanticamente. Usado por _scan_benign_capacity_calls para popular o
+# suppressed_log (senão o usuário não vê o que foi filtrado).
+LEGACY_DANGEROUS_CALLS = frozenset({
+    'open', 'openat', 'open64', 'creat', 'fopen', 'freopen',
+    'read', 'readline', 'fread',
+    'write', 'writeline', 'fwrite',
+    'delete', 'remove', 'unlink', 'deletefile',
+    'rename', 'movefile',
+    'chmod', 'chown',
+    'socket', 'connect', 'bind', 'listen', 'accept',
+    'send', 'recv', 'sendto', 'recvfrom',
+})
+SIGNATURE_URL_PATTERNS = [
+    r'^https?://ocsp\.',
+    r'^https?://crl\.',
+    r'^https?://cacerts\.',
+    r'^https?://schemas\.microsoft\.com',
+    r'^https?://docs\.microsoft\.com',
+    r'^https?://go\.microsoft\.com',
+    r'^https?://www\.w3\.org',
+    r'^https?://schemas\.',
+    r'^https?://ns\.adobe\.com',
+]
+SIGNATURE_URL_SUFFIXES = ('.crt', '.pem', '.cer', '.sig', '.p7b', '.p7s')
+SIGNATURE_DOMAIN_WHITELIST = {
+    'schemas.microsoft.com', 'docs.microsoft.com', 'go.microsoft.com',
+    'ocsp.digicert.com', 'cacerts.digicert.com', 'crl.digicert.com',
+    'ocsp.verisign.com', 'ocsp.sectigo.com', 'ocsp.globalsign.com',
+    'ocsp.comodoca.com', 'ocsp.usertrust.com',
+    'www.w3.org', 'www.xml.org', 'json.org', 'schema.org',
+    'www.inkscape.org', 'www.apache.org', 'www.gnu.org',
+    'www.python.org', 'golang.org', 'www.rust-lang.org',
+    'www.apple.com', 'www.microsoft.com', 'www.windows.com',
+    'ns.adobe.com',
 }
 CRYPTO_HEX_PATTERNS = [
     ('AES S-box',               '637c777bf26b6fc5'),
@@ -78,10 +139,11 @@ INJECTION_APIS = {
     'NtUnmapViewOfSection':  'T1055.012',
     'process_vm_writev':     'T1055',
 }
+# d9ee (fldz) sozinho é usado em código matemático normal. O GetPC real
+# precisa de fldz + fnstenv [esp+disp]: d9 ee d9 74 24 [xx].
 SHELLCODE_BYTE_PATTERNS = [
     ('e800000000',   'GetPC via call $+5'),
-    ('d9ee',         'fnstenv GetPC (FPU)'),
-    ('d9d9',         'fnstcw GetPC'),
+    ('d9eed97424',   'fnstenv GetPC (fldz + fnstenv)'),
     ('64a130000000', 'mov eax, fs:[0x30] (PEB access)'),
     ('cd80',         'int 0x80 (Linux syscall)'),
     ('cd2e',         'int 0x2e (Windows syscall)'),
@@ -89,6 +151,17 @@ SHELLCODE_BYTE_PATTERNS = [
     ('0f05',         'syscall'),
     ('6681caff0f',   'Egg hunter (access)'),
 ]
+# Padrões que são RUIDO em .NET (o JIT emite x86 nativo só em runtime;
+# qualquer match é código nativo embutido acidentalmente).
+DOTNET_NOISE_PATTERNS = frozenset({
+    'e800000000', '0f05', '0f34', 'cd80', 'cd2e',
+    'd9eed97424', 'd9ee', 'd9d9',
+})
+SHELLCODE_CONTEXT_VALIDATORS = {
+    'e800000000': 'getpc',
+    '0f05':       'syscall',
+    '0f34':       'syscall',
+}
 SHELLCODE_INSTR_PATTERNS = [
     (r'\bcall\s+\$\+5', 'GetPC via call'),
     (r'\bfnstenv\b',    'fnstenv GetPC'),
@@ -103,93 +176,96 @@ DEFAULT_PLAYBOOKS: Dict = {
         {
             'name': 'rat',
             'category': 'RAT',
-            'description': 'Remote Access Trojan — C2 + persistence + injection',
-            'requires_any': ['network', 'persistence'],
-            'boosts': [
-                {'category': 'injection', 'weight': 0.15},
-                {'category': 'anti_debug', 'weight': 0.10},
-                {'category': 'mutex', 'weight': 0.05},
+            'description': 'Remote Access Trojan — C2 + persistence/injection',
+            'requires_all': [
+                'network',
+                {'any_of': ['persistence', 'injection']},
             ],
-            'min_signals': 2,
+            'confidence_range': [0.65, 0.95],
         },
         {
             'name': 'ransomware',
             'category': 'Ransomware',
             'description': 'Ransomware — crypto + file operations + anti-recovery',
-            'requires_any': ['crypto', 'file_io'],
-            'boosts': [
-                {'category': 'anti_debug', 'weight': 0.10},
-                {'category': 'registry', 'weight': 0.05},
-                {'category': 'persistence', 'weight': 0.10},
+            'requires_all': [
+                'crypto',
+                'file_io',
+                {'any_of': ['anti_debug', 'registry', 'persistence']},
             ],
-            'min_signals': 1,
+            'confidence_range': [0.70, 0.95],
         },
         {
             'name': 'dropper',
             'category': 'Dropper',
-            'description': 'Dropper — packed/obfuscated binary that writes payloads',
-            'requires_any': ['packing', 'overlay'],
-            'boosts': [
-                {'category': 'file_io', 'weight': 0.15},
-                {'category': 'shellcode', 'weight': 0.15},
-                {'category': 'crypto', 'weight': 0.10},
+            'description': 'Dropper — writes/executes payload + packed/executable overlay',
+            'requires_all': [
+                {'any_of': ['file_io', 'shellcode']},
+                {'any_of': ['packing', 'overlay']},
             ],
-            'min_signals': 1,
+            'confidence_range': [0.60, 0.90],
         },
         {
             'name': 'loader',
             'category': 'Loader',
             'description': 'Loader — packed + shellcode, no persistence',
-            'requires_any': ['packing', 'shellcode'],
-            'boosts': [
-                {'category': 'anomalous_sections', 'weight': 0.10},
-                {'category': 'entrypoint_anomaly', 'weight': 0.10},
-            ],
-            'min_signals': 1,
+            'requires_all': ['packing', 'shellcode'],
+            'confidence_range': [0.75, 0.95],
         },
         {
             'name': 'stealer',
             'category': 'Stealer',
-            'description': 'Infostealer — credential access + network exfiltration',
-            'requires_any': ['network'],
-            'boosts': [
-                {'category': 'crypto', 'weight': 0.10},
-                {'category': 'registry', 'weight': 0.05},
-                {'category': 'file_io', 'weight': 0.10},
+            'description': 'Infostealer — network + credential access',
+            'requires_all': [
+                'network',
+                {'any_of': ['crypto', 'registry', 'file_io']},
             ],
-            'min_signals': 1,
+            'confidence_range': [0.60, 0.90],
         },
         {
             'name': 'coinminer',
             'category': 'Coinminer',
-            'description': 'Coinminer — crypto mining + network + threading',
-            'requires_any': ['crypto', 'network'],
-            'boosts': [
-                {'category': 'persistence', 'weight': 0.10},
-            ],
-            'min_signals': 2,
+            'description': 'Coinminer — crypto mining + network',
+            'requires_all': ['crypto', 'network'],
+            'confidence_range': [0.60, 0.85],
         },
         {
             'name': 'backdoor',
             'category': 'Backdoor',
             'description': 'Backdoor — network listener + persistence',
-            'requires_any': ['network', 'persistence'],
-            'boosts': [
-                {'category': 'injection', 'weight': 0.10},
-                {'category': 'mutex', 'weight': 0.05},
+            'requires_all': [
+                'network',
+                'persistence',
+                {'any_of': ['injection', 'mutex']},
             ],
-            'min_signals': 2,
+            'confidence_range': [0.70, 0.95],
         },
         {
             'name': 'rootkit',
             'category': 'Rootkit',
             'description': 'Rootkit — injection + anti-debug + persistence',
-            'requires_any': ['injection', 'anti_debug'],
+            'requires_all': ['injection', 'anti_debug', 'persistence'],
+            'confidence_range': [0.75, 0.95],
+        },
+        {
+            'name': 'legit_firmware_tool',
+            'category': 'Firmware / Diagnostic Tool',
+            'description': 'Serial/firmware tool — no C2, no persistence, no injection',
+            'requires_all': [{'any_of': ['serial_io']}],
             'boosts': [
-                {'category': 'persistence', 'weight': 0.10},
-                {'category': 'network', 'weight': 0.05},
+                {'category': 'overlay_benign', 'weight': 0.10},
+                {'category': 'file_io', 'weight': 0.05},
             ],
-            'min_signals': 2,
+            'when_absent': ['persistence', 'injection', 'shellcode', 'network'],
+            'confidence_range': [0.75, 0.95],
+        },
+        {
+            'name': 'legit_installer',
+            'category': 'Legitimate Installer',
+            'description': 'Installer with signed/known overlay, no malicious signals',
+            'requires_all': [{'any_of': ['overlay_benign']}],
+            'when_absent': ['persistence', 'injection', 'shellcode', 'network'],
+            'confidence_range': [0.70, 0.90],
         },
     ]
 }
+
