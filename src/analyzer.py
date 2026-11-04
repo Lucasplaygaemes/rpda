@@ -1,4 +1,5 @@
-"""Classe principal ReverseEngineerAnalyzer: compõe os mixins e orquestra o pipeline."""
+"""Main class ReverseEngineerAnalyzer: composes the mixins and orchestrates the pipeline."""
+
 import hashlib
 import json
 import math
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+
 from collections import defaultdict, deque
 from dataclasses import asdict, is_dataclass
 from enum import Enum
@@ -23,7 +25,10 @@ from .vulnerabilities import VulnerabilityMixin
 from .threat import ThreatMixin
 from .decrypt import DecryptMixin
 from .reporting import ReportMixin
-class ReverseEngineerAnalyzer(RadareMixin, RulesMixin, VulnerabilityMixin, ThreatMixin, DecryptMixin, ReportMixin):
+
+class ReverseEngineerAnalyzer(
+        RadareMixin, RulesMixin, VulnerabilityMixin,
+        ThreatMixin, DecryptMixin, ReportMixin):
     def __init__(self, binary_path: str, output_dir: str = "./analysis_output",
                  rules_dir: Optional[str] = None):
         self.binary_path = binary_path
@@ -37,6 +42,9 @@ class ReverseEngineerAnalyzer(RadareMixin, RulesMixin, VulnerabilityMixin, Threa
         self.max_functions = 1000
         self.vulnerability_patterns = self._load_vulnerability_patterns()
         self.security_rules = self._load_security_rules()
+        # Suppression bookkeeping
+        self._suppressed_count: int = 0
+        self._suppressed_log: List[Dict] = []
         self.rules_loaded = 0
         self._playbooks: List[Dict] = list(DEFAULT_PLAYBOOKS.get('playbooks', []))
         if rules_dir:
@@ -46,6 +54,15 @@ class ReverseEngineerAnalyzer(RadareMixin, RulesMixin, VulnerabilityMixin, Threa
         logger.info(f"Decompiler chain detected: {self._decompiler_chain}")
         self.mitigations = self._get_mitigations()
         logger.info(f"Mitigations detected: {self.mitigations}")
+        # Profile detection BEFORE first vuln analysis
+        self.profile = self._detect_language_and_framework()
+        logger.info(
+            f"Profile: language={self.profile.get('language')}, "
+            f"framework={self.profile.get('framework')}, "
+            f"confidence={self.profile.get('confidence')}, "
+            f"indicators={self.profile.get('indicators')}"
+        )
+        self._apply_profile_to_security_rules()
         self._layout_cache: Dict[str, Dict] = {}
         self._taint_map: Dict[str, Dict] = {}
         self._params_cache: Dict[str, List[str]] = {}
@@ -60,18 +77,24 @@ class ReverseEngineerAnalyzer(RadareMixin, RulesMixin, VulnerabilityMixin, Threa
         self.enable_playbooks = True
         self.enable_auto_decrypt = True
         self.auto_decrypt_max = 20
-        # Cache and lifecycle
         self._functions_cache: Optional[List[Dict]] = None
         self._closed: bool = False
+    def _apply_profile_to_security_rules(self):
+        lang = self.profile.get('language', 'c')
+        lang_calls = DANGEROUS_CALLS_BY_LANG.get(lang, [])
+        merged = sorted(set(DANGEROUS_CALLS_GENERIC) | set(lang_calls))
+        self.security_rules['dangerous_calls'] = merged
+        logger.debug(f"dangerous_calls for profile '{lang}': {merged}")
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
     def quit(self):
-        """Close the Radare2 pipe and terminate the subprocess if still running."""
         if getattr(self, '_closed', False):
             return
         self._closed = True
         try:
             if self.r2 is not None:
                 try:
-                    # r2pipe and r2mini both expose .quit()
                     self.r2.quit()
                 except Exception:
                     pass
@@ -88,6 +111,9 @@ class ReverseEngineerAnalyzer(RadareMixin, RulesMixin, VulnerabilityMixin, Threa
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.quit()
         return False
+    # ------------------------------------------------------------------
+    # Pipeline
+    # ------------------------------------------------------------------
     def run_full_analysis(self) -> Dict:
         logger.info("Starting full analysis...")
         start_time = time.time()
@@ -118,10 +144,13 @@ class ReverseEngineerAnalyzer(RadareMixin, RulesMixin, VulnerabilityMixin, Threa
             logger.info(f"[pass2] {len(inter_taint)} functions with tainted params")
             logger.info("[pass3] re-scoring (cross-decompiler + reachability)...")
             self._rescore_with_context(analyzed_functions, inter_taint)
+            # populate suppressed_log with capacity calls (FILE_IO,
+            # SERIAL_IO, etc) so the report can show what was filtered
+            self._scan_benign_capacity_calls(analyzed_functions)
+            logger.info(f"[pass3] {self._suppressed_count} benign capacity call(s) noted")
             logger.info("Scanning interesting strings...")
             interesting_strings = self._scan_interesting_strings()
             logger.info(f"Interesting strings: {len(interesting_strings)}")
-            # Auto-decrypt strings
             decrypted_strings: List[Dict] = []
             if getattr(self, 'enable_auto_decrypt', True):
                 logger.info("Attempting auto-decrypt of encrypted strings...")
@@ -134,24 +163,37 @@ class ReverseEngineerAnalyzer(RadareMixin, RulesMixin, VulnerabilityMixin, Threa
                 except Exception as e:
                     logger.warning(f"Auto-decrypt failed: {e}")
             import_export_info = self._get_imports_and_exports()
-            total_vulns = sum(len(f.vulnerabilities) for f in analyzed_functions)
+            total_vulns = 0
+            suppressed_vulns = 0
+            for f in analyzed_functions:
+                for v in f.vulnerabilities:
+                    if v.suppressed_by:
+                        suppressed_vulns += 1
+                    else:
+                        total_vulns += 1
             total_funcs = len(analyzed_functions)
             complex_funcs = [f for f in analyzed_functions if f.complexity > 20]
-            vuln_funcs = [f for f in analyzed_functions if f.vulnerabilities]
+            vuln_funcs = [
+                f for f in analyzed_functions
+                if any(not v.suppressed_by for v in f.vulnerabilities)
+            ]
             unreachable_vulns = sum(
                 1 for f in analyzed_functions if not f.reachable
-                for _ in f.vulnerabilities
+                for v in f.vulnerabilities if not v.suppressed_by
             )
             analysis_results = {
                 'binary_info': binary_info,
+                'profile': self.profile,
                 'mitigations': self.mitigations,
                 'import_export': import_export_info,
                 'functions': analyzed_functions,
                 'interesting_strings': interesting_strings,
                 'decrypted_strings': decrypted_strings,
+                'suppressed_log': self._suppressed_log[:200],
                 'statistics': {
                     'total_functions': total_funcs,
                     'total_vulnerabilities': total_vulns,
+                    'suppressed_findings': suppressed_vulns + self._suppressed_count,
                     'complex_functions': len(complex_funcs),
                     'vulnerable_functions': len(vuln_funcs),
                     'unreachable_findings': unreachable_vulns,
@@ -164,6 +206,9 @@ class ReverseEngineerAnalyzer(RadareMixin, RulesMixin, VulnerabilityMixin, Threa
             logger.info(
                 f"Done in {analysis_results['statistics']['analysis_time_seconds']:.2f}s")
             logger.info(f"Functions: {total_funcs} | Vulnerabilities: {total_vulns}")
+            logger.info(
+                f"Suppressed: {analysis_results['statistics']['suppressed_findings']} "
+                f"(profile-based filtering)")
             logger.info(f"Complex functions: {len(complex_funcs)} | Vulnerable: {len(vuln_funcs)}")
             if unreachable_vulns:
                 logger.info(f"Findings in unreachable functions: {unreachable_vulns}")
@@ -188,5 +233,4 @@ class ReverseEngineerAnalyzer(RadareMixin, RulesMixin, VulnerabilityMixin, Threa
             return analysis_results
         except Exception as e:
             logger.error(f"Analysis error: {e}")
-            return {'error': str(e)}
             return {'error': str(e)}
