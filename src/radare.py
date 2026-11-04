@@ -1,4 +1,6 @@
-"""Interface com o radare2: conexão, comandos, decompiladores, call graph, emulação ESIL."""
+"""Interface with radare2: connection, commands, decompilers, call graph,
+language/framework detection, and ESIL emulation."""
+
 import hashlib
 import json
 import math
@@ -8,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+
 from collections import defaultdict, deque
 from dataclasses import asdict, is_dataclass
 from enum import Enum
@@ -17,6 +20,7 @@ from .config import HAS_YAML, _yaml, logger
 from .constants import *
 from .models import *
 from .models import _normalize_to_dict
+
 class RadareMixin:
     def _check_radare2(self) -> bool:
         try:
@@ -81,6 +85,113 @@ class RadareMixin:
         line = re.sub(r'\s*,\s*', ', ', line)
         line = re.sub(r'\s+', ' ', line).strip()
         return line
+    # ------------------------------------------------------------------
+    # Detecção de linguagem e framework (Bug 1 fix)
+    # ------------------------------------------------------------------
+    def _detect_language_and_framework(self) -> Dict:
+        """Detect source language and framework.
+        Runs `aaaa` first so `izzj` has data; detects .NET via arch=cil
+        (iIj) as a strong signal even before strings are scanned.
+        """
+        profile: Dict = {
+            'language': 'c',
+            'framework': None,
+            'confidence': 'low',
+            'indicators': [],
+        }
+        # Force initial analysis so strings are available
+        try:
+            self._execute_radare2_command('aaaa')
+        except Exception:
+            pass
+        # --- iIj: bintype, os, arch ---
+        try:
+            raw = self._execute_radare2_command('iIj')
+            info = json.loads(raw) if raw else {}
+            inner = info.get('info') if isinstance(info.get('info'), dict) else (info or {})
+            if isinstance(inner, dict):
+                bintype = str(inner.get('bintype') or '').lower()
+                os_name = str(inner.get('os') or '').lower()
+                arch = str(inner.get('arch') or '').lower()
+                if bintype:
+                    profile['indicators'].append(f'bintype={bintype}')
+                if os_name:
+                    profile['indicators'].append(f'os={os_name}')
+                if arch:
+                    profile['indicators'].append(f'arch={arch}')
+                # Strong .NET signal — CIL arch
+                if arch == 'cil':
+                    profile['language'] = 'dotnet'
+                    profile['confidence'] = 'high'
+                    profile['indicators'].append('arch=cil')
+        except Exception:
+            pass
+        # --- Strings ---
+        try:
+            raw = self._execute_radare2_command('izzj')
+            strings = json.loads(raw) if raw else []
+        except Exception:
+            strings = []
+        text_blob: List[str] = []
+        for s in strings:
+            if isinstance(s, dict):
+                t = s.get('string') or ''
+                if t:
+                    text_blob.append(t)
+                    if len(text_blob) >= 8000:
+                        break
+        joined = '\n'.join(text_blob).lower()
+        # --- .NET ---
+        is_dotnet = (
+            profile['language'] == 'dotnet'
+            or 'bsjb' in joined
+            or 'mscorlib' in joined
+            or 'system.private.corelib' in joined
+            or 'system.runtime' in joined
+        )
+        if is_dotnet:
+            profile['language'] = 'dotnet'
+            profile['confidence'] = 'high'
+            if 'arch=cil' not in profile['indicators']:
+                profile['indicators'].append('.NET CLR')
+            # SerialPort → firmware tool signal
+            if ('system.io.ports' in joined
+                    or 'serialport' in joined
+                    or 'comports' in joined
+                    or 'serial port' in joined):
+                profile['framework'] = 'dotnet_serial_io'
+                profile['indicators'].append('System.IO.Ports.SerialPort')
+            if 'inno setup' in joined:
+                profile['framework'] = 'inno_setup'
+                profile['indicators'].append('Inno Setup')
+            return profile
+        # --- Go ---
+        if ('go build id' in joined
+                or 'runtime.gopanic' in joined
+                or 'runtime.main' in joined):
+            profile['language'] = 'go'
+            profile['confidence'] = 'high'
+            profile['indicators'].append('Go runtime')
+            return profile
+        # --- Rust ---
+        if ('rustc' in joined
+                or 'core::panicking' in joined
+                or 'std::rt::lang_start' in joined):
+            profile['language'] = 'rust'
+            profile['confidence'] = 'high'
+            profile['indicators'].append('Rust runtime')
+            return profile
+        # --- Installers sem .NET ---
+        if 'inno setup' in joined:
+            profile['framework'] = 'inno_setup'
+            profile['indicators'].append('Inno Setup')
+        if 'nullsoft' in joined or 'nsis' in joined:
+            profile['framework'] = 'nsis'
+            profile['indicators'].append('NSIS')
+        return profile
+    # ------------------------------------------------------------------
+    # Decompilação
+    # ------------------------------------------------------------------
     def _detect_available_decompilers(self) -> List[str]:
         chain = []
         try:
@@ -470,7 +581,6 @@ class RadareMixin:
                         continue
                     if not data_bytes:
                         continue
-                    # Save original bytes so we can restore after emulation
                     try:
                         if isinstance(mem_addr, str) and mem_addr.lower().startswith('0x'):
                             maddr_int = int(mem_addr, 16)
@@ -514,7 +624,6 @@ class RadareMixin:
         except Exception as e:
             result['error'] = str(e)
         finally:
-            # Restore original bytes to avoid corrupting the session state
             for mem_addr, orig in original_memory.items():
                 try:
                     self._execute_radare2_command(f'wx {orig.hex()} @ {mem_addr}')
@@ -568,4 +677,4 @@ class RadareMixin:
             p = c / total
             ent -= p * math.log2(p)
         return ent
-        return ent
+
