@@ -1,5 +1,5 @@
 """Configuração global: logging, YAML opcional e helpers de variáveis de ambiente."""
-
+"""Global config: logging, YAML optionally, and helpers to the ambient variable"""
 import logging
 import os
 import sys
