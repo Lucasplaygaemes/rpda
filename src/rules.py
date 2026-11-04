@@ -1,5 +1,4 @@
 """Regras de vulnerabilidade, regras externas (YAML/JSON) e playbooks."""
-
 import hashlib
 import json
 import math
@@ -14,13 +13,10 @@ from dataclasses import asdict, is_dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-
 from .config import HAS_YAML, _yaml, logger
 from .constants import *
 from .models import *
 from .models import _normalize_to_dict
-
-
 class RulesMixin:
     def _load_external_rules(self, rules_dir: str):
         rules_path = Path(rules_dir)
@@ -71,7 +67,6 @@ class RulesMixin:
                 playbooks = data.get('playbooks', []) if isinstance(data, dict) else []
                 valid = [p for p in playbooks if isinstance(p, dict) and p.get('name')]
                 if valid:
-                    # User-defined playbooks augment defaults
                     self._playbooks.extend(valid)
                     logger.info(
                         f"Loaded {len(valid)} custom playbooks from {pb_file.name}")
@@ -169,11 +164,7 @@ class RulesMixin:
     def _load_security_rules(self) -> Dict:
         return {
             'complexity_threshold': 10,
-            'dangerous_calls': [
-                'system', 'exec', 'fork', 'execve', 'shell', 'popen', 'open', 'read',
-                'write', 'delete', 'remove', 'rename', 'chmod', 'chown',
-                'socket', 'connect', 'bind', 'listen', 'accept'
-            ],
+            'dangerous_calls': list(DANGEROUS_CALLS_GENERIC),
             'memory_allocation_patterns': [
                 'malloc', 'calloc', 'realloc', 'alloca', 'new', 'delete'
             ],
@@ -192,8 +183,15 @@ class RulesMixin:
                 'memset_s', 'strcpy_s', 'sprintf_s',
             ],
         }
-    def _extract_signals_from_threat(self, threat: Dict) -> Set[str]:
-        """Convert a threat report dict into a flat set of present signals."""
+    # ------------------------------------------------------------------
+    # Signals derivation (profile-aware)
+    # ------------------------------------------------------------------
+    def _extract_signals_from_threat(self, threat: Dict,
+                                     profile: Optional[Dict] = None) -> Set[str]:
+        """Convert a threat report dict into a flat set of present signals.
+        `profile` is used to derive environment signals (serial_io, profile_dotnet)
+        that aren't visible from imports/IOCs alone.
+        """
         signals: Set[str] = set()
         if threat.get('persistence_indicators'):
             signals.add('persistence')
@@ -201,13 +199,25 @@ class RulesMixin:
             signals.add('anti_debug')
         if threat.get('injection_indicators'):
             signals.add('injection')
-        if threat.get('shellcode_indicators'):
-            signals.add('shellcode')
+        # Only count shellcode signal if at least one is high/medium confidence
+        # (post-validation). Low-only findings are informational.
+        shellcode = threat.get('shellcode_indicators') or []
+        if shellcode:
+            has_valid = any(
+                s.get('confidence') in ('high', 'medium') for s in shellcode
+            )
+            if has_valid:
+                signals.add('shellcode')
         if threat.get('crypto_detected'):
             signals.add('crypto')
         if threat.get('is_packed'):
             signals.add('packing')
-        if threat.get('overlay_size', 0) > 0:
+        # Overlay: separate benign kinds (authenticode/inno/nsis/zip/manifest)
+        ov_size = threat.get('overlay_size', 0) or 0
+        ov_kind = threat.get('overlay_kind', 'none') or 'none'
+        if ov_kind in ('authenticode', 'inno', 'nsis', 'zip', 'manifest'):
+            signals.add('overlay_benign')
+        elif ov_size > 0:
             signals.add('overlay')
         if threat.get('anomalous_sections'):
             signals.add('anomalous_sections')
@@ -222,18 +232,55 @@ class RulesMixin:
             signals.add('file_io')
         if iocs.get('mutexes'):
             signals.add('mutex')
+        # Profile-derived signals
+        if profile:
+            fw = profile.get('framework') or ''
+            lang = profile.get('language') or ''
+            if fw == 'dotnet_serial_io' or 'serial' in fw.lower():
+                signals.add('serial_io')
+            if lang == 'dotnet':
+                signals.add('profile_dotnet')
+            elif lang == 'go':
+                signals.add('profile_go')
+            elif lang == 'rust':
+                signals.add('profile_rust')
         return signals
-    def _match_playbooks(self, threat: Dict) -> List[PlaybookMatch]:
-        """Match playbooks against threat signals, ranked by confidence."""
-        signals = self._extract_signals_from_threat(threat)
+    # ------------------------------------------------------------------
+    # Playbook matching
+    # ------------------------------------------------------------------
+    def _match_playbooks(self, threat: Dict,
+                         profile: Optional[Dict] = None) -> List[PlaybookMatch]:
+        """Match playbooks against threat signals.
+        Supports BOTH schemas:
+          - legacy: `requires_any` (list) + `min_signals` (int)
+          - new:    `requires_all` (list of {any_of}/{all_of}) + `min_support`
+                    + optional `when_absent` (list) + `confidence_range` (pair)
+        """
+        signals = self._extract_signals_from_threat(threat, profile=profile)
         matches: List[PlaybookMatch] = []
         for pb in self._playbooks:
-            required = pb.get('requires_any', []) or []
-            matched_required = [r for r in required if r in signals]
-            min_signals = int(pb.get('min_signals', 1))
-            if len(matched_required) < min_signals:
+            # Negative condition: any forbidden signal present -> skip
+            when_absent = pb.get('when_absent') or []
+            if any(s in signals for s in when_absent):
                 continue
+            matched_required: List[str] = []
+            if 'requires_all' in pb:
+                ok, matched_required = self._eval_requires_all(
+                    pb['requires_all'], signals)
+                if not ok:
+                    continue
+                min_support = int(pb.get('min_support', 1))
+                if len(matched_required) < min_support:
+                    continue
+            else:
+                required = pb.get('requires_any', []) or []
+                matched_required = [r for r in required if r in signals]
+                min_signals = int(pb.get('min_signals', 1))
+                if len(matched_required) < min_signals:
+                    continue
+            # Base confidence
             base = min(0.55 + 0.15 * len(matched_required), 0.85)
+            # Boosts
             boost_score = 0.0
             boost_names: List[str] = []
             for b in pb.get('boosts', []) or []:
@@ -245,6 +292,12 @@ class RulesMixin:
                     boost_score += weight
                     boost_names.append(cat)
             confidence = round(min(base + boost_score, 0.95), 2)
+            # Optional range from playbook (informational; we still pick a
+            # concrete value for `confidence` to keep compat).
+            confidence_range = pb.get('confidence_range')
+            if isinstance(confidence_range, (list, tuple)) and len(confidence_range) == 2:
+                lo, hi = float(confidence_range[0]), float(confidence_range[1])
+                confidence = round(max(lo, min(hi, confidence)), 2)
             matches.append(PlaybookMatch(
                 name=pb.get('name', '?'),
                 category=pb.get('category', 'Unknown'),
@@ -254,3 +307,35 @@ class RulesMixin:
             ))
         matches.sort(key=lambda m: m.confidence, reverse=True)
         return matches
+    def _eval_requires_all(self, req, signals: Set[str]) -> Tuple[bool, List[str]]:
+        """Evaluate a `requires_all` list. Returns (all_satisfied, matched_signals).
+        Each condition can be:
+          - a string              → that signal must be present
+          - {"any_of": [s1, s2]}  → at least one must be present
+          - {"all_of": [...]}     → recursive
+        """
+        matched: List[str] = []
+        if not isinstance(req, list):
+            return True, matched
+        for cond in req:
+            if isinstance(cond, str):
+                if cond not in signals:
+                    return False, matched
+                matched.append(cond)
+            elif isinstance(cond, dict):
+                if 'any_of' in cond:
+                    hit = [s for s in cond['any_of'] if s in signals]
+                    if not hit:
+                        return False, matched
+                    matched.extend(hit)
+                elif 'all_of' in cond:
+                    ok, sub = self._eval_requires_all(cond['all_of'], signals)
+                    if not ok:
+                        return False, matched
+                    matched.extend(sub)
+                else:
+                    return False, matched
+            else:
+                return False, matched
+        return True, matched
+

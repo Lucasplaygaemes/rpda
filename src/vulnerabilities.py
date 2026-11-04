@@ -1,3 +1,5 @@
+""""Vulnerability detection: semantic analysis, classification by language/framework, taint, sinks, and memory usage. """
+
 import hashlib
 import json
 import math
@@ -7,19 +9,138 @@ import shutil
 import subprocess
 import sys
 import time
+
 from collections import defaultdict, deque
 from dataclasses import asdict, is_dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-
 from .config import HAS_YAML, _yaml, logger
 from .constants import *
 from .models import *
 from .models import _normalize_to_dict
 
-
 class VulnerabilityMixin:
+    # ==================================================================
+    # 2.1 — Classificação semântica de chamadas por linguagem
+    # ==================================================================
+    def _classify_call(self, call_name: str, full_line: str) -> Tuple[Optional[str], float]:
+        """Classify a call semantically. Returns (category, confidence_delta)."""
+        if not call_name:
+            return None, 0.0
+        c = call_name.lower().strip()
+        line_l = (full_line or '').lower()
+        lang = self.profile.get('language', 'c') if getattr(self, 'profile', None) else 'c'
+        # -------- .NET / C# --------
+        if lang == 'dotnet':
+            # SerialPort → benign I/O. Context is the LINE, not the framework,
+            # so IniFile.Write stays FILE_IO even in a SerialPort-using binary.
+            is_serial = 'serialport' in line_l or 'serial port' in line_l
+            if is_serial and c in (
+                    'open', 'close', 'read', 'write', 'readline', 'writeline',
+                    'readbyte', 'writebyte', 'discardinbuffer', 'discardoutbuffer',
+                    'basein', 'baseout'):
+                return 'SERIAL_IO', -0.6
+            # System.IO.* file/stream operations
+            if re.search(
+                r'\b(file|filestream|streamreader|streamwriter|textreader'
+                r'|textwriter|binaryreader|binarywriter)\.', line_l):
+                return 'FILE_IO', -0.5
+            if re.search(r'\bstream\.', line_l) and c in (
+                    'write', 'read', 'copyto', 'close', 'flush', 'seek',
+                    'setlength', 'beginread', 'beginwrite'):
+                return 'FILE_IO', -0.4
+            # IniFile / registry / config
+            if re.search(r'\b(ini|inifile|config|registry|regkey)\b', line_l) and c in (
+                    'read', 'write', 'readstring', 'writestring', 'readinteger',
+                    'writeinteger', 'getvalue', 'setvalue', 'deletevalue',
+                    'getstring', 'setstring'):
+                return 'FILE_IO', -0.4
+            # Console
+            if 'console.' in line_l and c in (
+                    'write', 'writeline', 'read', 'readline', 'writeerror'):
+                return 'CONSOLE_IO', -0.6
+            # Process — genuinely dangerous
+            if 'process.start' in line_l or 'processstartinfo' in line_l:
+                return 'PROCESS_EXEC', +0.15
+            # Reflection / dynamic loading
+            if any(k in line_l for k in (
+                    'assembly.load', 'assembly.loadfrom', 'assembly.loadfile')):
+                return 'DYNAMIC_LOAD', +0.25
+            if 'reflection.' in line_l and c in (
+                    'invoke', 'invokemember', 'getmethod', 'gettype'):
+                return 'DYNAMIC_LOAD', +0.20
+            return None, 0.0
+        # -------- Go --------
+        if lang == 'go':
+            if 'exec.command' in line_l or (c == 'command' and 'exec' in line_l):
+                return 'PROCESS_EXEC', +0.20
+            if ('os.open' in line_l or 'os.openfile' in line_l
+                    or 'ioutil.readfile' in line_l or 'os.readfile' in line_l):
+                return 'FILE_IO', -0.4
+            if 'os.remove' in line_l or 'os.removeall' in line_l:
+                return 'FILE_IO', -0.2
+            return None, 0.0
+        # -------- Rust --------
+        if lang == 'rust':
+            if 'command::new' in line_l or 'process::command' in line_l:
+                return 'PROCESS_EXEC', +0.20
+            if ('fs::read' in line_l or 'fs::write' in line_l
+                    or 'fs::remove' in line_l):
+                return 'FILE_IO', -0.4
+            return None, 0.0
+        # -------- C / C++ (default) --------
+        if c in ('system', 'popen', 'execve', 'execl', 'execv', 'execvp', 'execlp'):
+            return 'SHELL_EXEC', +0.10
+        if c in ('strcpy', 'strcat', 'gets', 'sprintf', 'vsprintf', 'memcpy',
+                 'scanf', 'sscanf', 'alloca'):
+            return 'MEMORY_UNSAFE', +0.10
+        if c in ('open', 'openat', 'open64', 'creat', 'fopen', 'freopen',
+                 'read', 'write', 'fread', 'fwrite', 'fclose', 'close',
+                 'remove', 'unlink', 'rename', 'mkdir', 'rmdir', 'chmod',
+                 'chown', 'stat', 'fstat', 'lstat'):
+            return 'FILE_IO', -0.45
+        if c in ('malloc', 'calloc', 'realloc', 'free'):
+            return 'MEMORY_ALLOC', -0.40
+        if c in ('socket', 'connect', 'bind', 'listen', 'accept',
+                 'send', 'recv', 'sendto', 'recvfrom'):
+            return 'NETWORK_IO', -0.35
+        if c in ('printf', 'fprintf', 'puts', 'putchar', 'fputs', 'cout'):
+            return 'CONSOLE_IO', -0.30
+        return None, 0.0
+    def _is_benign_category(self, category: Optional[str]) -> bool:
+        return category in BENIGN_CALL_CATEGORIES
+    def _note_suppression(self, category: str, function_name: str,
+                          line_no: int, snippet: str):
+        """Record a suppressed finding for the report."""
+        self._suppressed_count += 1
+        if len(self._suppressed_log) < 200:
+            self._suppressed_log.append({
+                'function': function_name,
+                'line': line_no,
+                'category': category,
+                'snippet': snippet[:160],
+                'reason': f'benign capacity ({category})',
+            })
+    def _scan_benign_capacity_calls(self, analyzed_functions: List['FunctionAnalysis']):
+        """Scan all calls in all functions and note suppressions for calls
+        that USED to be in `dangerous_calls` but are now classified as
+        benign capacities. Without this, `suppressed_findings` would be 0
+        even though many findings were silently dropped."""
+        for fa in analyzed_functions:
+            if not fa.code_lines:
+                continue
+            for i, line in enumerate(fa.code_lines):
+                for call_name, _args in self._extract_calls_from_line(line):
+                    if call_name.lower() not in LEGACY_DANGEROUS_CALLS:
+                        continue
+                    category, _delta = self._classify_call(call_name, line)
+                    if self._is_benign_category(category):
+                        self._note_suppression(
+                            category, fa.name, i + 1, line)
+    # ==================================================================
+    # Sink semantics
+    # ==================================================================
     def _analyze_sink_semantics(self, sink_name, args, code_lines, line_idx, layout, taint_info):
         notes, delta = [], 0.0
         key = sink_name.lower()
@@ -145,6 +266,9 @@ class VulnerabilityMixin:
                 delta += 0.2
                 notes.append("SQL is tainted")
         return delta, notes
+    # ==================================================================
+    # Severity / helpers
+    # ==================================================================
     def _compute_severity(self, vuln_type, confidence, taint_flow):
         base_impact = {
             VulnerabilityType.BUFFER_OVERFLOW: 7.0,
@@ -205,6 +329,9 @@ class VulnerabilityMixin:
     def _has_format_specifiers_in_binary(self) -> bool:
         self._init_strings_cache()
         return bool(self._strings_with_n)
+    # ==================================================================
+    # Memory safety
+    # ==================================================================
     def _detect_memory_safety(self, function_name, code_lines, layout=None):
         if layout is None:
             layout = {}
@@ -241,6 +368,7 @@ class VulnerabilityMixin:
                 if re.match(r'^\s*(?:[A-Za-z_]\w*[\s\*]+)?' + re.escape(var) +
                             r'\s*(?:=|\+=|-=|\*=|/=)\s*[^=]', line):
                     reassigned.add(var)
+
             for var, freed_line in freed.items():
                 if var in reassigned or freed_line == i + 1:
                     continue
@@ -352,6 +480,10 @@ class VulnerabilityMixin:
         for m in re.finditer(r'\b([A-Za-z_]\w*)\s*\(', line):
             name = m.group(1)
             if name in ('if', 'while', 'for', 'switch', 'return', 'sizeof'):
+                continue
+            # Skip identifiers inside string literals
+            before = line[:m.start()]
+            if (before.count('"') % 2 == 1) or (before.count("'") % 2 == 1):
                 continue
             start = m.end()
             depth, i = 1, start
@@ -512,6 +644,9 @@ class VulnerabilityMixin:
                 base = min(1.0, base + 0.15)
                 notes.append("external input detected near sink")
         return round(base, 2), notes
+    # ==================================================================
+    # Main detection (Bug 2 fix: call_name vs pattern)
+    # ==================================================================
     def _detect_vulnerabilities_in_code(self, function_name, code_lines, ast=None,
                                         layout=None, func_addr=None):
         if layout is None:
@@ -527,36 +662,58 @@ class VulnerabilityMixin:
             description = pinfo['description']
             remediation = pinfo['remediation']
             for i, line in enumerate(normalized_lines):
-                if re.search(pattern, line, re.IGNORECASE):
-                    context = self._get_context_window(code_lines, i)
-                    confidence, notes = self._calculate_confidence(pattern, line, context)
-                    flow = None
-                    sink_call = None
-                    for call_name, args in self._extract_calls_from_line(code_lines[i]):
-                        if re.search(pattern, call_name, re.IGNORECASE):
-                            confidence, flow = self._apply_taint_to_confidence(
-                                confidence, call_name, args, taint_info, notes)
-                            if flow:
-                                notes.append(f"data flow: {flow}")
-                            sink_call = (call_name, args)
-                            break
-                    if sink_call and sink_call[0].lower() in SINK_SEMANTICS:
-                        delta, sem_notes = self._analyze_sink_semantics(
-                            sink_call[0], sink_call[1], code_lines, i, layout, taint_info)
-                        if delta:
-                            confidence = round(max(0.05, min(1.0, confidence + delta)), 2)
-                        notes.extend(sem_notes)
-                    v = Vulnerability(
-                        type=vtype, function_name=function_name,
-                        line_number=i + 1, line_content=code_lines[i],
-                        confidence=confidence, description=description,
-                        remediation=remediation, context_notes=notes,
-                        taint_flow=flow,
-                    )
-                    v.severity = self._compute_severity(v.type, v.confidence, flow)
-                    vulnerabilities.append(v)
+                if not re.search(pattern, line, re.IGNORECASE):
+                    continue
+                # --- Bug 2 fix: check call_name against pattern ---
+                found_sink = None
+                for call_name, args in self._extract_calls_from_line(code_lines[i]):
+                    if re.search(
+                            r'(?<![A-Za-z_])' + re.escape(call_name) + r'(?![A-Za-z_])',
+                            pattern, re.IGNORECASE):
+                        found_sink = (call_name, args)
+                        break
+                # Also handle cases where pattern is for a keyword like 'password'
+                if not found_sink and not any(ch in pattern for ch in '()'):
+                    found_sink = (pname, [])
+                if found_sink:
+                    category, _delta = self._classify_call(
+                        found_sink[0], code_lines[i])
+                    if self._is_benign_category(category):
+                        self._note_suppression(
+                            category, function_name, i + 1, code_lines[i])
+                        continue
+                # --- End gate ---
+                context = self._get_context_window(code_lines, i)
+                confidence, notes = self._calculate_confidence(pattern, line, context)
+                flow = None
+                sink_call = found_sink
+                if sink_call:
+                    confidence, flow = self._apply_taint_to_confidence(
+                        confidence, sink_call[0], sink_call[1], taint_info, notes)
+                    if flow:
+                        notes.append(f"data flow: {flow}")
+                if sink_call and sink_call[0].lower() in SINK_SEMANTICS:
+                    delta, sem_notes = self._analyze_sink_semantics(
+                        sink_call[0], sink_call[1], code_lines, i, layout, taint_info)
+                    if delta:
+                        confidence = round(max(0.05, min(1.0, confidence + delta)), 2)
+                    notes.extend(sem_notes)
+                v = Vulnerability(
+                    type=vtype, function_name=function_name,
+                    line_number=i + 1, line_content=code_lines[i],
+                    confidence=confidence, description=description,
+                    remediation=remediation, context_notes=notes,
+                    taint_flow=flow,
+                )
+                v.severity = self._compute_severity(v.type, v.confidence, flow)
+                vulnerabilities.append(v)
         if ast:
             for call_name in self._extract_calls_from_ast(ast):
+                category, _delta = self._classify_call(call_name, '')
+                if self._is_benign_category(category):
+                    self._note_suppression(
+                        category, function_name, 0, f"(via AST) {call_name}")
+                    continue
                 matched = False
                 for pname, pinfo in self.vulnerability_patterns.items():
                     if re.search(pinfo['pattern'], call_name, re.IGNORECASE):
@@ -572,7 +729,8 @@ class VulnerabilityMixin:
                         vulnerabilities.append(v)
                         matched = True
                         break
-                if not matched and call_name in self.security_rules['dangerous_calls']:
+                if not matched and call_name.lower() in [
+                        c.lower() for c in self.security_rules['dangerous_calls']]:
                     v = Vulnerability(
                         type=VulnerabilityType.CODE_EXECUTION,
                         function_name=function_name, line_number=0,
@@ -606,6 +764,11 @@ class VulnerabilityMixin:
             for i, line in enumerate(code_lines):
                 calls_in_line = [c.lower() for c, _ in self._extract_calls_from_line(line)]
                 if call.lower() not in calls_in_line:
+                    continue
+                category, _delta = self._classify_call(call, line)
+                if self._is_benign_category(category):
+                    self._note_suppression(
+                        category, function_name, i + 1, line)
                     continue
                 context = self._get_context_window(code_lines, i)
                 confidence, notes = self._calculate_confidence(call, line, context)
@@ -641,6 +804,9 @@ class VulnerabilityMixin:
             for i, line in enumerate(code_lines):
                 if pattern in line.lower():
                     if 'malloc' in line.lower() or 'calloc' in line.lower():
+                        category, _delta = self._classify_call(pattern, line)
+                        if self._is_benign_category(category):
+                            continue
                         confidence = 0.7 if 'malloc' in line.lower() else 0.6
                         v = Vulnerability(
                             type=VulnerabilityType.MEMORY_LEAK,
@@ -651,6 +817,9 @@ class VulnerabilityMixin:
                         )
                         v.severity = self._compute_severity(v.type, v.confidence, None)
                         vulnerabilities.append(v)
+    # ==================================================================
+    # Per-function analysis
+    # ==================================================================
     def _analyze_function(self, func_info) -> FunctionAnalysis:
         try:
             func_name = func_info.get('name', 'unknown')
@@ -776,6 +945,9 @@ class VulnerabilityMixin:
                     v.context_notes.append(
                         f"cross-decompiler: '{sink_name}' not confirmed in other decompilers"
                     )
+    # ==================================================================
+    # Interesting strings (Bug 4 & 5 fixes)
+    # ==================================================================
     def _scan_interesting_strings(self) -> List[Dict]:
         findings = []
         try:
@@ -788,7 +960,11 @@ class VulnerabilityMixin:
         patterns = {
             'shell': (r'(/bin/(sh|bash|dash)|bash -c|sh -c)', 'Shell reference'),
             'sqlish': (r'\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\s+', 'SQL string'),
-            'creds': (r'(?i)(password|passwd|secret|api[_-]?key|token)\s*[=:]', 'Possible credential'),
+            # Bug 5: exclude PublicKeyToken=/Version=/Culture= contexts
+            'creds': (
+                r'(?i)(?<!publickey)(?<!version)(?<!culture)'
+                r'\b(password|passwd|secret|api[_-]?key|token)\s*[=:]',
+                'Possible credential'),
             'format': (r'%[0-9]*[nsx]', 'Dangerous format specifier'),
             'paths': (r'(/etc/(passwd|shadow)|/tmp/|\.\./)', 'Sensitive path'),
             'debug': (r'(?i)(debug|internal error|assert)', 'Debug marker'),
@@ -797,7 +973,15 @@ class VulnerabilityMixin:
             if not isinstance(s, dict):
                 continue
             text = s.get('string', '')
-            if not text:
+            if not text or len(text) < 4:
+                continue
+            if not self._is_plausible_string(text):
+                continue
+            # Filter short format strings (I%sI, ǂ%7x, %x@:)
+            if '%' in text and len(text) < 8:
+                continue
+            # Reject assembly-qualified names (Bug 5)
+            if re.search(r'(Version|Culture|PublicKeyToken)=', text):
                 continue
             vaddr = s.get('vaddr')
             for kind, (pat, desc) in patterns.items():
@@ -822,3 +1006,15 @@ class VulnerabilityMixin:
                     })
                     break
         return findings
+    @staticmethod
+    def _is_plausible_string(text: str) -> bool:
+        """Filter binary junk that `izzj` picks up from .text."""
+        if not text or len(text) < 4:
+            return False
+        printable = sum(1 for c in text if 32 <= ord(c) < 127)
+        if printable / len(text) < 0.85:
+            return False
+        alnum = sum(1 for c in text if c.isalnum())
+        if alnum / len(text) < 0.25:
+            return False
+        return True
