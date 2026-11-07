@@ -18,9 +18,6 @@ from .constants import *
 from .models import *
 from .models import _normalize_to_dict
 class ReportMixin:
-    # ------------------------------------------------------------------
-    # Grouping helpers
-    # ------------------------------------------------------------------
     @staticmethod
     def _finding_identity(vd: dict) -> str:
         snippet = re.sub(r'\s+', ' ', (vd.get('line_content') or '').strip())
@@ -30,7 +27,6 @@ class ReportMixin:
               (str(vd.get('type') or '')) + '|' + snippet
         return hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]
     def _group_findings(self, vulns: List[Any]) -> List[Dict]:
-        """Group identical findings: (function, type, snippet_signature)."""
         groups: Dict[str, List[Any]] = defaultdict(list)
         for v in vulns:
             vd = asdict(v) if is_dataclass(v) else v
@@ -61,9 +57,6 @@ class ReportMixin:
                     'snippet': entry.get('snippet', '')[:120],
                 })
         return list(groups.values())
-    # ------------------------------------------------------------------
-    # Ghidra export (unchanged)
-    # ------------------------------------------------------------------
     def _export_ghidra_script(self, analysis_results: Dict,
                               output_path: Optional[str] = None) -> str:
         if output_path is None:
@@ -143,9 +136,6 @@ class ReportMixin:
         path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
         logger.info(f"Ghidra script saved to: {path}")
         return str(path)
-    # ------------------------------------------------------------------
-    # Fuzz harness (unchanged)
-    # ------------------------------------------------------------------
     def _generate_fuzz_harnesses(self, analysis_results, out_dir=None, min_conf=0.8):
         out_dir = Path(out_dir) if out_dir else (self.output_dir / "harnesses")
         out_dir.mkdir(exist_ok=True)
@@ -230,9 +220,6 @@ int main(int argc, char **argv) {{
             except Exception as e:
                 logger.warning(f"Failed to generate harness for {fname}: {e}")
         return generated
-    # ------------------------------------------------------------------
-    # Compare (unchanged)
-    # ------------------------------------------------------------------
     def compare_analyses(self, baseline_path, current_results):
         baseline = json.loads(Path(baseline_path).read_text(encoding='utf-8'))
         def collect(results):
@@ -275,9 +262,6 @@ int main(int argc, char **argv) {{
                 'unchanged': len(same),
             },
         }
-    # ------------------------------------------------------------------
-    # YARA (kept; filters decrypted and IOCs already)
-    # ------------------------------------------------------------------
     def _generate_yara_rule(self, analysis_results: Dict,
                             name: Optional[str] = None) -> str:
         threat = analysis_results.get('threat_analysis') or {}
@@ -396,9 +380,6 @@ int main(int argc, char **argv) {{
             '', '    condition:', f'        {condition}', '}',
         ]
         return '\n'.join(rule_lines) + '\n'
-    # ------------------------------------------------------------------
-    # Resume
-    # ------------------------------------------------------------------
     def generate_resume_file(self, analysis_results: Dict, filename: str = "resume.txt") -> str:
         min_conf = self.resume_min_confidence
         max_findings = self.resume_max_findings
@@ -442,7 +423,6 @@ int main(int argc, char **argv) {{
         if stats.get('unreachable_findings'):
             lines.append(f"Warning    : {stats['unreachable_findings']} finding(s) in unreachable functions")
         lines.append("")
-        # Threat classification
         threat = analysis_results.get('threat_analysis') or {}
         if threat:
             lines.append("=" * 80)
@@ -502,7 +482,6 @@ int main(int argc, char **argv) {{
                         f"({s.get('section', '?')}, entropy {s.get('entropy', 0)}, "
                         f"{s.get('confidence', '?')})")
             lines.append("")
-        # Suppressed findings
         suppressed_groups = self._group_suppressed()
         if suppressed_groups:
             lines.append("=" * 80)
@@ -516,10 +495,6 @@ int main(int argc, char **argv) {{
                         f"      {ex['function']}:{ex['line']}  {ex['snippet']}")
                 if sg['count'] > len(sg['examples']):
                     lines.append(f"      ... and {sg['count'] - len(sg['examples'])} more")
-            lines.append("")
-            lines.append("Note: these findings were classified as benign I/O or")
-            lines.append("unrelated to the detected language/framework. If you")
-            lines.append("disagree, re-run with --no-fp-suppress (when available).")
             lines.append("")
         if decrypted:
             lines.append("=" * 80)
@@ -616,9 +591,6 @@ int main(int argc, char **argv) {{
             f.write("\n".join(lines))
         logger.info(f"Resume saved to: {resume_path}")
         return str(resume_path)
-    # ------------------------------------------------------------------
-    # Detailed report
-    # ------------------------------------------------------------------
     def generate_detailed_report(self, analysis_results: Dict) -> str:
         r = []
         r.append("=" * 80)
@@ -629,7 +601,7 @@ int main(int argc, char **argv) {{
         profile = analysis_results.get('profile', {})
         stats = analysis_results.get('statistics', {})
         threat = analysis_results.get('threat_analysis') or {}
-        # ---- BINARY PROFILE ----
+        
         r.append("BINARY PROFILE:")
         r.append(f"  Name        : {bi.get('name', '?')}")
         r.append(f"  Path        : {bi.get('path', '?')}")
@@ -643,7 +615,7 @@ int main(int argc, char **argv) {{
                  f"Canary={m.get('canary')}  RELRO={m.get('relro')}  "
                  f"Fortify={m.get('fortify')}")
         r.append("")
-        # ---- EXECUTIVE SUMMARY ----
+        
         r.append("EXECUTIVE SUMMARY:")
         if threat:
             r.append(f"  Verdict     : {threat.get('verdict', '?')} "
@@ -661,7 +633,6 @@ int main(int argc, char **argv) {{
         r.append(f"  Functions   : {stats.get('total_functions', 0)} analyzed")
         r.append(f"  Time        : {stats.get('analysis_time_seconds', 0):.2f}s")
         r.append("")
-        # ---- SUPPRESSED FINDINGS ----
         suppressed_groups = self._group_suppressed()
         if suppressed_groups:
             r.append("SUPPRESSED FINDINGS (profile-based):")
@@ -674,7 +645,6 @@ int main(int argc, char **argv) {{
                 if sg['count'] > len(sg['examples']):
                     r.append(f"      ... and {sg['count'] - len(sg['examples'])} more")
             r.append("")
-        # ---- THREAT ----
         if threat:
             r.append("THREAT CLASSIFICATION:")
             r.append(f"  Verdict: {threat.get('verdict', '?')} "
@@ -713,7 +683,6 @@ int main(int argc, char **argv) {{
             if threat.get('shellcode_indicators'):
                 r.append(f"  Shellcode patterns: {len(threat['shellcode_indicators'])}")
             r.append("")
-        # ---- FUNCTIONS WITH VULNERABILITIES (non-suppressed only) ----
         funcs = analysis_results.get('functions', [])
         vuln_funcs = [
             f for f in funcs
@@ -746,10 +715,8 @@ int main(int argc, char **argv) {{
         else:
             r.append("No vulnerabilities found.")
             r.append("")
-        # ---- INTERESTING STRINGS (deduped) ----
         strings = analysis_results.get('interesting_strings', [])
         if strings:
-            # Dedup by (kind, string)
             seen_str: Set[Tuple[str, str]] = set()
             unique: List[Dict] = []
             for s in strings:
