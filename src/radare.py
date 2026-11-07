@@ -45,7 +45,6 @@ class RadareMixin:
             logger.error(f"Failed to connect to Radare2: {e}")
             raise Exception("Failed to connect to Radare2")
     def _reconnect_r2(self):
-        """Close and reopen the r2 pipe after a crash (e.g. SIGSEGV from ic)."""
         try:
             if self.r2 is not None:
                 try:
@@ -60,12 +59,10 @@ class RadareMixin:
         except Exception as e:
             logger.error(f"Reconnect failed: {e}")
             return
-        # Session-local analysis state must be redone on the new session
         self._aaaa_done = False
         self._layout_cache = {}
         self._decompiler_calls_cache = {}
     def _ensure_aaaa(self):
-        """Run `aaaa` exactly once per r2 session. Cached via _aaaa_done."""
         if getattr(self, '_aaaa_done', False):
             return
         try:
@@ -117,9 +114,6 @@ class RadareMixin:
         line = re.sub(r'\s*,\s*', ', ', line)
         line = re.sub(r'\s+', ' ', line).strip()
         return line
-    # ------------------------------------------------------------------
-    # Detecção de linguagem e framework (Onda 4 Fix)
-    # ------------------------------------------------------------------
     def _detect_language_and_framework(self) -> Dict:
         profile: Dict = {
             'language': 'c',
@@ -127,9 +121,7 @@ class RadareMixin:
             'confidence': 'low',
             'indicators': [],
         }
-        # Run full analysis ONCE (cached — reused by _get_functions)
         self._ensure_aaaa()
-        # --- iIj: bintype, os, arch ---
         try:
             raw = self._execute_radare2_command('iIj')
             info = json.loads(raw) if raw else {}
@@ -149,9 +141,6 @@ class RadareMixin:
                     profile['confidence'] = 'high'
         except Exception:
             pass
-        # --- Strings: FULL scan (no 8000 cap) with early-exit booleans ---
-        # `ic~SerialPort` crashes r2 on large .NET binaries (SIGSEGV). We use
-        # string scan instead — safe and covers System.IO.Ports metadata.
         try:
             raw = self._execute_radare2_command('izzj')
             strings = json.loads(raw) if raw else []
@@ -193,11 +182,9 @@ class RadareMixin:
                                  or 'core::panicking' in tl
                                  or 'std::rt::lang_start' in tl):
                 has_rust = True
-            # Early exit only when nothing more to find
             if (is_dotnet_str and has_serial and has_inno
                     and has_nsis and has_go and has_rust):
                 break
-        # --- Classify ---
         is_dotnet = profile['language'] == 'dotnet' or is_dotnet_str
         if is_dotnet:
             profile['language'] = 'dotnet'
@@ -234,9 +221,6 @@ class RadareMixin:
             profile['indicators'].append('Inno Setup/Delphi')
             return profile
         return profile
-    # ------------------------------------------------------------------
-    # Decompilação
-    # ------------------------------------------------------------------
     def _detect_available_decompilers(self) -> List[str]:
         chain = []
         try:
@@ -451,24 +435,50 @@ class RadareMixin:
         return len(matching), matching
     def _build_call_graph(self) -> Dict[str, Dict[str, Set[str]]]:
         graph = {'forward': defaultdict(set), 'reverse': defaultdict(set)}
+        # Primary: aflj callrefs (portable across r2 versions)
         try:
-            raw = self._execute_radare2_command('agCj')
-            if raw and raw.strip():
-                data = json.loads(raw)
-                edges = data.get('edges', []) if isinstance(data, dict) else []
-                for edge in edges:
-                    frm = edge.get('from') or edge.get('src')
-                    to = edge.get('to') or edge.get('dst')
-                    if frm is None or to is None:
+            functions = self._get_functions() or []
+            for f in functions:
+                if not isinstance(f, dict):
+                    continue
+                src = self._normalize_addr(f.get('addr'))
+                if not src:
+                    continue
+                for ref in (f.get('callrefs') or []):
+                    if not isinstance(ref, dict):
                         continue
-                    frm_s = self._normalize_addr(frm)
-                    to_s = self._normalize_addr(to)
-                    if not frm_s or not to_s:
+                    rtype = ref.get('type', '')
+                    if rtype and rtype not in ('CALL', 'CODE', 'JMP',
+                                                'UNCALL', 'UJMP', 'ICALL'):
                         continue
-                    graph['forward'][frm_s].add(to_s)
-                    graph['reverse'][to_s].add(frm_s)
+                    dst = self._normalize_addr(ref.get('addr'))
+                    if not dst or dst == src:
+                        continue
+                    graph['forward'][src].add(dst)
+                    graph['reverse'][dst].add(src)
         except Exception as e:
-            logger.warning(f"agCj failed ({e}); empty call graph")
+            logger.debug(f"aflj callrefs failed: {e}")
+        # Fallback: agCj (some r2 versions)
+        if not graph['forward']:
+            try:
+                raw = self._execute_radare2_command('agCj')
+                if (raw and raw.strip()
+                        and not raw.strip().startswith('ERROR')
+                        and 'Invalid' not in raw[:100]):
+                    data = json.loads(raw)
+                    edges = data.get('edges', []) if isinstance(data, dict) else []
+                    for edge in edges:
+                        frm = edge.get('from') or edge.get('src')
+                        to = edge.get('to') or edge.get('dst')
+                        if frm is None or to is None:
+                            continue
+                        frm_s = self._normalize_addr(frm)
+                        to_s = self._normalize_addr(to)
+                        if frm_s and to_s:
+                            graph['forward'][frm_s].add(to_s)
+                            graph['reverse'][to_s].add(frm_s)
+            except Exception as e:
+                logger.debug(f"agCj fallback failed: {e}")
         return {'forward': dict(graph['forward']),
                 'reverse': dict(graph['reverse'])}
     def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
@@ -486,15 +496,18 @@ class RadareMixin:
         for fname, faddr in by_name.items():
             if entry_re.match(fname):
                 entries.add(faddr)
+        # Entry points via iej (iAj is invalid in modern r2)
         try:
-            raw = self._execute_radare2_command('iAj')
+            raw = self._execute_radare2_command('iej')
             if raw:
-                info = json.loads(raw)
-                bin_info = info.get('bin', {}) if isinstance(info, dict) else {}
-                entry = bin_info.get('entry') or bin_info.get('baddr')
-                norm = self._normalize_addr(entry)
-                if norm:
-                    entries.add(norm)
+                entries_json = json.loads(raw)
+                if isinstance(entries_json, list):
+                    for e in entries_json:
+                        if isinstance(e, dict):
+                            v = e.get('vaddr') or e.get('paddr')
+                            norm = self._normalize_addr(v)
+                            if norm:
+                                entries.add(norm)
         except Exception:
             pass
         try:
@@ -513,13 +526,9 @@ class RadareMixin:
         edges_count = sum(len(v) for v in self._call_graph['forward'].values())
         n_funcs = len([f for f in functions if f.get('addr')])
         if not entries:
-            logger.warning("No entry point recognized; assuming all reachable")
             return {self._normalize_addr(f.get('addr')) for f in functions
                     if f.get('addr')}
         if edges_count == 0 and n_funcs > 5:
-            logger.warning(
-                f"Empty call graph ({n_funcs} functions, 0 edges); "
-                f"assuming all reachable")
             return {self._normalize_addr(f.get('addr')) for f in functions
                     if f.get('addr')}
         reachable = set(entries)
@@ -530,15 +539,6 @@ class RadareMixin:
                 if nxt not in reachable:
                     reachable.add(nxt)
                     queue.append(nxt)
-        if n_funcs > 0 and len(reachable) < n_funcs * 0.2:
-            logger.warning(
-                f"Low coverage: {len(reachable)}/{n_funcs} "
-                f"({len(reachable)*100//max(n_funcs,1)}%). "
-                f"entries={len(entries)}, edges={edges_count}")
-        logger.info(
-            f"Reachability: entries={len(entries)}, "
-            f"reachable={len(reachable)}/{n_funcs}, "
-            f"edges={edges_count}")
         return reachable
     def _get_sections(self) -> List[Dict]:
         try:
@@ -721,4 +721,5 @@ class RadareMixin:
         for c in freq.values():
             p = c / total
             ent -= p * math.log2(p)
+        return ent
         return ent
