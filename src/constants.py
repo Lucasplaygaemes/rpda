@@ -60,9 +60,6 @@ DANGEROUS_CALLS_BY_LANG = {
 BENIGN_CALL_CATEGORIES = frozenset({
     'SERIAL_IO', 'FILE_IO', 'MEMORY_ALLOC', 'NETWORK_IO', 'CONSOLE_IO',
 })
-# Nomes que costumavam estar em `dangerous_calls` e agora são classificados
-# semanticamente. Usado por _scan_benign_capacity_calls para popular o
-# suppressed_log (senão o usuário não vê o que foi filtrado).
 LEGACY_DANGEROUS_CALLS = frozenset({
     'open', 'openat', 'open64', 'creat', 'fopen', 'freopen',
     'read', 'readline', 'fread',
@@ -153,8 +150,6 @@ INJECTION_APIS = {
     'NtUnmapViewOfSection':  'T1055.012',
     'process_vm_writev':     'T1055',
 }
-# d9ee (fldz) sozinho é usado em código matemático normal. O GetPC real
-# precisa de fldz + fnstenv [esp+disp]: d9 ee d9 74 24 [xx].
 SHELLCODE_BYTE_PATTERNS = [
     ('e800000000',   'GetPC via call $+5'),
     ('d9eed97424',   'fnstenv GetPC (fldz + fnstenv)'),
@@ -165,8 +160,6 @@ SHELLCODE_BYTE_PATTERNS = [
     ('0f05',         'syscall'),
     ('6681caff0f',   'Egg hunter (access)'),
 ]
-# Padrões que são RUIDO em .NET (o JIT emite x86 nativo só em runtime;
-# qualquer match é código nativo embutido acidentalmente).
 DOTNET_NOISE_PATTERNS = frozenset({
     'e800000000', '0f05', '0f34', 'cd80', 'cd2e',
     'd9eed97424', 'd9ee', 'd9d9',
@@ -185,7 +178,6 @@ SHELLCODE_INSTR_PATTERNS = [
     (r'\bsysenter\b',   'sysenter'),
     (r'\bsyscall\b',    'syscall'),
 ]
-# Installers NSIS/Inno carregam o payload como overlay — é esperado.
 INSTALLER_FRAMEWORKS = frozenset({'nsis', 'inno_setup'})
 DEFAULT_PLAYBOOKS: Dict = {
     'playbooks': [
@@ -271,9 +263,6 @@ DEFAULT_PLAYBOOKS: Dict = {
                 {'category': 'overlay_benign', 'weight': 0.15},
                 {'category': 'file_io', 'weight': 0.05},
             ],
-            # Network IOCs alone (docs URLs, samsung.com) are common in
-            # firmware tools — they should NOT disqualify this playbook.
-            # Only actual behaviors (persistence/injection/shellcode) matter.
             'when_absent': ['persistence', 'injection', 'shellcode'],
             'confidence_range': [0.75, 0.95],
         },
@@ -281,8 +270,6 @@ DEFAULT_PLAYBOOKS: Dict = {
             'name': 'legit_installer',
             'category': 'Legitimate Installer',
             'description': 'Installer with known framework, no malicious signals',
-            # Require actual installer framework (NSIS/Inno), not just any
-            # signed overlay — a signed .NET app is not an "installer".
             'requires_all': ['profile_installer'],
             'when_absent': ['persistence', 'injection', 'shellcode'],
             'confidence_range': [0.75, 0.95],
