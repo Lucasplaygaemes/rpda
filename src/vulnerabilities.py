@@ -1,5 +1,4 @@
-""""Vulnerability detection: semantic analysis, classification by language/framework, taint, sinks, and memory usage. """
-
+"""Vulnerability detection: semantic analysis, classification by language/framework, taint, sinks, and memory usage. """
 import hashlib
 import json
 import math
@@ -9,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import time
-
 from collections import defaultdict, deque
 from dataclasses import asdict, is_dataclass
 from enum import Enum
@@ -19,7 +17,6 @@ from .config import HAS_YAML, _yaml, logger
 from .constants import *
 from .models import *
 from .models import _normalize_to_dict
-
 class VulnerabilityMixin:
     # ==================================================================
     # 2.1 — Classificação semântica de chamadas por linguagem
@@ -108,10 +105,8 @@ class VulnerabilityMixin:
         if c in ('printf', 'fprintf', 'puts', 'putchar', 'fputs', 'cout'):
             return 'CONSOLE_IO', -0.30
         return None, 0.0
-
     def _is_benign_category(self, category: Optional[str]) -> bool:
         return category in BENIGN_CALL_CATEGORIES
-
     def _note_suppression(self, category: str, function_name: str,
                           line_no: int, snippet: str):
         """Record a suppressed finding for the report."""
@@ -124,7 +119,6 @@ class VulnerabilityMixin:
                 'snippet': snippet[:160],
                 'reason': f'benign capacity ({category})',
             })
-
     def _scan_benign_capacity_calls(self, analyzed_functions: List['FunctionAnalysis']):
         for fa in analyzed_functions:
             if not fa.code_lines:
@@ -137,7 +131,6 @@ class VulnerabilityMixin:
                     if self._is_benign_category(category):
                         self._note_suppression(
                             category, fa.name, i + 1, line)
-
     # ==================================================================
     # Sink semantics
     # ==================================================================
@@ -266,7 +259,6 @@ class VulnerabilityMixin:
                 delta += 0.2
                 notes.append("SQL is tainted")
         return delta, notes
-
     # ==================================================================
     # Severity / helpers
     # ==================================================================
@@ -308,7 +300,6 @@ class VulnerabilityMixin:
             if m.get('fortify'):
                 sev -= 0.5
         return round(max(0.0, min(10.0, sev)), 1)
-
     def _init_strings_cache(self):
         if hasattr(self, '_strings_with_n'):
             return
@@ -328,11 +319,9 @@ class VulnerabilityMixin:
                         })
         except Exception:
             pass
-
     def _has_format_specifiers_in_binary(self) -> bool:
         self._init_strings_cache()
         return bool(self._strings_with_n)
-
     # ==================================================================
     # Memory safety
     # ==================================================================
@@ -372,7 +361,6 @@ class VulnerabilityMixin:
                 if re.match(r'^\s*(?:[A-Za-z_]\w*[\s\*]+)?' + re.escape(var) +
                             r'\s*(?:=|\+=|-=|\*=|/=)\s*[^=]', line):
                     reassigned.add(var)
-
             for var, freed_line in freed.items():
                 if var in reassigned or freed_line == i + 1:
                     continue
@@ -401,7 +389,6 @@ class VulnerabilityMixin:
                     vulns.append(v)
                     reassigned.add(var)
         return vulns
-
     def _extract_function_signature(self, code_lines):
         for line in code_lines[:20]:
             m = re.search(
@@ -410,7 +397,6 @@ class VulnerabilityMixin:
             if m:
                 return m.group(1).strip(), m.group(2), m.group(3).strip()
         return None
-
     def _extract_calls_from_ast(self, ast: Optional[Dict]) -> List[str]:
         if not ast:
             return []
@@ -430,12 +416,10 @@ class VulnerabilityMixin:
                     walk(item)
         walk(ast)
         return calls
-
     def _get_context_window(self, code_lines, index, window=3):
         start = max(0, index - window)
         end = min(len(code_lines), index + window + 1)
         return code_lines[start:end]
-
     def _extract_function_params(self, code_lines: List[str]) -> List[str]:
         if not code_lines:
             return []
@@ -453,7 +437,6 @@ class VulnerabilityMixin:
                         params.append(ids[-1])
                 return params
         return []
-
     def _extract_assignments(self, code_lines):
         assignments = []
         pattern = re.compile(
@@ -466,7 +449,6 @@ class VulnerabilityMixin:
                 if lhs and rhs:
                     assignments.append((lhs, rhs))
         return assignments
-
     def _extract_assignments_from_ast(self, ast):
         if not ast:
             return []
@@ -485,7 +467,6 @@ class VulnerabilityMixin:
                     walk(item)
         walk(ast)
         return assignments
-
     def _extract_calls_from_line(self, line: str) -> List[Tuple[str, List[str]]]:
         calls = []
         for m in re.finditer(r'\b([A-Za-z_]\w*)\s*\(', line):
@@ -508,7 +489,6 @@ class VulnerabilityMixin:
                 args = [a.strip() for a in self._split_args(args_str)] if args_str else []
                 calls.append((name, args))
         return calls
-
     @staticmethod
     def _split_args(args_str: str) -> List[str]:
         args, current, depth = [], [], 0
@@ -527,20 +507,17 @@ class VulnerabilityMixin:
         if current:
             args.append(''.join(current).strip())
         return args
-
     def _is_tainted_expression(self, expr, tainted_vars):
         for var in tainted_vars:
             if re.search(r'\b' + re.escape(var) + r'\b', expr):
                 return True
         return False
-
     def _is_sanitized_expression(self, expr):
         lowered = expr.lower()
         for s in self.security_rules['sanitizers']:
             if re.search(r'\b' + re.escape(s) + r'\s*\(', lowered):
                 return True
         return False
-
     def _taint_analysis(self, code_lines, ast=None, max_iterations=20):
         assignments = self._extract_assignments_from_ast(ast) if ast else []
         if not assignments:
@@ -588,7 +565,6 @@ class VulnerabilityMixin:
                                 sanitized.add(var)
         return {'tainted_vars': tainted_vars, 'sources': sources,
                 'sanitized': sanitized, 'assignments': assignments}
-
     def _apply_taint_to_confidence(self, base_confidence, sink_name, args, taint_info, notes):
         tainted_vars = taint_info.get('tainted_vars', set())
         sanitized = taint_info.get('sanitized', set())
@@ -628,7 +604,6 @@ class VulnerabilityMixin:
                         f"{sources.get(var, '?')} -> {var} -> {sink_name} (NOT sanitized)")
                     break
         return new_conf, ("; ".join(flow_parts) if flow_parts else None)
-
     def _calculate_confidence(self, pattern, line, context=None):
         notes = []
         if 'strcpy' in pattern.lower() and 'strcpy' in line.lower():
@@ -660,7 +635,6 @@ class VulnerabilityMixin:
                 base = min(1.0, base + 0.15)
                 notes.append("external input detected near sink")
         return round(base, 2), notes
-
     # ==================================================================
     # Main detection (Onda 4 Fix: pattern_clean & LEGACY_DANGEROUS_CALLS)
     # ==================================================================
@@ -681,7 +655,6 @@ class VulnerabilityMixin:
             for i, line in enumerate(normalized_lines):
                 if not re.search(pattern, line, re.IGNORECASE):
                     continue
-
                 # --- Bug 4 fix: pattern-match without \b conflict ---
                 # Strip regex word-boundary tokens so (?<![A-Za-z_]) works
                 pattern_clean = re.sub(r'\\[bBAZ]', ' ', pattern)
@@ -695,7 +668,6 @@ class VulnerabilityMixin:
                 # Fallback: the pattern key IS the semantic call name
                 if not found_sink and pname.lower() in LEGACY_DANGEROUS_CALLS:
                     found_sink = (pname, [])
-
                 if found_sink:
                     category, _delta = self._classify_call(
                         found_sink[0], code_lines[i])
@@ -704,7 +676,6 @@ class VulnerabilityMixin:
                             category, function_name, i + 1, code_lines[i])
                         continue
                 # --- End gate ---
-
                 context = self._get_context_window(code_lines, i)
                 confidence, notes = self._calculate_confidence(pattern, line, context)
                 flow = None
@@ -720,7 +691,6 @@ class VulnerabilityMixin:
                     if delta:
                         confidence = round(max(0.05, min(1.0, confidence + delta)), 2)
                     notes.extend(sem_notes)
-
                 v = Vulnerability(
                     type=vtype, function_name=function_name,
                     line_number=i + 1, line_content=code_lines[i],
@@ -770,7 +740,6 @@ class VulnerabilityMixin:
         mem_vulns = self._detect_memory_safety(function_name, code_lines, layout)
         vulnerabilities.extend(mem_vulns)
         return self._deduplicate_vulnerabilities(vulnerabilities)
-
     def _deduplicate_vulnerabilities(self, vulns):
         best: Dict[Tuple[str, int, VulnerabilityType], Vulnerability] = {}
         for v in vulns:
@@ -778,7 +747,6 @@ class VulnerabilityMixin:
             if key not in best or v.confidence > best[key].confidence:
                 best[key] = v
         return list(best.values())
-
     def _check_complexity_and_security_issues(self, function_name, code_lines,
                                               vulnerabilities, taint_info=None, layout=None):
         if taint_info is None:
@@ -842,7 +810,6 @@ class VulnerabilityMixin:
                         )
                         v.severity = self._compute_severity(v.type, v.confidence, None)
                         vulnerabilities.append(v)
-
     # ==================================================================
     # Per-function analysis
     # ==================================================================
@@ -887,7 +854,6 @@ class VulnerabilityMixin:
                 imports=[], exports=[], basic_blocks=0, calls=[],
                 decompiler_used="error",
             )
-
     def _propagate_taint_interprocedural(self, analyzed_functions: List[FunctionAnalysis]) -> Dict:
         by_addr = {f.address: f for f in analyzed_functions}
         inter = {}
@@ -920,7 +886,6 @@ class VulnerabilityMixin:
                                     'param': callee_params[pos],
                                 }
         return inter
-
     def _rescore_with_context(self, analyzed_functions, inter_taint):
         for fa in analyzed_functions:
             fa_addr_norm = self._normalize_addr(fa.address)
@@ -973,7 +938,6 @@ class VulnerabilityMixin:
                     v.context_notes.append(
                         f"cross-decompiler: '{sink_name}' not confirmed in other decompilers"
                     )
-
     # ==================================================================
     # Interesting strings (Onda 4 Fix: skip .NET debug/format & generic tools)
     # ==================================================================
@@ -986,7 +950,15 @@ class VulnerabilityMixin:
             strings = []
         if not isinstance(strings, list):
             return findings
-
+        # Compute end of last real section — strings past this are overlay junk
+        max_vaddr = 0
+        for sec in self._get_sections():
+            if not isinstance(sec, dict):
+                continue
+            v = sec.get('vaddr', 0) or 0
+            sz = sec.get('vsize', 0) or sec.get('size', 0) or 0
+            if isinstance(v, int) and isinstance(sz, int):
+                max_vaddr = max(max_vaddr, v + sz)
         patterns = {
             'shell': (r'(/bin/(sh|bash|dash)|bash -c|sh -c)', 'Shell reference'),
             'sqlish': (r'\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\s+', 'SQL string'),
@@ -996,22 +968,23 @@ class VulnerabilityMixin:
                 'Possible credential'),
             'format': (r'%[0-9]*[nsx]', 'Dangerous format specifier'),
             'paths': (r'(/etc/(passwd|shadow)|/tmp/|\.\./)', 'Sensitive path'),
-            'debug': (r'(?i)(debug\s*mode|debugger\s*detected|remote\s*debug)', 'Debug marker'),
+            'debug': (r'(?i)(debug\s*mode|debugger\s*detected|remote\s*debug)',
+                     'Debug marker'),
         }
-
-        is_dotnet = getattr(self, 'profile', {}).get('language') == 'dotnet'
-        if is_dotnet:
-            # .NET: format strings live in resources, not .text literals.
-            # .NET: "debug" strings are class/method names (DebuggerBrowsableAttribute),
-            #       not malware markers.
+        fw = (self.profile or {}).get('framework') or ''
+        if fw in INSTALLER_FRAMEWORKS:
+            # NSIS/Inno format strings are diagnostics, not vulnerabilities
             patterns.pop('format', None)
             patterns.pop('debug', None)
-
         for s in strings:
             if not isinstance(s, dict):
                 continue
             text = s.get('string', '')
             if not text or len(text) < 4:
+                continue
+            vaddr = s.get('vaddr')
+            # Skip strings inside overlay (compressed payload junk)
+            if isinstance(vaddr, int) and max_vaddr and vaddr >= max_vaddr:
                 continue
             if not self._is_plausible_string(text):
                 continue
@@ -1019,8 +992,10 @@ class VulnerabilityMixin:
                 continue
             if re.search(r'(Version|Culture|PublicKeyToken|Assembly)', text):
                 continue
-
-            vaddr = s.get('vaddr')
+            # Help text mentioning "password" is not a hardcoded credential
+            if re.search(r'(please|usage:|example|parameter|command.?line|specify)',
+                         text, re.IGNORECASE):
+                continue
             for kind, (pat, desc) in patterns.items():
                 if re.search(pat, text):
                     refs_names = []
@@ -1029,7 +1004,8 @@ class VulnerabilityMixin:
                         refs = json.loads(raw_refs) if raw_refs else []
                         if isinstance(refs, list):
                             for r in refs[:5]:
-                                nm = r.get('fcn_name') or r.get('name') or r.get('from')
+                                nm = (r.get('fcn_name') or r.get('name')
+                                      or r.get('from'))
                                 if nm:
                                     refs_names.append(str(nm))
                     except Exception:
@@ -1043,7 +1019,6 @@ class VulnerabilityMixin:
                     })
                     break
         return findings
-
     @staticmethod
     def _is_plausible_string(text: str) -> bool:
         if not text or len(text) < 4:
