@@ -435,7 +435,7 @@ class RadareMixin:
         return len(matching), matching
     def _build_call_graph(self) -> Dict[str, Dict[str, Set[str]]]:
         graph = {'forward': defaultdict(set), 'reverse': defaultdict(set)}
-        # Primary: aflj callrefs (portable across r2 versions)
+        # Primary: aflj callrefs (no type filter — aflj callrefs are calls)
         try:
             functions = self._get_functions() or []
             for f in functions:
@@ -447,10 +447,6 @@ class RadareMixin:
                 for ref in (f.get('callrefs') or []):
                     if not isinstance(ref, dict):
                         continue
-                    rtype = ref.get('type', '')
-                    if rtype and rtype not in ('CALL', 'CODE', 'JMP',
-                                                'UNCALL', 'UJMP', 'ICALL'):
-                        continue
                     dst = self._normalize_addr(ref.get('addr'))
                     if not dst or dst == src:
                         continue
@@ -458,7 +454,37 @@ class RadareMixin:
                     graph['reverse'][dst].add(src)
         except Exception as e:
             logger.debug(f"aflj callrefs failed: {e}")
-        # Fallback: agCj (some r2 versions)
+        # Fallback 1: per-function axtj (slower but works on any r2 version)
+        if not graph['forward']:
+            try:
+                functions = self._get_functions() or []
+                for f in functions[:500]:
+                    if not isinstance(f, dict):
+                        continue
+                    src = self._normalize_addr(f.get('addr'))
+                    if not src:
+                        continue
+                    raw = self._execute_radare2_command(f'axtj @ {src}', timeout=10)
+                    if not raw:
+                        continue
+                    try:
+                        refs = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(refs, list):
+                        continue
+                    for r in refs:
+                        if not isinstance(r, dict):
+                            continue
+                        if r.get('type') != 'CALL':
+                            continue
+                        dst = self._normalize_addr(r.get('to') or r.get('addr'))
+                        if dst and dst != src:
+                            graph['forward'][src].add(dst)
+                            graph['reverse'][dst].add(src)
+            except Exception as e:
+                logger.debug(f"axtj fallback failed: {e}")
+        # Fallback 2: agCj (some r2 versions)
         if not graph['forward']:
             try:
                 raw = self._execute_radare2_command('agCj')
@@ -593,7 +619,7 @@ class RadareMixin:
                 'name': os.path.basename(self.binary_path),
                 'path': self.binary_path,
                 'size': self._execute_radare2_command('is'),
-                'architecture': self._execute_radare2_command('iA'),
+                'architecture': self._execute_radare2_command('iI'),
                 'info': self._execute_radare2_command('i'),
             }
         except Exception as e:
