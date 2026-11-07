@@ -2,22 +2,19 @@
 padrões de crypto/persistência/anti-debug/shellcode e playbooks."""
 import re
 from typing import Dict
-
 # URLs que aparecem em assembly-qualified names / namespaces .NET
 ASSEMBLY_URL_CONTEXT_RE = re.compile(
     r'(version=|culture=|publickeytoken=|xmlns=|schema|namespace)',
     re.IGNORECASE,
 )
-
 # Domínios genéricos de ferramentas legítimas .NET (reduz FP em 90%)
 GENERIC_TOOL_DOMAINS = {
     'github.com', 'gitlab.com', 'bitbucket.org',
-    'samfw.com', 'samfirm.com', 'samsung.com', 'sammobile.com',
+    'samfw.com', 'samfw.org', 'samfirm.com', 'samsung.com', 'sammobile.com',
     'sourceforge.net', 'nuget.org', 'microsoft.com',
     'stackoverflow.com', 'youtube.com', 'twitter.com',
     'drive.google.com', 'mega.nz', 'mediafire.com',
 }
-
 SINK_SEMANTICS: Dict[str, Dict] = {
     'strcpy':   {'dst_arg': 0, 'src_arg': 1, 'check': 'unbounded_src'},
     'strcat':   {'dst_arg': 0, 'src_arg': 1, 'check': 'unbounded_src'},
@@ -37,12 +34,10 @@ SINK_SEMANTICS: Dict[str, Dict] = {
     'fopen':    {'path_arg': 0, 'check': 'tainted_path'},
     'sqlite3_exec': {'sql_arg': 1, 'check': 'tainted_sql'},
 }
-
 DANGEROUS_CALLS_GENERIC = [
     'system', 'exec', 'execve', 'execl', 'execv', 'execvp', 'fork',
     'popen', 'shell',
 ]
-
 DANGEROUS_CALLS_BY_LANG = {
     'c': [
         'strcpy', 'strcat', 'gets', 'sprintf', 'vsprintf',
@@ -62,11 +57,9 @@ DANGEROUS_CALLS_BY_LANG = {
         'std::process::command', 'libc::system',
     ],
 }
-
 BENIGN_CALL_CATEGORIES = frozenset({
     'SERIAL_IO', 'FILE_IO', 'MEMORY_ALLOC', 'NETWORK_IO', 'CONSOLE_IO',
 })
-
 # Nomes que costumavam estar em `dangerous_calls` e agora são classificados
 # semanticamente. Usado por _scan_benign_capacity_calls para popular o
 # suppressed_log (senão o usuário não vê o que foi filtrado).
@@ -80,7 +73,6 @@ LEGACY_DANGEROUS_CALLS = frozenset({
     'socket', 'connect', 'bind', 'listen', 'accept',
     'send', 'recv', 'sendto', 'recvfrom',
 })
-
 SIGNATURE_URL_PATTERNS = [
     r'^https?://ocsp\.',
     r'^https?://crl\.',
@@ -92,9 +84,7 @@ SIGNATURE_URL_PATTERNS = [
     r'^https?://schemas\.',
     r'^https?://ns\.adobe\.com',
 ]
-
 SIGNATURE_URL_SUFFIXES = ('.crt', '.pem', '.cer', '.sig', '.p7b', '.p7s')
-
 SIGNATURE_DOMAIN_WHITELIST = {
     'schemas.microsoft.com', 'docs.microsoft.com', 'go.microsoft.com',
     'ocsp.digicert.com', 'cacerts.digicert.com', 'crl.digicert.com',
@@ -106,7 +96,6 @@ SIGNATURE_DOMAIN_WHITELIST = {
     'www.apple.com', 'www.microsoft.com', 'www.windows.com',
     'ns.adobe.com',
 }
-
 CRYPTO_HEX_PATTERNS = [
     ('AES S-box',               '637c777bf26b6fc5'),
     ('AES inverse S-box',       '52096ad53036a538'),
@@ -122,14 +111,12 @@ CRYPTO_HEX_PATTERNS = [
     ('SHA256 IV-h3 (LE)',       '3af54fa5'),
     ('CRC32 polynomial',        'edb88320'),
 ]
-
 CRYPTO_STRING_PATTERNS = [
     ('ChaCha20',      'expand 32-byte k'),
     ('Salsa20',       'expand 32-byte'),
     ('Base64',        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'),
     ('Base64 URL',    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'),
 ]
-
 PERSISTENCE_PATTERNS = [
     (r'(?i)CurrentVersion\\+Run',                'Registry Run key',    'T1547.001'),
     (r'(?i)CurrentVersion\\+RunOnce',            'Registry RunOnce',    'T1547.001'),
@@ -143,7 +130,6 @@ PERSISTENCE_PATTERNS = [
     (r'(?i)\.bashrc',                            'bashrc',              'T1546.004'),
     (r'(?i)Start Menu\\+Programs\\+Startup',     'Startup folder',      'T1547.001'),
 ]
-
 ANTI_DEBUG_PATTERNS = [
     (r'(?i)\bIsDebuggerPresent\b',          'IsDebuggerPresent',      'T1622'),
     (r'(?i)\bCheckRemoteDebuggerPresent\b',  'CheckRemoteDebugger',    'T1622'),
@@ -156,7 +142,6 @@ ANTI_DEBUG_PATTERNS = [
     (r'(?i)\bQEMU\b',                        'QEMU detection',         'T1497.001'),
     (r'(?i)\bhypervisor\b',                  'Hypervisor detection',   'T1497.001'),
 ]
-
 INJECTION_APIS = {
     'OpenProcess':           'T1055',
     'VirtualAllocEx':        'T1055.002',
@@ -168,7 +153,6 @@ INJECTION_APIS = {
     'NtUnmapViewOfSection':  'T1055.012',
     'process_vm_writev':     'T1055',
 }
-
 # d9ee (fldz) sozinho é usado em código matemático normal. O GetPC real
 # precisa de fldz + fnstenv [esp+disp]: d9 ee d9 74 24 [xx].
 SHELLCODE_BYTE_PATTERNS = [
@@ -181,20 +165,17 @@ SHELLCODE_BYTE_PATTERNS = [
     ('0f05',         'syscall'),
     ('6681caff0f',   'Egg hunter (access)'),
 ]
-
 # Padrões que são RUIDO em .NET (o JIT emite x86 nativo só em runtime;
 # qualquer match é código nativo embutido acidentalmente).
 DOTNET_NOISE_PATTERNS = frozenset({
     'e800000000', '0f05', '0f34', 'cd80', 'cd2e',
     'd9eed97424', 'd9ee', 'd9d9',
 })
-
 SHELLCODE_CONTEXT_VALIDATORS = {
     'e800000000': 'getpc',
     '0f05':       'syscall',
     '0f34':       'syscall',
 }
-
 SHELLCODE_INSTR_PATTERNS = [
     (r'\bcall\s+\$\+5', 'GetPC via call'),
     (r'\bfnstenv\b',    'fnstenv GetPC'),
@@ -204,7 +185,8 @@ SHELLCODE_INSTR_PATTERNS = [
     (r'\bsysenter\b',   'sysenter'),
     (r'\bsyscall\b',    'syscall'),
 ]
-
+# Installers NSIS/Inno carregam o payload como overlay — é esperado.
+INSTALLER_FRAMEWORKS = frozenset({'nsis', 'inno_setup'})
 DEFAULT_PLAYBOOKS: Dict = {
     'playbooks': [
         {
@@ -296,9 +278,13 @@ DEFAULT_PLAYBOOKS: Dict = {
             'name': 'legit_installer',
             'category': 'Legitimate Installer',
             'description': 'Installer with signed/known overlay, no malicious signals',
-            'requires_all': [{'any_of': ['overlay_benign']}],
-            'when_absent': ['persistence', 'injection', 'shellcode', 'network'],
-            'confidence_range': [0.70, 0.90],
+            'requires_all': [
+                {'any_of': ['profile_installer', 'overlay_benign']},
+            ],
+            # network is NOT forbidden — installers legitimately download
+            'when_absent': ['persistence', 'injection', 'shellcode'],
+            'confidence_range': [0.75, 0.95],
         },
     ]
 }
+
