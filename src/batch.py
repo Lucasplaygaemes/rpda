@@ -78,7 +78,6 @@ def run_batch_mode(directory: str, output_dir: str,
         except Exception as e:
             logger.error(f"Batch mode failed for {sample.name}: {e}")
             errors.append({'sample': sample.name, 'error': str(e)})
-    # Family clustering by shared mutex
     family_groups: Dict[str, List[str]] = defaultdict(list)
     for r in results:
         sample_name = r['sample']
