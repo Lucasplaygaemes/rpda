@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "patterns": {
+    "cmdline": {
+      "description": "Windows command execution",
+      "weight": 20,
+      "regex": [
+        "(?i)\\bcmd(?:\\.exe)?\\s+/[ckr]\\b",
+        "(?i)\\bpowershell(?:\\.exe)?\\s+.*?(?:-enc|-e\\s|iex|invoke-)",
+        "(?i)\\bwscript(?:\\.exe)?\\s",
+        "(?i)\\bcscript(?:\\.exe)?\\s",
+        "(?i)\\bmshta(?:\\.exe)?\\s",
+        "(?i)\\bregsvr32(?:\\.exe)?\\s.*?(?:/s|/u|http|scrobj)",
+        "(?i)\\brundll32(?:\\.exe)?\\s"
+      ]
+    },
+    "shell": {
+      "description": "Unix shell reference",
+      "weight": 8,
+      "regex": [
+        "/bin/(sh|bash|dash)",
+        "\\bbash -c\\b",
+        "\\bsh -c\\b"
+      ]
+    },
+    "antirecovery": {
+      "description": "Anti-recovery command (ransomware)",
+      "weight": 20,
+      "regex": [
+        "(?i)vssadmin(?:\\.exe)?\\s+delete\\s+shadows",
+        "(?i)vssadmin\\s+resize\\s+shadowstorage",
+        "(?i)wbadmin\\s+delete",
+        "(?i)bcdedit\\s+/set\\s+.*?recoveryenabled\\s+no",
+        "(?i)bcdedit\\s+/set\\s+.*?bootstatuspolicy\\s+ignoreallfailures",
+        "(?i)cipher(?:\\.exe)?\\s+/w",
+        "(?i)wevtutil\\s+cl",
+        "(?i)fsutil\\s+usn\\s+deletejournal"
+      ]
+    },
+    "lateral": {
+      "description": "Lateral movement",
+      "weight": 15,
+      "regex": [
+        "\\\\\\\\[^\\\\\\s]{2,64}\\\\(?:(?i:IPC|ADMIN)|[A-Z])\\$",
+        "(?i)\\bnet\\s+use\\b",
+        "(?i)\\bpsexec(?:\\.exe)?\\b",
+        "(?i)\\bwmic\\s+/node:",
+        "(?i)\\bsmbexec\\b",
+        "(?i)\\bwmiexec\\b"
+      ]
+    },
+    "sqlish": {
+      "description": "SQL string",
+      "weight": 3,
+      "regex": [
+        "\\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\\s+"
+      ]
+    },
+    "creds": {
+      "description": "Possible credential",
+      "weight": 5,
+      "regex": [
+        "(?i)(?<!publickey)(?<!version)(?<!culture)\\b(password|passwd|secret|api[_-]?key|token)\\s*[=:]"
+      ]
+    },
+    "format": {
+      "description": "Dangerous format specifier",
+      "weight": 1,
+      "regex": [
+        "%[0-9]*[nsx]"
+      ]
+    },
+    "paths": {
+      "description": "Sensitive path",
+      "weight": 2,
+      "regex": [
+        "(/etc/(passwd|shadow)|/tmp/|\\.\\./)"
+      ]
+    },
+    "debug": {
+      "description": "Debug marker",
+      "weight": 1,
+      "regex": [
+        "(?i)(debug\\s*mode|debugger\\s*detected|remote\\s*debug)"
+      ]
+    }
+  }
+}
