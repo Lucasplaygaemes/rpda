@@ -17,7 +17,6 @@ from .config import HAS_YAML, _yaml, logger
 from .constants import *
 from .models import *
 from .models import _normalize_to_dict
-
 class ThreatMixin:
     # ------------------------------------------------------------------
     # Shellcode
@@ -53,7 +52,6 @@ class ThreatMixin:
                 return False
             return ent >= 5.5
         return True
-
     def _scan_shellcode(self) -> List[Dict]:
         is_dotnet = getattr(self, 'profile', {}).get('language') == 'dotnet'
         findings: List[Dict] = []
@@ -106,7 +104,6 @@ class ThreatMixin:
                         'mitre': 'T1055',
                     })
         return findings
-
     def _detect_packing(self) -> Dict:
         result = {
             'is_packed': False,
@@ -167,7 +164,6 @@ class ThreatMixin:
                 if ent is not None and ent > 7.2 and 'text' not in name.lower():
                     result['entrypoint_anomaly'] = True
         return result
-
     def _detect_crypto_constants(self) -> List[Dict]:
         found: List[Dict] = []
         seen = set()
@@ -202,7 +198,6 @@ class ThreatMixin:
                             'pattern': needle[:30],
                         })
         return found
-
     # ------------------------------------------------------------------
     # IOC filtering (Onda 4 Fixes: URLs, IPs, Domains, Assembly XML context)
     # ------------------------------------------------------------------
@@ -236,7 +231,6 @@ class ThreatMixin:
         if all(o == 255 for o in octets):
             return False
         return True
-
     @staticmethod
     def _ip_is_version_context(full_text: str, match_start: int, match_end: int) -> bool:
         lo = max(0, match_start - 20)
@@ -247,7 +241,6 @@ class ThreatMixin:
         if suffix.startswith(', ') or suffix.startswith(','):
             return True
         return False
-
     @staticmethod
     def _is_plausible_domain(domain: str) -> bool:
         base = domain.split('.')[0]
@@ -256,7 +249,6 @@ class ThreatMixin:
         if domain.lower() in SIGNATURE_DOMAIN_WHITELIST:
             return False
         return True
-
     @staticmethod
     def _is_plausible_url(url: str) -> bool:
         u = url.strip()
@@ -267,7 +259,6 @@ class ThreatMixin:
             if u.lower().endswith(suf):
                 return False
         return True
-
     @staticmethod
     def _is_plausible_string(text: str) -> bool:
         if not text or len(text) < 4:
@@ -279,7 +270,6 @@ class ThreatMixin:
         if alnum / len(text) < 0.25:
             return False
         return True
-
     def _extract_iocs(self) -> Dict:
         iocs = {
             'ips': [], 'urls': [], 'domains': [], 'emails': [],
@@ -313,7 +303,6 @@ class ThreatMixin:
         path_re = re.compile(
             r'(?:[A-Za-z]:\\|%(?:TEMP|APPDATA|USERPROFILE|SystemRoot|ProgramData)%)'
             r'[A-Za-z0-9_\{}. \-]{4,}')
-
         for s in strings:
             if not isinstance(s, dict):
                 continue
@@ -322,19 +311,15 @@ class ThreatMixin:
                 continue
             if not self._is_plausible_string(text):
                 continue
-
             # Reject assembly-qualified / XML namespace strings entirely
             if re.search(r'(Version=|Culture=|PublicKeyToken=|xmlns=|schema=)',
                          text, re.IGNORECASE):
                 continue
-
             # Filter short format strings
             if '%' in text and len(text) < 8:
                 continue
-
             vaddr = s.get('vaddr')
             ah = hex(vaddr) if isinstance(vaddr, int) else str(vaddr or '?')
-
             # --- URL filtering ---
             for m in url_re.finditer(text):
                 u = m.group(0)
@@ -350,7 +335,6 @@ class ThreatMixin:
                 if u not in seen['urls']:
                     seen['urls'].add(u)
                     iocs['urls'].append({'value': u, 'addr': ah})
-
             # --- IP filtering ---
             for m in ip_re.finditer(text):
                 ip = m.group(0)
@@ -367,7 +351,6 @@ class ThreatMixin:
                 if ip not in seen['ips']:
                     seen['ips'].add(ip)
                     iocs['ips'].append({'value': ip, 'addr': ah})
-
             # --- Domain filtering ---
             for m in domain_re.finditer(text):
                 d = m.group(0).lower()
@@ -392,7 +375,6 @@ class ThreatMixin:
                     continue
                 seen['domains'].add(d)
                 iocs['domains'].append({'value': d, 'addr': ah})
-
             for m in email_re.finditer(text):
                 e = m.group(0)
                 if e not in seen['emails']:
@@ -421,7 +403,6 @@ class ThreatMixin:
                 if len(p) > 10 and p not in seen['file_paths']:
                     seen['file_paths'].add(p)
                     iocs['file_paths'].append({'value': p, 'addr': ah})
-
         for k in ('ips', 'urls', 'domains', 'emails', 'mutexes', 'registry_paths', 'file_paths'):
             if len(iocs[k]) > 50:
                 iocs[k] = iocs[k][:50]
@@ -429,7 +410,6 @@ class ThreatMixin:
             if len(iocs['hashes'][k]) > 20:
                 iocs['hashes'][k] = iocs['hashes'][k][:20]
         return iocs
-
     # ------------------------------------------------------------------
     # Overlay
     # ------------------------------------------------------------------
@@ -464,20 +444,28 @@ class ThreatMixin:
             overlay = file_size - last_end
             if overlay <= 64:
                 return 0, 'none'
+            # Installers (NSIS/Inno) have the payload AS the overlay by design.
+            fw = (self.profile or {}).get('framework') or ''
+            if fw in INSTALLER_FRAMEWORKS:
+                return overlay, fw
             try:
                 with open(self.binary_path, 'rb') as f:
                     f.seek(-overlay, 2)
-                    head = f.read(128)
+                    head = f.read(512)
             except Exception:
                 return overlay, 'unknown'
             if not head:
                 return overlay, 'unknown'
+            # WIN_CERTIFICATE
             if len(head) >= 8 and head[4:6] == b'\x00\x02' and head[6:8] == b'\x02\x00':
                 return overlay, 'authenticode'
             if head[:2] == b'MZ' or head[:4] == b'\x7fELF':
                 return overlay, 'executable'
+            # NSIS magic can be preceded by alignment padding
+            if b'\xef\xbe\xad\xde' in head[:256]:
+                return overlay, 'nsis'
             if b'Inno Setup' in head:
-                return overlay, 'inno'
+                return overlay, 'inno_setup'
             if b'Nullsoft' in head or b'NSIS' in head:
                 return overlay, 'nsis'
             if head[:2] == b'PK':
@@ -487,7 +475,6 @@ class ThreatMixin:
             return overlay, 'unknown'
         except Exception:
             return 0, 'none'
-
     def _detect_anomalous_sections(self) -> List[Dict]:
         anomalies = []
         for sec in self._get_sections():
@@ -505,7 +492,6 @@ class ThreatMixin:
                 anomalies.append({'type': 'writable_executable',
                                   'section': name, 'perm': perm})
         return anomalies
-
     # ------------------------------------------------------------------
     # XRef helpers
     # ------------------------------------------------------------------
@@ -559,7 +545,6 @@ class ThreatMixin:
         except Exception:
             pass
         return result
-
     def _find_string_matches(self, strings_data: List[Dict],
                              pattern: str) -> List[Dict]:
         matches = []
@@ -579,7 +564,6 @@ class ThreatMixin:
                 if len(matches) >= 5:
                     break
         return matches
-
     def _check_refs_to_addr(self, vaddr) -> Tuple[List[Dict], List[Dict]]:
         refs, reachable = [], []
         try:
@@ -605,7 +589,6 @@ class ThreatMixin:
         except Exception:
             pass
         return refs, reachable
-
     @staticmethod
     def _confidence_from_refs(refs: List[Dict],
                               reachable: List[Dict]) -> str:
@@ -614,7 +597,6 @@ class ThreatMixin:
         if refs:
             return 'medium'
         return 'low'
-
     # ------------------------------------------------------------------
     # Main classifier (Onda 4 Fix: Authenticode -15 & .NET IOC scoring)
     # ------------------------------------------------------------------
@@ -631,19 +613,15 @@ class ThreatMixin:
             sym = line.split()[-1].split('@')[0].lower()
             if sym:
                 import_symbols.add(sym)
-
         def has_import(*names: str) -> bool:
             lowered = {n.lower() for n in names}
             return bool(lowered & import_symbols)
-
         try:
             raw = self._execute_radare2_command('izzj')
             strings_data = json.loads(raw) if raw else []
         except Exception:
             strings_data = []
-
         persistence, anti_debug, injection = [], [], []
-
         for pat, desc, tid in PERSISTENCE_PATTERNS:
             matches = self._find_string_matches(strings_data, pat)
             if not matches:
@@ -659,7 +637,6 @@ class ThreatMixin:
                 'referenced_by': refs[:3],
                 'reachable_refs': reachable[:3],
             })
-
         for pat, desc, tid in ANTI_DEBUG_PATTERNS:
             api_match = re.match(r'\(\?i\)\\b(\w+)\\b', pat)
             if api_match:
@@ -687,7 +664,6 @@ class ThreatMixin:
                     'string': matches[0]['string'][:80],
                     'reachable_refs': reachable[:3],
                 })
-
         for api, tid in INJECTION_APIS.items():
             usage = self._check_api_referenced_by(api)
             if not usage['imported']:
@@ -701,25 +677,29 @@ class ThreatMixin:
                 'called_in': usage['called_in'][:3],
                 'reachable_calls': usage['reachable_calls'][:3],
             })
-
         overlay_size, overlay_kind = self._detect_overlay()
         anomalies = self._detect_anomalous_sections()
-
         # ---------------- Scoring ----------------
         score = 0.0
         reasons: List[str] = []
         mitre = set()
-
         if packing.get('is_packed'):
             score += 30
             reasons.append(f"packed: {packing.get('packer_name', 'unknown')}")
         if packing.get('entrypoint_anomaly'):
             score += 20
             reasons.append("entry point in anomalous section")
+        
+        fw = (self.profile or {}).get('framework') or ''
         if crypto:
-            score += min(10, len(crypto) * 5)
-            reasons.append(f"crypto: {', '.join(c['algo'] for c in crypto)}")
-
+            if fw in INSTALLER_FRAMEWORKS:
+                # Installers use SHA256/MD5 for integrity — not a signal
+                crypto_pts = 0
+            else:
+                crypto_pts = min(10, len(crypto) * 5)
+            if crypto_pts > 0:
+                score += crypto_pts
+                reasons.append(f"crypto: {', '.join(c['algo'] for c in crypto)}")
         # Signed binary → strong benign signal, but only if no malicious
         # behavioral signals present (stolen certs do exist)
         if overlay_kind == 'authenticode':
@@ -732,7 +712,6 @@ class ThreatMixin:
             if not has_malicious:
                 score = max(0.0, score - 15.0)
                 reasons.append("authenticode-signed (reduces suspicion)")
-
         # IOC scoring
         n_urls = len(iocs.get('urls', []))
         n_ips = len(iocs.get('ips', []))
@@ -746,11 +725,9 @@ class ThreatMixin:
                 ioc_pts = min(25, n_network * 3)
             score += ioc_pts
             reasons.append(f"IOCs: {n_urls} URLs, {n_ips} IPs, {n_domains} domains")
-
         if iocs.get('mutexes'):
             score += 5
             reasons.append(f"mutexes: {len(iocs['mutexes'])}")
-
         def _weight(items):
             w = 0
             counted = 0
@@ -765,7 +742,6 @@ class ThreatMixin:
                 w += {'high': 15, 'medium': 8, 'low': 3}[c]
                 counted += 1
             return w, counted
-
         if persistence:
             w, n = _weight(persistence)
             if n > 0:
@@ -775,7 +751,6 @@ class ThreatMixin:
                     f"(high: {sum(1 for p in persistence if p['confidence']=='high')})")
                 for p in persistence:
                     mitre.add(p['mitre'])
-
         if anti_debug:
             w, n = _weight(anti_debug)
             if n > 0:
@@ -785,7 +760,6 @@ class ThreatMixin:
                     f"(high: {sum(1 for a in anti_debug if a['confidence']=='high')})")
                 for a in anti_debug:
                     mitre.add(a['mitre'])
-
         if injection:
             w, n = _weight(injection)
             if n > 0:
@@ -795,7 +769,6 @@ class ThreatMixin:
                     f"(high: {sum(1 for i in injection if i['confidence']=='high')})")
                 for i in injection:
                     mitre.add(i['mitre'])
-
         if shellcode:
             high_sc = sum(1 for s in shellcode if s.get('confidence') == 'high')
             med_sc = sum(1 for s in shellcode if s.get('confidence') == 'medium')
@@ -805,7 +778,6 @@ class ThreatMixin:
                 f"(high: {high_sc}, medium: {med_sc})")
             for s in shellcode:
                 mitre.add(s.get('mitre', 'T1027'))
-
         file_io_present = has_import(
             'createfilea', 'createfilew', 'createfile2', 'writefile',
             'fopen', 'fwrite', 'open', 'openat', 'open64')
@@ -814,33 +786,29 @@ class ThreatMixin:
             'winhttpopen', 'winhttpconnect',
             'internetopen', 'internetopenurla', 'internetopenurlw',
             'wsastartup')
-
         if file_io_present:
             score += 3
         if net_present:
             score += 5
             if n_urls + n_ips + n_domains > 0:
                 score += 5
-        if crypto and (n_urls > 0 or n_ips > 0):
+        if crypto and fw not in INSTALLER_FRAMEWORKS and (n_urls > 0 or n_ips > 0):
             score += 15
             reasons.append("crypto + network: possible C2")
-
         if overlay_size > 0 and overlay_kind == 'executable':
             score += 20
             reasons.append(f"overlay: {overlay_size} bytes with embedded executable")
         elif overlay_size > 0 and overlay_kind == 'unknown':
             score += 5
             reasons.append(f"overlay: {overlay_size} bytes (unknown content)")
-
+        # nsis/inno_setup/authenticode/zip/manifest → no score added
         if anomalies:
             score += min(15, len(anomalies) * 5)
             reasons.append(f"anomalous sections: {len(anomalies)}")
-
         m = self.mitigations or {}
         if not m.get('pie') and not m.get('canary') and not m.get('nx'):
             score += 5
             reasons.append("no modern mitigations")
-
         normal_apis = {'printf', 'malloc', 'free', 'read', 'write', 'exit',
                        'strlen', 'memcpy', 'fopen', 'fwrite'}
         n_normal = len(normal_apis & import_symbols)
@@ -848,7 +816,6 @@ class ThreatMixin:
         has_anomaly = (overlay_kind == 'executable'
                        or bool(anomalies)
                        or packing.get('entrypoint_anomaly', False))
-
         if score >= 70:
             verdict = 'LIKELY_MALWARE'
         elif score >= 41:
@@ -857,11 +824,9 @@ class ThreatMixin:
             verdict = 'SUSPICIOUS'
         else:
             verdict = 'NORMAL'
-
         if (packing.get('is_packed') and score < 41
                 and not (persistence or injection or anti_debug or shellcode)):
             verdict = 'PACKED_PROGRAM'
-
         report = ThreatReport(
             verdict=verdict,
             score=round(score, 1),
@@ -882,7 +847,6 @@ class ThreatMixin:
             mitre_techniques=sorted(mitre),
             notes=[],
         )
-
         if getattr(self, 'enable_playbooks', True):
             try:
                 threat_dict = asdict(report)
@@ -897,5 +861,5 @@ class ThreatMixin:
                         f"({top.confidence:.2f}) — signals: {', '.join(top.matched_signals[:4])}")
             except Exception as e:
                 logger.warning(f"Playbook matching failed: {e}")
-
         return report
+
