@@ -87,6 +87,7 @@ class ThreatReport:
     playbook_matches: List[Dict] = field(default_factory=list)
     mitre_techniques: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    suspicious_strings: List[Dict] = field(default_factory=list)
 def _normalize_to_dict(obj):
     if obj is None or isinstance(obj, (str, int, float, bool)):
         return obj
