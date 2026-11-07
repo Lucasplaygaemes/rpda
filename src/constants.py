@@ -265,23 +265,25 @@ DEFAULT_PLAYBOOKS: Dict = {
         {
             'name': 'legit_firmware_tool',
             'category': 'Firmware / Diagnostic Tool',
-            'description': 'Serial/firmware tool — no C2, no persistence, no injection',
+            'description': 'Serial/firmware tool — no persistence, no injection, no shellcode',
             'requires_all': [{'any_of': ['serial_io']}],
             'boosts': [
-                {'category': 'overlay_benign', 'weight': 0.10},
+                {'category': 'overlay_benign', 'weight': 0.15},
                 {'category': 'file_io', 'weight': 0.05},
             ],
-            'when_absent': ['persistence', 'injection', 'shellcode', 'network'],
+            # Network IOCs alone (docs URLs, samsung.com) are common in
+            # firmware tools — they should NOT disqualify this playbook.
+            # Only actual behaviors (persistence/injection/shellcode) matter.
+            'when_absent': ['persistence', 'injection', 'shellcode'],
             'confidence_range': [0.75, 0.95],
         },
         {
             'name': 'legit_installer',
             'category': 'Legitimate Installer',
-            'description': 'Installer with signed/known overlay, no malicious signals',
-            'requires_all': [
-                {'any_of': ['profile_installer', 'overlay_benign']},
-            ],
-            # network is NOT forbidden — installers legitimately download
+            'description': 'Installer with known framework, no malicious signals',
+            # Require actual installer framework (NSIS/Inno), not just any
+            # signed overlay — a signed .NET app is not an "installer".
+            'requires_all': ['profile_installer'],
             'when_absent': ['persistence', 'injection', 'shellcode'],
             'confidence_range': [0.75, 0.95],
         },
