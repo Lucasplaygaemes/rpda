@@ -1,3 +1,4 @@
+"""Command Line Interface for rpda."""
 import argparse
 import traceback
 import hashlib
@@ -36,6 +37,7 @@ def main():
             "  python rpda.py --ghidra /usr/bin/ls\n"
             "  python rpda.py --emulate 0x401234 --emulate-arg rdi=buf --emulate-dump rdi /usr/bin/ls\n"
             "  python rpda.py --batch ./samples -o ./batch_output\n"
+            "  python rpda.py --no-suppress /usr/bin/ls\n"
             "\n"
             "Supported environment variables (LLM):\n"
             "  RPDA_LLM_URL      base URL    (default: http://127.0.0.1:8000/v1)\n"
@@ -95,6 +97,9 @@ def main():
                         help="Skip auto-decrypt of encrypted strings via ESIL")
     parser.add_argument("--decrypt-max", type=int, default=20,
                         help="Max decrypted strings to recover (default: 20)")
+    parser.add_argument("--no-suppress", "--include-suppressed", action="store_true",
+                        dest="include_suppressed",
+                        help="Do not suppress vulnerabilities matching benign capabilities")
     parser.add_argument("--gen-yara", action="store_true",
                         help="Generate a YARA rule for this binary")
     parser.add_argument("--yara-name", default=None,
@@ -115,6 +120,7 @@ def main():
                         help="Max ESIL steps (default: 2000)")
     parser.add_argument("--batch", action="store_true",
                         help="Batch mode: analyze every file in binary_path directory")
+    
     args = parser.parse_args()
     # Batch mode
     if args.batch:
@@ -173,6 +179,7 @@ def main():
             analyzer.enable_playbooks = not args.no_playbooks
             analyzer.enable_auto_decrypt = not args.no_decrypt
             analyzer.auto_decrypt_max = args.decrypt_max
+            analyzer.include_suppressed = args.include_suppressed  # Configura a flag
             if args.rules:
                 logger.info(f"Custom rules loaded: {analyzer.rules_loaded}")
                 logger.info(f"Playbooks available: {len(analyzer._playbooks)}")
