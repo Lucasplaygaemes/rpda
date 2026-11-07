@@ -18,9 +18,6 @@ from .constants import *
 from .models import *
 from .models import _normalize_to_dict
 class ThreatMixin:
-    # ------------------------------------------------------------------
-    # Shellcode
-    # ------------------------------------------------------------------
     def _validate_shellcode_context(self, addr: int, pattern_hex: str,
                                      ctx_len: int = 32) -> bool:
         validator = SHELLCODE_CONTEXT_VALIDATORS.get(pattern_hex.lower())
@@ -198,9 +195,6 @@ class ThreatMixin:
                             'pattern': needle[:30],
                         })
         return found
-    # ------------------------------------------------------------------
-    # IOC filtering (Onda 4 Fixes: URLs, IPs, Domains, Assembly XML context)
-    # ------------------------------------------------------------------
     @staticmethod
     def _is_plausible_ip(ip: str) -> bool:
         parts = ip.split('.')
@@ -259,17 +253,6 @@ class ThreatMixin:
             if u.lower().endswith(suf):
                 return False
         return True
-    @staticmethod
-    def _is_plausible_string(text: str) -> bool:
-        if not text or len(text) < 4:
-            return False
-        printable = sum(1 for c in text if 32 <= ord(c) < 127)
-        if printable / len(text) < 0.85:
-            return False
-        alnum = sum(1 for c in text if c.isalnum())
-        if alnum / len(text) < 0.25:
-            return False
-        return True
     def _extract_iocs(self) -> Dict:
         iocs = {
             'ips': [], 'urls': [], 'domains': [], 'emails': [],
@@ -311,21 +294,18 @@ class ThreatMixin:
                 continue
             if not self._is_plausible_string(text):
                 continue
-            # Reject assembly-qualified / XML namespace strings entirely
             if re.search(r'(Version=|Culture=|PublicKeyToken=|xmlns=|schema=)',
                          text, re.IGNORECASE):
                 continue
-            # Filter short format strings
             if '%' in text and len(text) < 8:
                 continue
             vaddr = s.get('vaddr')
             ah = hex(vaddr) if isinstance(vaddr, int) else str(vaddr or '?')
-            # --- URL filtering ---
+            
             for m in url_re.finditer(text):
                 u = m.group(0)
                 if not self._is_plausible_url(u):
                     continue
-                # Reject URLs whose host is a known generic tool domain
                 host_match = re.search(r'https?://([^/]+)', u)
                 if host_match:
                     host = host_match.group(1).lower()
@@ -335,14 +315,12 @@ class ThreatMixin:
                 if u not in seen['urls']:
                     seen['urls'].add(u)
                     iocs['urls'].append({'value': u, 'addr': ah})
-            # --- IP filtering ---
             for m in ip_re.finditer(text):
                 ip = m.group(0)
                 if not self._is_plausible_ip(ip):
                     continue
                 if self._ip_is_version_context(text, m.start(), m.end()):
                     continue
-                # Reject if the IP appears near "Version", ".dll", "System."
                 ctx_lo = max(0, m.start() - 40)
                 ctx = text[ctx_lo:m.start()].lower()
                 if any(k in ctx for k in ('version', '.dll', 'mscorlib',
@@ -351,19 +329,15 @@ class ThreatMixin:
                 if ip not in seen['ips']:
                     seen['ips'].add(ip)
                     iocs['ips'].append({'value': ip, 'addr': ah})
-            # --- Domain filtering ---
             for m in domain_re.finditer(text):
                 d = m.group(0).lower()
                 if not self._is_plausible_domain(d):
                     continue
-                # Require base length >= 5 (filters vd.io, t.gq, a.cf, m.ml)
                 if len(d.split('.')[0]) < 5:
                     continue
-                # Reject known generic tool domains
                 if d in GENERIC_TOOL_DOMAINS or any(
                         d.endswith('.' + g) for g in GENERIC_TOOL_DOMAINS):
                     continue
-                # Reject if it appears in .NET assembly context
                 ctx_lo = max(0, m.start() - 40)
                 ctx = text[ctx_lo:m.start()].lower()
                 if any(k in ctx for k in ('version=', 'culture=',
@@ -410,9 +384,6 @@ class ThreatMixin:
             if len(iocs['hashes'][k]) > 20:
                 iocs['hashes'][k] = iocs['hashes'][k][:20]
         return iocs
-    # ------------------------------------------------------------------
-    # Overlay
-    # ------------------------------------------------------------------
     def _detect_overlay(self) -> Tuple[int, str]:
         try:
             sections = self._get_sections()
@@ -444,7 +415,6 @@ class ThreatMixin:
             overlay = file_size - last_end
             if overlay <= 64:
                 return 0, 'none'
-            # Installers (NSIS/Inno) have the payload AS the overlay by design.
             fw = (self.profile or {}).get('framework') or ''
             if fw in INSTALLER_FRAMEWORKS:
                 return overlay, fw
@@ -456,12 +426,10 @@ class ThreatMixin:
                 return overlay, 'unknown'
             if not head:
                 return overlay, 'unknown'
-            # WIN_CERTIFICATE
             if len(head) >= 8 and head[4:6] == b'\x00\x02' and head[6:8] == b'\x02\x00':
                 return overlay, 'authenticode'
             if head[:2] == b'MZ' or head[:4] == b'\x7fELF':
                 return overlay, 'executable'
-            # NSIS magic can be preceded by alignment padding
             if b'\xef\xbe\xad\xde' in head[:256]:
                 return overlay, 'nsis'
             if b'Inno Setup' in head:
@@ -492,9 +460,6 @@ class ThreatMixin:
                 anomalies.append({'type': 'writable_executable',
                                   'section': name, 'perm': perm})
         return anomalies
-    # ------------------------------------------------------------------
-    # XRef helpers
-    # ------------------------------------------------------------------
     def _check_api_referenced_by(self, api_name: str) -> Dict:
         result = {'imported': False, 'called_in': [], 'reachable_calls': []}
         try:
@@ -597,9 +562,6 @@ class ThreatMixin:
         if refs:
             return 'medium'
         return 'low'
-    # ------------------------------------------------------------------
-    # Main classifier (Onda 4 Fix: Authenticode -15 & .NET IOC scoring)
-    # ------------------------------------------------------------------
     def _classify_threat(self, analysis_results: Dict) -> ThreatReport:
         packing = self._detect_packing()
         crypto = self._detect_crypto_constants()
@@ -679,7 +641,7 @@ class ThreatMixin:
             })
         overlay_size, overlay_kind = self._detect_overlay()
         anomalies = self._detect_anomalous_sections()
-        # ---------------- Scoring ----------------
+        
         score = 0.0
         reasons: List[str] = []
         mitre = set()
@@ -693,21 +655,18 @@ class ThreatMixin:
         fw = (self.profile or {}).get('framework') or ''
         if crypto:
             if fw in INSTALLER_FRAMEWORKS:
-                # Installers use SHA256/MD5 for integrity — not a signal
                 crypto_pts = 0
             else:
                 crypto_pts = min(10, len(crypto) * 5)
             if crypto_pts > 0:
                 score += crypto_pts
                 reasons.append(f"crypto: {', '.join(c['algo'] for c in crypto)}")
-        # IOC scoring
         n_urls = len(iocs.get('urls', []))
         n_ips = len(iocs.get('ips', []))
         n_domains = len(iocs.get('domains', []))
         n_network = n_urls + n_ips + n_domains
         if n_network > 0:
             if self.profile.get('language') == 'dotnet':
-                # .NET binaries often carry namespace URLs & assembly hints
                 ioc_pts = min(15, n_network * 2)
             else:
                 ioc_pts = min(25, n_network * 3)
@@ -716,6 +675,43 @@ class ThreatMixin:
         if iocs.get('mutexes'):
             score += 5
             reasons.append(f"mutexes: {len(iocs['mutexes'])}")
+        
+        # Behavioral string weights (from signatures DB if available)
+        suspicious_strings = analysis_results.get('interesting_strings', []) or []
+        known_hits = [s for s in suspicious_strings if s.get('kind') == 'known_malware']
+        if known_hits:
+            families = sorted({h.get('malware_family', '?') for h in known_hits})
+            score += 80
+            reasons.append(f"known malware artifacts: {', '.join(families)}")
+            for h in known_hits:
+                m = h.get('mitre', '')
+                if isinstance(m, list):
+                    for x in m:
+                        mitre.add(x)
+                elif m:
+                    mitre.add(m)
+        sig_db = getattr(self, 'signatures', None)
+        string_kind_weights = {
+            'antirecovery': (20, 'anti-recovery commands'),
+            'lateral':      (15, 'lateral movement'),
+            'cmdline':      (20, 'command execution'),
+            'shell':        (8,  'shell execution'),
+            'creds':        (5,  'credential strings'),
+            'sqlish':       (3,  'SQL strings'),
+        }
+        string_score = 0
+        string_reasons = set()
+        for s in suspicious_strings:
+            kind = s.get('kind', '')
+            if kind in string_kind_weights:
+                weight, label = string_kind_weights[kind]
+                if sig_db:
+                    weight = sig_db.get_weight(kind, weight)
+                string_score += weight
+                string_reasons.add(label)
+        if string_score > 0:
+            score += min(string_score, 40)
+            reasons.append(f"suspicious strings: {', '.join(sorted(string_reasons))}")
         def _weight(items):
             w = 0
             counted = 0
@@ -789,12 +785,9 @@ class ThreatMixin:
         elif overlay_size > 0 and overlay_kind == 'unknown':
             score += 5
             reasons.append(f"overlay: {overlay_size} bytes (unknown content)")
-        # nsis/inno_setup/authenticode/zip/manifest → no score added
         if anomalies:
             score += min(15, len(anomalies) * 5)
             reasons.append(f"anomalous sections: {len(anomalies)}")
-        # Authenticode deduction — MUST run after all scoring has accumulated,
-        # otherwise it's a no-op (max(0, 0-15)=0 before IOCs add points).
         if overlay_kind == 'authenticode' and score > 0:
             has_malicious = bool(
                 persistence
@@ -848,6 +841,7 @@ class ThreatMixin:
             playbook_matches=[],
             mitre_techniques=sorted(mitre),
             notes=[],
+            suspicious_strings=suspicious_strings[:50],
         )
         if getattr(self, 'enable_playbooks', True):
             try:
