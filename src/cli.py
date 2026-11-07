@@ -38,6 +38,7 @@ def main():
             "  python rpda.py --emulate 0x401234 --emulate-arg rdi=buf --emulate-dump rdi /usr/bin/ls\n"
             "  python rpda.py --batch ./samples -o ./batch_output\n"
             "  python rpda.py --no-suppress /usr/bin/ls\n"
+            "  python rpda.py --signatures-dir ./signatures /usr/bin/ls\n"
             "\n"
             "Supported environment variables (LLM):\n"
             "  RPDA_LLM_URL      base URL    (default: http://127.0.0.1:8000/v1)\n"
@@ -56,6 +57,8 @@ def main():
     parser.add_argument("--rules", default=None,
                         help="Directory with custom rules and playbooks "
                              "(*.yaml, *.yml, *.json)")
+    parser.add_argument("--signatures-dir", default=None,
+                        help="Directory with signatures/ (default: ./signatures)")
     parser.add_argument("--llm", "-L", "--L", action="store_true", dest="llm",
                         help="Verify findings with local LLM (Colibri)")
     parser.add_argument("--llm-top", type=int,
@@ -122,7 +125,6 @@ def main():
                         help="Batch mode: analyze every file in binary_path directory")
     
     args = parser.parse_args()
-    # Batch mode
     if args.batch:
         if not args.binary_path:
             print("Error: --batch requires a directory path as first argument")
@@ -163,7 +165,6 @@ def main():
             logger.error(f"Batch mode error: {e}")
             traceback.print_exc()
             sys.exit(1)
-    # Single-file mode
     if not args.binary_path:
         print("Usage: python rpda.py <binary_path> [options]")
         print("       python rpda.py --batch <directory> [options]")
@@ -174,12 +175,12 @@ def main():
     try:
         with ReverseEngineerAnalyzer(
                 args.binary_path, output_dir=args.output_dir,
-                rules_dir=args.rules) as analyzer:
+                rules_dir=args.rules, signatures_dir=args.signatures_dir) as analyzer:
             analyzer.enable_threat_classification = not args.no_threat
             analyzer.enable_playbooks = not args.no_playbooks
             analyzer.enable_auto_decrypt = not args.no_decrypt
             analyzer.auto_decrypt_max = args.decrypt_max
-            analyzer.include_suppressed = args.include_suppressed  # Configura a flag
+            analyzer.include_suppressed = args.include_suppressed
             if args.rules:
                 logger.info(f"Custom rules loaded: {analyzer.rules_loaded}")
                 logger.info(f"Playbooks available: {len(analyzer._playbooks)}")
