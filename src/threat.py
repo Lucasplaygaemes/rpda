@@ -700,18 +700,6 @@ class ThreatMixin:
             if crypto_pts > 0:
                 score += crypto_pts
                 reasons.append(f"crypto: {', '.join(c['algo'] for c in crypto)}")
-        # Signed binary → strong benign signal, but only if no malicious
-        # behavioral signals present (stolen certs do exist)
-        if overlay_kind == 'authenticode':
-            has_malicious = bool(
-                persistence
-                or injection
-                or any(s.get('confidence') == 'high' for s in shellcode)
-                or (anti_debug and any(a.get('confidence') == 'high' for a in anti_debug))
-            )
-            if not has_malicious:
-                score = max(0.0, score - 15.0)
-                reasons.append("authenticode-signed (reduces suspicion)")
         # IOC scoring
         n_urls = len(iocs.get('urls', []))
         n_ips = len(iocs.get('ips', []))
@@ -805,6 +793,20 @@ class ThreatMixin:
         if anomalies:
             score += min(15, len(anomalies) * 5)
             reasons.append(f"anomalous sections: {len(anomalies)}")
+        # Authenticode deduction — MUST run after all scoring has accumulated,
+        # otherwise it's a no-op (max(0, 0-15)=0 before IOCs add points).
+        if overlay_kind == 'authenticode' and score > 0:
+            has_malicious = bool(
+                persistence
+                or injection
+                or any(s.get('confidence') == 'high' for s in shellcode)
+                or (anti_debug and any(a.get('confidence') == 'high' for a in anti_debug))
+            )
+            if not has_malicious:
+                delta = min(15.0, score)
+                score -= delta
+                reasons.append(
+                    f"authenticode-signed (-{delta:.0f} from {score + delta:.0f})")
         m = self.mitigations or {}
         if not m.get('pie') and not m.get('canary') and not m.get('nx'):
             score += 5
