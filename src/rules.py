@@ -188,34 +188,40 @@ class RulesMixin:
     # ------------------------------------------------------------------
     def _extract_signals_from_threat(self, threat: Dict,
                                      profile: Optional[Dict] = None) -> Set[str]:
-        """Convert a threat report dict into a flat set of present signals.
-        `profile` is used to derive environment signals (serial_io, profile_dotnet)
-        that aren't visible from imports/IOCs alone.
+        """Convert threat report dict into a flat set of present signals.
+        A signal only counts if at least one indicator is 'high'/'medium' OR
+        has an XRef — otherwise low-confidence framework strings activate
+        playbooks with zero real evidence.
         """
         signals: Set[str] = set()
-        if threat.get('persistence_indicators'):
+        def _has_strong(items: List[Dict]) -> bool:
+            for it in items:
+                if it.get('confidence') in ('high', 'medium'):
+                    return True
+                if (it.get('reachable_refs') or it.get('called_in')
+                        or it.get('reachable_calls')):
+                    return True
+            return False
+        if threat.get('persistence_indicators') and _has_strong(threat['persistence_indicators']):
             signals.add('persistence')
-        if threat.get('anti_debug_indicators'):
+        if threat.get('anti_debug_indicators') and _has_strong(threat['anti_debug_indicators']):
             signals.add('anti_debug')
-        if threat.get('injection_indicators'):
+        if threat.get('injection_indicators') and _has_strong(threat['injection_indicators']):
             signals.add('injection')
-        # Only count shellcode signal if at least one is high/medium confidence
-        # (post-validation). Low-only findings are informational.
         shellcode = threat.get('shellcode_indicators') or []
-        if shellcode:
-            has_valid = any(
-                s.get('confidence') in ('high', 'medium') for s in shellcode
-            )
-            if has_valid:
-                signals.add('shellcode')
-        if threat.get('crypto_detected'):
+        if shellcode and any(
+                s.get('confidence') in ('high', 'medium') for s in shellcode):
+            signals.add('shellcode')
+        # Crypto only counts as a signal when NOT an installer (installers use
+        # SHA256/MD5 for integrity checks; those IVs are not malware signals).
+        fw = (profile or {}).get('framework') or ''
+        if threat.get('crypto_detected') and fw not in INSTALLER_FRAMEWORKS:
             signals.add('crypto')
         if threat.get('is_packed'):
             signals.add('packing')
-        # Overlay: separate benign kinds (authenticode/inno/nsis/zip/manifest)
         ov_size = threat.get('overlay_size', 0) or 0
         ov_kind = threat.get('overlay_kind', 'none') or 'none'
-        if ov_kind in ('authenticode', 'inno', 'nsis', 'zip', 'manifest'):
+        if ov_kind in ('authenticode', 'inno_setup', 'nsis', 'zip', 'manifest'):
             signals.add('overlay_benign')
         elif ov_size > 0:
             signals.add('overlay')
@@ -232,11 +238,13 @@ class RulesMixin:
             signals.add('file_io')
         if iocs.get('mutexes'):
             signals.add('mutex')
-        # Profile-derived signals
+        # Profile-derived
         if profile:
-            fw = profile.get('framework') or ''
             lang = profile.get('language') or ''
-            if fw == 'dotnet_serial_io' or 'serial' in fw.lower():
+            fw = profile.get('framework') or ''
+            if fw in INSTALLER_FRAMEWORKS:
+                signals.add('profile_installer')
+            if 'serial' in fw.lower():
                 signals.add('serial_io')
             if lang == 'dotnet':
                 signals.add('profile_dotnet')
