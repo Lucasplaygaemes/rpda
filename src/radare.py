@@ -1,6 +1,5 @@
 """Interface with radare2: connection, commands, decompilers, call graph,
 language/framework detection, and ESIL emulation."""
-
 import hashlib
 import json
 import math
@@ -10,7 +9,6 @@ import shutil
 import subprocess
 import sys
 import time
-
 from collections import defaultdict, deque
 from dataclasses import asdict, is_dataclass
 from enum import Enum
@@ -20,7 +18,6 @@ from .config import HAS_YAML, _yaml, logger
 from .constants import *
 from .models import *
 from .models import _normalize_to_dict
-
 class RadareMixin:
     def _check_radare2(self) -> bool:
         try:
@@ -33,7 +30,6 @@ class RadareMixin:
             return True
         except (subprocess.CalledProcessError, FileNotFoundError):
             return False
-
     def _connect_to_radare2(self):
         try:
             try:
@@ -48,16 +44,49 @@ class RadareMixin:
         except Exception as e:
             logger.error(f"Failed to connect to Radare2: {e}")
             raise Exception("Failed to connect to Radare2")
-
+    def _reconnect_r2(self):
+        """Close and reopen the r2 pipe after a crash (e.g. SIGSEGV from ic)."""
+        try:
+            if self.r2 is not None:
+                try:
+                    self.r2.quit()
+                except Exception:
+                    pass
+                self.r2 = None
+        except Exception:
+            pass
+        try:
+            self._connect_to_radare2()
+        except Exception as e:
+            logger.error(f"Reconnect failed: {e}")
+            return
+        # Session-local analysis state must be redone on the new session
+        self._aaaa_done = False
+        self._layout_cache = {}
+        self._decompiler_calls_cache = {}
+    def _ensure_aaaa(self):
+        """Run `aaaa` exactly once per r2 session. Cached via _aaaa_done."""
+        if getattr(self, '_aaaa_done', False):
+            return
+        try:
+            self._execute_radare2_command('aaaa')
+            self._aaaa_done = True
+        except Exception:
+            pass
     def _execute_radare2_command(self, command: str, timeout: int = 30) -> str:
         try:
             if self.r2 is None:
                 self._connect_to_radare2()
             return self.r2.cmd(command)
         except Exception as e:
-            logger.error(f"Error in r2 command '{command}': {e}")
+            logger.warning(f"r2 command '{command}' failed: {e}; attempting reconnect")
+            try:
+                self._reconnect_r2()
+                if self.r2 is not None:
+                    return self.r2.cmd(command)
+            except Exception as e2:
+                logger.error(f"Reconnect failed after '{command}': {e2}")
             return ""
-
     def _normalize_addr(self, addr) -> Optional[str]:
         if addr is None:
             return None
@@ -74,7 +103,6 @@ class RadareMixin:
         except ValueError:
             return None
         return s.lower()
-
     def _normalize_line(self, line: str) -> str:
         if not line:
             return line
@@ -89,7 +117,6 @@ class RadareMixin:
         line = re.sub(r'\s*,\s*', ', ', line)
         line = re.sub(r'\s+', ' ', line).strip()
         return line
-
     # ------------------------------------------------------------------
     # Detecção de linguagem e framework (Onda 4 Fix)
     # ------------------------------------------------------------------
@@ -100,13 +127,9 @@ class RadareMixin:
             'confidence': 'low',
             'indicators': [],
         }
-
-        try:
-            self._execute_radare2_command('aaaa')
-        except Exception:
-            pass
-
-        # --- iIj ---
+        # Run full analysis ONCE (cached — reused by _get_functions)
+        self._ensure_aaaa()
+        # --- iIj: bintype, os, arch ---
         try:
             raw = self._execute_radare2_command('iIj')
             info = json.loads(raw) if raw else {}
@@ -126,94 +149,91 @@ class RadareMixin:
                     profile['confidence'] = 'high'
         except Exception:
             pass
-
-        # --- Strings ---
+        # --- Strings: FULL scan (no 8000 cap) with early-exit booleans ---
+        # `ic~SerialPort` crashes r2 on large .NET binaries (SIGSEGV). We use
+        # string scan instead — safe and covers System.IO.Ports metadata.
         try:
             raw = self._execute_radare2_command('izzj')
             strings = json.loads(raw) if raw else []
         except Exception:
             strings = []
-
-        text_blob: List[str] = []
+        is_dotnet_str = False
+        has_serial = False
+        has_inno = False
+        has_nsis = False
+        has_go = False
+        has_rust = False
         for s in strings:
-            if isinstance(s, dict):
-                t = s.get('string') or ''
-                if t:
-                    text_blob.append(t)
-                    if len(text_blob) >= 8000:
-                        break
-        joined = '\n'.join(text_blob).lower()
-
-        # --- .NET ---
-        is_dotnet = (
-            profile['language'] == 'dotnet'
-            or 'bsjb' in joined
-            or 'mscorlib' in joined
-            or 'system.private.corelib' in joined
-            or 'system.runtime' in joined
-        )
+            if not isinstance(s, dict):
+                continue
+            t = s.get('string') or ''
+            if not t:
+                continue
+            tl = t.lower()
+            if not is_dotnet_str:
+                if ('mscorlib' in tl
+                        or 'system.private.corelib' in tl
+                        or 'system.runtime' in tl
+                        or 'bsjb' in tl):
+                    is_dotnet_str = True
+            if not has_serial:
+                if ('system.io.ports' in tl
+                        or 'serialport' in tl
+                        or 'comports' in tl):
+                    has_serial = True
+            if not has_inno and 'inno setup' in tl:
+                has_inno = True
+            if not has_nsis and ('nullsoft' in tl or 'nsis' in tl):
+                has_nsis = True
+            if not has_go and ('go build id' in tl
+                               or 'runtime.gopanic' in tl
+                               or 'runtime.main' in tl):
+                has_go = True
+            if not has_rust and ('rustc' in tl
+                                 or 'core::panicking' in tl
+                                 or 'std::rt::lang_start' in tl):
+                has_rust = True
+            # Early exit only when nothing more to find
+            if (is_dotnet_str and has_serial and has_inno
+                    and has_nsis and has_go and has_rust):
+                break
+        # --- Classify ---
+        is_dotnet = profile['language'] == 'dotnet' or is_dotnet_str
         if is_dotnet:
             profile['language'] = 'dotnet'
             profile['confidence'] = 'high'
-            # Add .NET CLR indicator WITHOUT duplicating arch=cil
             if not any('CLR' in ind or 'cil' in ind for ind in profile['indicators']):
                 profile['indicators'].append('.NET CLR')
-
-            # --- Framework detection ---
-            # .NET stores type references in metadata tables, NOT in string
-            # literals — izzj misses them. Use the class list (ic).
-            serial_found = 'serialport' in joined or 'comports' in joined
-            if not serial_found:
-                try:
-                    classes_out = self._execute_radare2_command('ic~SerialPort', timeout=60)
-                    if classes_out and 'SerialPort' in classes_out:
-                        serial_found = True
-                except Exception:
-                    pass
-            if not serial_found:
-                try:
-                    classes_out = self._execute_radare2_command('ic~System.IO.Ports', timeout=60)
-                    if classes_out and 'System.IO.Ports' in classes_out:
-                        serial_found = True
-                except Exception:
-                    pass
-
-            if serial_found:
+            if has_serial:
                 profile['framework'] = 'dotnet_serial_io'
                 profile['indicators'].append('SerialPort')
-
-            if 'inno setup' in joined:
+            if has_inno:
                 profile['framework'] = 'inno_setup'
                 profile['indicators'].append('Inno Setup')
             return profile
-
-        # --- Go ---
-        if ('go build id' in joined
-                or 'runtime.gopanic' in joined
-                or 'runtime.main' in joined):
+        if has_go:
             profile['language'] = 'go'
             profile['confidence'] = 'high'
             profile['indicators'].append('Go runtime')
             return profile
-
-        # --- Rust ---
-        if ('rustc' in joined
-                or 'core::panicking' in joined
-                or 'std::rt::lang_start' in joined):
+        if has_rust:
             profile['language'] = 'rust'
             profile['confidence'] = 'high'
             profile['indicators'].append('Rust runtime')
             return profile
-
-        if 'inno setup' in joined:
-            profile['framework'] = 'inno_setup'
-            profile['indicators'].append('Inno Setup')
-        if 'nullsoft' in joined or 'nsis' in joined:
+        if has_nsis:
             profile['framework'] = 'nsis'
-            profile['indicators'].append('NSIS')
-
+            profile['language'] = 'pascal'
+            profile['confidence'] = 'medium'
+            profile['indicators'].append('NSIS/Delphi')
+            return profile
+        if has_inno:
+            profile['framework'] = 'inno_setup'
+            profile['language'] = 'pascal'
+            profile['confidence'] = 'medium'
+            profile['indicators'].append('Inno Setup/Delphi')
+            return profile
         return profile
-
     # ------------------------------------------------------------------
     # Decompilação
     # ------------------------------------------------------------------
@@ -230,7 +250,6 @@ class RadareMixin:
         chain.append('pdc')
         chain.append('pdf')
         return chain
-
     def _get_mitigations(self) -> Dict:
         mitigations = {'pie': False, 'nx': False, 'canary': False,
                        'relro': 'unknown', 'fortify': False}
@@ -262,7 +281,6 @@ class RadareMixin:
         except Exception:
             pass
         return mitigations
-
     def _get_stack_layout(self, addr: str) -> Dict[str, Dict]:
         if addr in self._layout_cache:
             return self._layout_cache[addr]
@@ -324,7 +342,6 @@ class RadareMixin:
             logger.debug(f"Failed to get stack layout of {addr}: {e}")
         self._layout_cache[addr] = layout
         return layout
-
     def _get_decompiled_ast(self, addr: str) -> Optional[Dict]:
         try:
             self._execute_radare2_command(f's {addr}')
@@ -348,7 +365,6 @@ class RadareMixin:
         except Exception:
             pass
         return None
-
     def _get_decompiled_code(self, addr: str) -> Tuple[str, str]:
         try:
             self._execute_radare2_command(f's {addr}')
@@ -363,17 +379,15 @@ class RadareMixin:
         except Exception as e:
             logger.error(f"Error decompiling {addr}: {e}")
             return "", "error"
-
     def _get_decompiled_code_and_ast(self, addr: str):
         ast = self._get_decompiled_ast(addr)
         code, decompiler_used = self._get_decompiled_code(addr)
         return code, ast, decompiler_used
-
     def _get_functions(self) -> List[Dict]:
         if self._functions_cache is not None:
             return self._functions_cache
         try:
-            self._execute_radare2_command('aaaa')
+            self._ensure_aaaa()
             functions_json = self._execute_radare2_command('aflj')
             if functions_json:
                 try:
@@ -389,7 +403,6 @@ class RadareMixin:
             logger.error(f"Error getting functions: {e}")
             self._functions_cache = []
             return []
-
     def _get_function_metrics(self, addr: str) -> Dict:
         try:
             self._execute_radare2_command(f's {addr}')
@@ -402,13 +415,11 @@ class RadareMixin:
         except Exception:
             pass
         return {}
-
     def _parse_function_code(self, code: str) -> List[str]:
         if not code:
             return []
         return [l.strip() for l in code.split('\n')
                 if l.strip() and not l.strip().startswith(';')]
-
     def _get_decompiler_calls(self, addr: str) -> Dict[str, Set[str]]:
         if addr in self._decompiler_calls_cache:
             return self._decompiler_calls_cache[addr]
@@ -431,7 +442,6 @@ class RadareMixin:
                 continue
         self._decompiler_calls_cache[addr] = result
         return result
-
     def _cross_decompiler_agreement(self, addr: str, sink_name: str) -> Tuple[int, List[str]]:
         dec_calls = self._get_decompiler_calls(addr)
         if not dec_calls:
@@ -439,7 +449,6 @@ class RadareMixin:
         sink_lower = sink_name.lower()
         matching = [d for d, calls in dec_calls.items() if sink_lower in calls]
         return len(matching), matching
-
     def _build_call_graph(self) -> Dict[str, Dict[str, Set[str]]]:
         graph = {'forward': defaultdict(set), 'reverse': defaultdict(set)}
         try:
@@ -462,7 +471,6 @@ class RadareMixin:
             logger.warning(f"agCj failed ({e}); empty call graph")
         return {'forward': dict(graph['forward']),
                 'reverse': dict(graph['reverse'])}
-
     def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
         entries = set()
         by_name: Dict[str, str] = {}
@@ -532,7 +540,6 @@ class RadareMixin:
             f"reachable={len(reachable)}/{n_funcs}, "
             f"edges={edges_count}")
         return reachable
-
     def _get_sections(self) -> List[Dict]:
         try:
             raw = self._execute_radare2_command('iSj')
@@ -540,7 +547,6 @@ class RadareMixin:
             return data if isinstance(data, list) else []
         except Exception:
             return []
-
     def _get_entrypoint(self) -> Optional[int]:
         try:
             raw = self._execute_radare2_command('iej')
@@ -554,7 +560,6 @@ class RadareMixin:
         except Exception:
             pass
         return None
-
     def _search_hex_pattern(self, hexstr: str, max_hits: int = 3) -> List[int]:
         try:
             res = self._execute_radare2_command(f'/x {hexstr}')
@@ -571,7 +576,6 @@ class RadareMixin:
             return addrs
         except Exception:
             return []
-
     def _get_imports_and_exports(self) -> Dict:
         try:
             imports = self._execute_radare2_command('ii')
@@ -583,7 +587,6 @@ class RadareMixin:
         except Exception as e:
             logger.error(f"Imports/exports error: {e}")
             return {'imports': [], 'exports': []}
-
     def _get_binary_info(self) -> Dict:
         try:
             return {
@@ -595,7 +598,6 @@ class RadareMixin:
             }
         except Exception as e:
             return {'error': str(e)}
-
     def _emulate_function(self, addr, register_setup=None, memory_setup=None,
                           max_steps=2000, dump_at=None, dump_size: int = 64) -> Dict:
         result = {
@@ -673,7 +675,6 @@ class RadareMixin:
                 except Exception:
                     pass
         return result
-
     def _get_section_for_addr(self, addr: int) -> Optional[Dict]:
         for sec in self._get_sections():
             vaddr = sec.get('vaddr', 0)
@@ -689,7 +690,6 @@ class RadareMixin:
                     'write': 'w' in perm,
                 }
         return None
-
     def _read_bytes_at(self, vaddr: int, size: int, cap: int = 4096) -> bytes:
         if size <= 0:
             return b''
@@ -702,7 +702,6 @@ class RadareMixin:
             return bytes.fromhex(hexs)
         except Exception:
             return b''
-
     def _sample_section_bytes(self, vaddr: int, size: int, chunk: int = 1024) -> bytes:
         if size <= 0:
             return b''
@@ -711,7 +710,6 @@ class RadareMixin:
         return (self._read_bytes_at(vaddr, chunk) +
                 self._read_bytes_at(vaddr + size // 2, chunk) +
                 self._read_bytes_at(vaddr + size - chunk, chunk))
-
     def _compute_entropy(self, data: bytes) -> float:
         if not data:
             return 0.0
