@@ -26,6 +26,33 @@ class ReportMixin:
         key = (vd.get('function_name') or '') + '|' + \
               (str(vd.get('type') or '')) + '|' + snippet
         return hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]
+    def _run_subdir(self, binary_name: str, sha256: Optional[str]) -> Path:
+        """Return versioned subfolder for this binary: <name>_<sha12>."""
+        safe = re.sub(r'[^A-Za-z0-9_.-]', '_', binary_name or 'binary')
+        short = (sha256 or 'unknown')[:12]
+        sub = self.output_dir / f"{safe}_{short}"
+        sub.mkdir(parents=True, exist_ok=True)
+        return sub
+    def _next_run_paths(self, tag: Optional[str] = None
+                        ) -> Tuple[Path, Path, Path]:
+        """Return (json, txt, resume) paths for the next run in self.output_dir.
+        First run without tag:   analysis.json / analysis.txt / resume.txt
+        Second run without tag:  analysis1.json / ...
+        First run with tag 'x':  analysis-x.json / ...
+        Second run with tag 'x': analysis-x1.json / ...
+        """
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        tag_part = f"-{tag}" if tag else ""
+        i = 0
+        while True:
+            suf = str(i) if i > 0 else ""
+            stem = f"analysis{tag_part}{suf}"
+            json_p = self.output_dir / f"{stem}.json"
+            txt_p = self.output_dir / f"{stem}.txt"
+            resume_p = self.output_dir / f"resume{tag_part}{suf}.txt"
+            if not any(p.exists() for p in (json_p, txt_p, resume_p)):
+                return json_p, txt_p, resume_p
+            i += 1
     def _group_findings(self, vulns: List[Any]) -> List[Dict]:
         groups: Dict[str, List[Any]] = defaultdict(list)
         for v in vulns:
@@ -380,7 +407,9 @@ int main(int argc, char **argv) {{
             '', '    condition:', f'        {condition}', '}',
         ]
         return '\n'.join(rule_lines) + '\n'
-    def generate_resume_file(self, analysis_results: Dict, filename: str = "resume.txt") -> str:
+    def generate_resume_file(self, analysis_results: Dict,
+                             filename: str = "resume.txt",
+                             path: Optional[Path] = None) -> str:
         min_conf = self.resume_min_confidence
         max_findings = self.resume_max_findings
         max_code = self.resume_max_code_lines
@@ -586,7 +615,12 @@ int main(int argc, char **argv) {{
         lines.append("=" * 80)
         lines.append("END OF RESUME")
         lines.append("=" * 80)
-        resume_path = self.output_dir / filename
+        
+        if path is not None:
+            resume_path = Path(path)
+        else:
+            resume_path = self.output_dir / filename
+        resume_path.parent.mkdir(parents=True, exist_ok=True)
         with open(resume_path, 'w', encoding='utf-8') as f:
             f.write("\n".join(lines))
         logger.info(f"Resume saved to: {resume_path}")
@@ -616,6 +650,66 @@ int main(int argc, char **argv) {{
                  f"Fortify={m.get('fortify')}")
         r.append("")
         
+        # ---- TOOLCHAIN FINGERPRINT ----
+        re_ctx = analysis_results.get('re_context') or {}
+        tc = re_ctx.get('toolchain') or {}
+        if tc:
+            r.append("TOOLCHAIN FINGERPRINT:")
+            r.append(f"  Compiler     : {tc.get('compiler', '?')}")
+            r.append(f"  Arch/Magic   : {tc.get('arch', '?')} / {tc.get('magic', '?')}")
+            r.append(f"  Subsystem    : {tc.get('subsystem', '?')}")
+            r.append(f"  Is DLL       : {tc.get('is_dll', False)}")
+            r.append(f"  Compiled at  : {tc.get('compiled_at', 'unknown')}")
+            if tc.get('rich_present'):
+                r.append(f"  Rich header  : present (xor key {tc.get('rich_xor_key', '?')})")
+            if tc.get('pdb_path'):
+                r.append(f"  PDB path     : {tc['pdb_path']}")
+            r.append(f"  Imports/Exports : {tc.get('imports_count', 0)} / {tc.get('exports_count', 0)}")
+            r.append("")
+        # ---- ENTRY POINTS ----
+        eps = re_ctx.get('entrypoints') or []
+        if eps:
+            r.append("ENTRY POINTS:")
+            for ep in eps[:15]:
+                r.append(f"  [{ep.get('kind', '?'):10s}] {ep.get('addr', '?'):>12s}  {ep.get('name', '?')}")
+            if len(eps) > 15:
+                r.append(f"  ... (+{len(eps) - 15} more)")
+            r.append("")
+        # ---- RESOURCES ----
+        resources = re_ctx.get('resources') or []
+        if resources:
+            r.append(f"RESOURCES ({len(resources)} total):")
+            suspicious_res = [r_ for r_ in resources
+                              if r_.get('magic') in ('PE_EXECUTABLE', 'ELF_EXECUTABLE', 'ZIP')]
+            for res in resources[:20]:
+                magic = res.get('magic', '?')
+                marker = ' ⚠ ' if magic in ('PE_EXECUTABLE', 'ELF_EXECUTABLE') else '   '
+                path = '/'.join(str(p) for p in res.get('path', []))
+                r.append(f" {marker}[{res.get('type', '?'):12s}] "
+                         f"size={res.get('size', 0):>10d}  {path}")
+                if magic not in ('unknown', 'empty'):
+                    r.append(f"             magic={magic}  offset={hex(res.get('offset', 0))}")
+            if len(resources) > 20:
+                r.append(f"  ... (+{len(resources) - 20} more)")
+            if suspicious_res:
+                r.append(f"  ⚠ {len(suspicious_res)} resource(s) contain embedded executables/zips")
+            r.append("")
+        # ---- HASHES ----
+        hashes = re_ctx.get('hashes') or {}
+        if hashes:
+            r.append("HASHES:")
+            if hashes.get('sha256'):
+                r.append(f"  SHA256    : {hashes['sha256']}")
+            if hashes.get('imphash'):
+                r.append(f"  IMPHASH   : {hashes['imphash']}")
+            if hashes.get('ssdeep'):
+                r.append(f"  SSDEEP    : {hashes['ssdeep']}")
+            if hashes.get('section_hashes'):
+                r.append("  Sections  :")
+                for sh in hashes['section_hashes'][:10]:
+                    md5 = sh.get('md5') or '—'
+                    r.append(f"    {sh.get('name', '?'):10s}  size={sh.get('size', 0):>8d}  md5={md5}")
+            r.append("")
         r.append("EXECUTIVE SUMMARY:")
         if threat:
             r.append(f"  Verdict     : {threat.get('verdict', '?')} "
@@ -745,17 +839,21 @@ int main(int argc, char **argv) {{
         if isinstance(obj, Enum):
             return obj.value
         return str(obj)
-    def save_analysis_results(self, analysis_results, format='json'):
-        ts = time.strftime('%Y%m%d_%H%M%S')
-        fn = f"analysis_{ts}"
+    def save_analysis_results(self, analysis_results, format='json',
+                              path: Optional[Path] = None):
+        if path is None:
+            ts = time.strftime('%Y%m%d_%H%M%S')
+            ext = 'json' if format == 'json' else 'txt'
+            fp = self.output_dir / f"analysis_{ts}.{ext}"
+        else:
+            fp = Path(path)
+        fp.parent.mkdir(parents=True, exist_ok=True)
         if format == 'json':
-            fp = self.output_dir / f"{fn}.json"
             with open(fp, 'w', encoding='utf-8') as f:
                 json.dump(analysis_results, f, ensure_ascii=False, indent=2,
                           default=self._json_default)
             return str(fp)
         else:
-            fp = self.output_dir / f"{fn}.txt"
             with open(fp, 'w', encoding='utf-8') as f:
                 f.write(self.generate_detailed_report(analysis_results))
             return str(fp)
