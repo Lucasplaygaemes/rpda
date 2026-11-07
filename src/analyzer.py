@@ -24,9 +24,11 @@ from .vulnerabilities import VulnerabilityMixin
 from .threat import ThreatMixin
 from .decrypt import DecryptMixin
 from .reporting import ReportMixin
+from .re_context import ReContextMixin
+from .storage import ReportStore
 class ReverseEngineerAnalyzer(
         RadareMixin, RulesMixin, VulnerabilityMixin,
-        ThreatMixin, DecryptMixin, ReportMixin):
+        ThreatMixin, DecryptMixin, ReportMixin, ReContextMixin):
     def __init__(self, binary_path: str, output_dir: str = "./analysis_output",
                  rules_dir: Optional[str] = None,
                  signatures_dir: Optional[str] = None):
@@ -120,6 +122,21 @@ class ReverseEngineerAnalyzer(
             if not functions:
                 logger.warning("No functions found")
                 return {'error': 'No functions found'}
+            
+            # --- RE context (toolchain, entrypoints, resources, hashes) ---
+            logger.info("Gathering RE context...")
+            try:
+                re_context = self._gather_re_context()
+                tc = re_context.get('toolchain', {})
+                logger.info(
+                    f"RE context: compiler={tc.get('compiler', '?')}, "
+                    f"arch={tc.get('arch', '?')}, "
+                    f"entrypoints={len(re_context.get('entrypoints', []))}, "
+                    f"resources={len(re_context.get('resources', []))}"
+                )
+            except Exception as e:
+                logger.warning(f"RE context gathering failed: {e}")
+                re_context = {}
             self._call_graph = self._build_call_graph()
             n_edges = sum(len(v) for v in self._call_graph['forward'].values())
             logger.info(f"Call graph: {n_edges} edges")
@@ -179,6 +196,7 @@ class ReverseEngineerAnalyzer(
             analysis_results = {
                 'binary_info': binary_info,
                 'profile': self.profile,
+                're_context': re_context,          # ← NOVO
                 'mitigations': self.mitigations,
                 'import_export': import_export_info,
                 'functions': analyzed_functions,
