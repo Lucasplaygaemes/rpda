@@ -106,6 +106,9 @@ class VulnerabilityMixin:
             return 'CONSOLE_IO', -0.30
         return None, 0.0
     def _is_benign_category(self, category: Optional[str]) -> bool:
+        # Se a flag include_suppressed estiver ativa, NENHUMA vulnerabilidade será ignorada
+        if getattr(self, 'include_suppressed', False):
+            return False
         return category in BENIGN_CALL_CATEGORIES
     def _note_suppression(self, category: str, function_name: str,
                           line_no: int, snippet: str):
@@ -939,7 +942,7 @@ class VulnerabilityMixin:
                         f"cross-decompiler: '{sink_name}' not confirmed in other decompilers"
                     )
     # ==================================================================
-    # Interesting strings (Onda 4 Fix: skip .NET debug/format & generic tools)
+    # Interesting strings (Onda 6 Fix: precompute exec ranges)
     # ==================================================================
     def _scan_interesting_strings(self) -> List[Dict]:
         findings = []
@@ -950,15 +953,25 @@ class VulnerabilityMixin:
             strings = []
         if not isinstance(strings, list):
             return findings
-        # Compute end of last real section — strings past this are overlay junk
+        # Precompute exec ranges once (avoid _get_section_for_addr per string)
+        exec_ranges: List[Tuple[int, int]] = []
         max_vaddr = 0
         for sec in self._get_sections():
             if not isinstance(sec, dict):
                 continue
             v = sec.get('vaddr', 0) or 0
             sz = sec.get('vsize', 0) or sec.get('size', 0) or 0
-            if isinstance(v, int) and isinstance(sz, int):
-                max_vaddr = max(max_vaddr, v + sz)
+            if not (isinstance(v, int) and isinstance(sz, int)):
+                continue
+            max_vaddr = max(max_vaddr, v + sz)
+            perm = (sec.get('perm', '') or '').lower()
+            if 'x' in perm:
+                exec_ranges.append((v, v + sz))
+        def _in_exec(addr: int) -> bool:
+            for start, end in exec_ranges:
+                if start <= addr < end:
+                    return True
+            return False
         patterns = {
             'shell': (r'(/bin/(sh|bash|dash)|bash -c|sh -c)', 'Shell reference'),
             'sqlish': (r'\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\s+', 'SQL string'),
@@ -969,11 +982,10 @@ class VulnerabilityMixin:
             'format': (r'%[0-9]*[nsx]', 'Dangerous format specifier'),
             'paths': (r'(/etc/(passwd|shadow)|/tmp/|\.\./)', 'Sensitive path'),
             'debug': (r'(?i)(debug\s*mode|debugger\s*detected|remote\s*debug)',
-                     'Debug marker'),
+                      'Debug marker'),
         }
         fw = (self.profile or {}).get('framework') or ''
         if fw in INSTALLER_FRAMEWORKS:
-            # NSIS/Inno format strings are diagnostics, not vulnerabilities
             patterns.pop('format', None)
             patterns.pop('debug', None)
         for s in strings:
@@ -983,16 +995,22 @@ class VulnerabilityMixin:
             if not text or len(text) < 4:
                 continue
             vaddr = s.get('vaddr')
-            # Skip strings inside overlay (compressed payload junk)
+            # Filter strings inside overlay
             if isinstance(vaddr, int) and max_vaddr and vaddr >= max_vaddr:
+                continue
+            # Filter strings inside executable sections — they are .text bytes
+            # parsed by izzj as printable runs, not real format strings.
+            if isinstance(vaddr, int) and _in_exec(vaddr):
                 continue
             if not self._is_plausible_string(text):
                 continue
             if '%' in text and len(text) < 8:
                 continue
+            # Non-ASCII in format strings = binary junk
+            if '%' in text and any(ord(c) > 127 for c in text):
+                continue
             if re.search(r'(Version|Culture|PublicKeyToken|Assembly)', text):
                 continue
-            # Help text mentioning "password" is not a hardcoded credential
             if re.search(r'(please|usage:|example|parameter|command.?line|specify)',
                          text, re.IGNORECASE):
                 continue
