@@ -124,7 +124,107 @@ def main():
     parser.add_argument("--batch", action="store_true",
                         help="Batch mode: analyze every file in binary_path directory")
     
+    # Argumentos de Storage & History & Run-tag (Fix 1)
+    parser.add_argument("--no-save", action="store_true",
+                        help="Do NOT persist analysis to local DB (default: persists to ~/.rpda)")
+    parser.add_argument("--save", action="store_true",
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--db-dir", default=None,
+                        help="Override DB directory (default: ~/.rpda)")
+    parser.add_argument("--history", action="store_true",
+                        help="List recent analyses and exit")
+    parser.add_argument("--history-limit", type=int, default=20)
+    parser.add_argument("--show", metavar="SHA256",
+                        help="Show a saved report and exit")
+    parser.add_argument("--search", metavar="QUERY",
+                        help="Search saved strings (FTS5) and exit")
+    parser.add_argument("--search-ioc", metavar="VALUE",
+                        help="Search saved IOCs and exit")
+    parser.add_argument("--search-family", metavar="FAMILY",
+                        help="Search saved samples by family and exit")
+    parser.add_argument("--run-tag", "-x", default=None,
+                        help="Tag for this run (e.g. 'baseline', 'exp'). "
+                             "Output files: analysis-<tag>[-N].{json,txt}")
+    
     args = parser.parse_args()
+    # ---- Info commands (no binary needed) ----
+    store = None
+    if (args.history or args.show or args.search
+            or args.search_ioc or args.search_family):
+        try:
+            from .storage import ReportStore
+            store = ReportStore(args.db_dir)
+        except Exception as e:
+            print(f"Error opening DB: {e}")
+            sys.exit(1)
+            
+    if args.history:
+        rows = store.history(args.history_limit)
+        if not rows:
+            print(f"No saved analyses in {store.db_path}")
+            print()
+            print("Analysis now saves by default. If you used --no-save before:")
+            print(f"  python rpda.py <binary>")
+            print()
+            print("Check the path is correct with: --db-dir <dir>")
+            sys.exit(0)
+        print(f"History — {len(rows)} entr{'y' if len(rows)==1 else 'ies'} "
+              f"(DB: {store.db_path})")
+        print()
+        print(f"{'SHA256':<64}  {'VERDICT':<14}  {'SCORE':>6}  "
+              f"{'FAMILY':<22}  ANALYZED")
+        print("-" * 140)
+        for rw in rows:
+            print(
+                f"{rw['sha256']:<64}  "
+                f"{(rw['verdict'] or '?'):<14}  "
+                f"{(rw['score'] or 0):>6.1f}  "
+                f"{(rw['family'] or '-'):<22}  "
+                f"{(rw['analyzed_at'] or '?')}"
+            )
+        print()
+        print(f"Tip: python rpda.py --show <sha256>")
+        sys.exit(0)
+        
+    if args.show:
+        report = store.load(args.show)
+        if not report:
+            print(f"Not found: {args.show}")
+            sys.exit(1)
+        print(json.dumps(report, indent=2, default=str))
+        sys.exit(0)
+        
+    if args.search:
+        results = store.search_strings(args.search)
+        if not results:
+            print(f"No match(es) found for query '{args.search}'")
+            sys.exit(0)
+        print(f"Found {len(results)} match(es) for '{args.search}':\n")
+        for rw in results:
+            print(f"  {rw['sha256'][:16]}...  {rw['verdict']:<14}  {rw['name']}")
+            print(f"    {rw['text'][:120]}")
+        sys.exit(0)
+        
+    if args.search_ioc:
+        results = store.search_ioc(args.search_ioc)
+        if not results:
+            print(f"No IOC match(es) found for value '{args.search_ioc}'")
+            sys.exit(0)
+        print(f"Found {len(results)} IOC match(es):\n")
+        for rw in results:
+            print(f"  {rw['sha256'][:16]}...  {rw['kind']:<10}  {rw['name']}")
+        sys.exit(0)
+        
+    if args.search_family:
+        results = store.search_family(args.search_family)
+        if not results:
+            print(f"No sample(s) found in family '{args.search_family}'")
+            sys.exit(0)
+        print(f"Found {len(results)} sample(s) in family '{args.search_family}':\n")
+        for rw in results:
+            print(f"  {rw['sha256'][:16]}...  {rw['verdict']:<14}  "
+                  f"score={rw['score']:.1f}  {rw['name']}")
+        sys.exit(0)
     if args.batch:
         if not args.binary_path:
             print("Error: --batch requires a directory path as first argument")
@@ -165,13 +265,16 @@ def main():
             logger.error(f"Batch mode error: {e}")
             traceback.print_exc()
             sys.exit(1)
+            
     if not args.binary_path:
         print("Usage: python rpda.py <binary_path> [options]")
         print("       python rpda.py --batch <directory> [options]")
         sys.exit(1)
+        
     if not os.path.exists(args.binary_path):
         print(f"Error: file not found: {args.binary_path}")
         sys.exit(1)
+        
     try:
         with ReverseEngineerAnalyzer(
                 args.binary_path, output_dir=args.output_dir,
@@ -191,13 +294,42 @@ def main():
                 sys.exit(1)
             print("\n" + "=" * 80)
             print(analyzer.generate_detailed_report(results))
-            jf = analyzer.save_analysis_results(results, 'json')
-            tf = analyzer.save_analysis_results(results, 'txt')
-            rf = analyzer.generate_resume_file(results)
+            # Versioned output: one folder per (binary, sha256), numbered runs inside
+            sha = ((results.get('re_context') or {}).get('hashes') or {}).get('sha256')
+            binary_name = (results.get('binary_info') or {}).get('name', 'binary')
+            if sha:
+                run_dir = analyzer._run_subdir(binary_name, sha)
+                analyzer.output_dir = run_dir
+                json_path, txt_path, resume_path = analyzer._next_run_paths(
+                    tag=args.run_tag)
+                jf = analyzer.save_analysis_results(results, 'json', path=json_path)
+                tf = analyzer.save_analysis_results(results, 'txt', path=txt_path)
+                rf = analyzer.generate_resume_file(results, path=resume_path)
+            else:
+                jf = analyzer.save_analysis_results(results, 'json')
+                tf = analyzer.save_analysis_results(results, 'txt')
+                rf = analyzer.generate_resume_file(results)
             print(f"\nFiles saved:")
             print(f"  JSON  : {jf}")
             print(f"  TXT   : {tf}")
             print(f"  RESUME: {rf}")
+            # Salvamento automático por defeito (a menos que --no-save seja passado)
+            if not args.no_save:
+                try:
+                    from .storage import ReportStore
+                    if store is None:
+                        store = ReportStore(args.db_dir)
+                    if sha:
+                        store.save(
+                            sha, results,
+                            name=binary_name,
+                            path=args.binary_path)
+                        print(f"\nSaved to DB ({store.db_path}): {sha}")
+                    else:
+                        print("\nWarning: could not compute SHA256; not saved")
+                        print("  (use --no-save to silence)")
+                except Exception as e:
+                    print(f"\nSave failed: {e}")
             if args.ghidra:
                 print("\n" + "=" * 80)
                 print("GHIDRA EXPORT")
