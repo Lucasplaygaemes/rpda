@@ -183,16 +183,8 @@ class RulesMixin:
                 'memset_s', 'strcpy_s', 'sprintf_s',
             ],
         }
-    # ------------------------------------------------------------------
-    # Signals derivation (profile-aware)
-    # ------------------------------------------------------------------
     def _extract_signals_from_threat(self, threat: Dict,
                                      profile: Optional[Dict] = None) -> Set[str]:
-        """Convert threat report dict into a flat set of present signals.
-        A signal only counts if at least one indicator is 'high'/'medium' OR
-        has an XRef — otherwise low-confidence framework strings activate
-        playbooks with zero real evidence.
-        """
         signals: Set[str] = set()
         def _has_strong(items: List[Dict]) -> bool:
             for it in items:
@@ -212,8 +204,15 @@ class RulesMixin:
         if shellcode and any(
                 s.get('confidence') in ('high', 'medium') for s in shellcode):
             signals.add('shellcode')
-        # Crypto only counts as a signal when NOT an installer (installers use
-        # SHA256/MD5 for integrity checks; those IVs are not malware signals).
+        susp_strs = threat.get('suspicious_strings') or []
+        if any(s.get('kind') == 'known_malware' for s in susp_strs):
+            signals.add('known_malware')
+        if any(s.get('kind') == 'antirecovery' for s in susp_strs):
+            signals.add('antirecovery')
+        if any(s.get('kind') == 'lateral' for s in susp_strs):
+            signals.add('lateral')
+        if any(s.get('kind') in ('shell', 'cmdline') for s in susp_strs):
+            signals.add('shell_string')
         fw = (profile or {}).get('framework') or ''
         if threat.get('crypto_detected') and fw not in INSTALLER_FRAMEWORKS:
             signals.add('crypto')
@@ -238,7 +237,6 @@ class RulesMixin:
             signals.add('file_io')
         if iocs.get('mutexes'):
             signals.add('mutex')
-        # Profile-derived
         if profile:
             lang = profile.get('language') or ''
             fw = profile.get('framework') or ''
@@ -253,21 +251,11 @@ class RulesMixin:
             elif lang == 'rust':
                 signals.add('profile_rust')
         return signals
-    # ------------------------------------------------------------------
-    # Playbook matching
-    # ------------------------------------------------------------------
     def _match_playbooks(self, threat: Dict,
                          profile: Optional[Dict] = None) -> List[PlaybookMatch]:
-        """Match playbooks against threat signals.
-        Supports BOTH schemas:
-          - legacy: `requires_any` (list) + `min_signals` (int)
-          - new:    `requires_all` (list of {any_of}/{all_of}) + `min_support`
-                    + optional `when_absent` (list) + `confidence_range` (pair)
-        """
         signals = self._extract_signals_from_threat(threat, profile=profile)
         matches: List[PlaybookMatch] = []
         for pb in self._playbooks:
-            # Negative condition: any forbidden signal present -> skip
             when_absent = pb.get('when_absent') or []
             if any(s in signals for s in when_absent):
                 continue
@@ -286,9 +274,7 @@ class RulesMixin:
                 min_signals = int(pb.get('min_signals', 1))
                 if len(matched_required) < min_signals:
                     continue
-            # Base confidence
             base = min(0.55 + 0.15 * len(matched_required), 0.85)
-            # Boosts
             boost_score = 0.0
             boost_names: List[str] = []
             for b in pb.get('boosts', []) or []:
@@ -300,8 +286,6 @@ class RulesMixin:
                     boost_score += weight
                     boost_names.append(cat)
             confidence = round(min(base + boost_score, 0.95), 2)
-            # Optional range from playbook (informational; we still pick a
-            # concrete value for `confidence` to keep compat).
             confidence_range = pb.get('confidence_range')
             if isinstance(confidence_range, (list, tuple)) and len(confidence_range) == 2:
                 lo, hi = float(confidence_range[0]), float(confidence_range[1])
@@ -316,12 +300,6 @@ class RulesMixin:
         matches.sort(key=lambda m: m.confidence, reverse=True)
         return matches
     def _eval_requires_all(self, req, signals: Set[str]) -> Tuple[bool, List[str]]:
-        """Evaluate a `requires_all` list. Returns (all_satisfied, matched_signals).
-        Each condition can be:
-          - a string              → that signal must be present
-          - {"any_of": [s1, s2]}  → at least one must be present
-          - {"all_of": [...]}     → recursive
-        """
         matched: List[str] = []
         if not isinstance(req, list):
             return True, matched
