@@ -1,5 +1,4 @@
 """Main class ReverseEngineerAnalyzer: composes the mixins and orchestrates the pipeline."""
-
 import hashlib
 import json
 import math
@@ -9,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import time
-
 from collections import defaultdict, deque
 from dataclasses import asdict, is_dataclass
 from enum import Enum
@@ -19,18 +17,19 @@ from .config import HAS_YAML, _yaml, logger
 from .constants import *
 from .models import *
 from .models import _normalize_to_dict
+from .signatures import SignatureDB
 from .radare import RadareMixin
 from .rules import RulesMixin
 from .vulnerabilities import VulnerabilityMixin
 from .threat import ThreatMixin
 from .decrypt import DecryptMixin
 from .reporting import ReportMixin
-
 class ReverseEngineerAnalyzer(
         RadareMixin, RulesMixin, VulnerabilityMixin,
         ThreatMixin, DecryptMixin, ReportMixin):
     def __init__(self, binary_path: str, output_dir: str = "./analysis_output",
-                 rules_dir: Optional[str] = None):
+                 rules_dir: Optional[str] = None,
+                 signatures_dir: Optional[str] = None):
         self.binary_path = binary_path
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True)
@@ -42,6 +41,10 @@ class ReverseEngineerAnalyzer(
         self.max_functions = 1000
         self.vulnerability_patterns = self._load_vulnerability_patterns()
         self.security_rules = self._load_security_rules()
+        
+        # Signature database (families + behavioral patterns)
+        sig_dir = signatures_dir or getattr(self, '_signatures_dir', None) or 'signatures'
+        self.signatures = SignatureDB(sig_dir)
         # Suppression bookkeeping
         self._suppressed_count: int = 0
         self._suppressed_log: List[Dict] = []
@@ -54,7 +57,7 @@ class ReverseEngineerAnalyzer(
         logger.info(f"Decompiler chain detected: {self._decompiler_chain}")
         self.mitigations = self._get_mitigations()
         logger.info(f"Mitigations detected: {self.mitigations}")
-        # Profile detection BEFORE first vuln analysis
+        
         self.profile = self._detect_language_and_framework()
         logger.info(
             f"Profile: language={self.profile.get('language')}, "
@@ -85,9 +88,6 @@ class ReverseEngineerAnalyzer(
         merged = sorted(set(DANGEROUS_CALLS_GENERIC) | set(lang_calls))
         self.security_rules['dangerous_calls'] = merged
         logger.debug(f"dangerous_calls for profile '{lang}': {merged}")
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
     def quit(self):
         if getattr(self, '_closed', False):
             return
@@ -111,9 +111,6 @@ class ReverseEngineerAnalyzer(
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.quit()
         return False
-    # ------------------------------------------------------------------
-    # Pipeline
-    # ------------------------------------------------------------------
     def run_full_analysis(self) -> Dict:
         logger.info("Starting full analysis...")
         start_time = time.time()
@@ -144,8 +141,6 @@ class ReverseEngineerAnalyzer(
             logger.info(f"[pass2] {len(inter_taint)} functions with tainted params")
             logger.info("[pass3] re-scoring (cross-decompiler + reachability)...")
             self._rescore_with_context(analyzed_functions, inter_taint)
-            # populate suppressed_log with capacity calls (FILE_IO,
-            # SERIAL_IO, etc) so the report can show what was filtered
             self._scan_benign_capacity_calls(analyzed_functions)
             logger.info(f"[pass3] {self._suppressed_count} benign capacity call(s) noted")
             logger.info("Scanning interesting strings...")
@@ -206,14 +201,8 @@ class ReverseEngineerAnalyzer(
             logger.info(
                 f"Done in {analysis_results['statistics']['analysis_time_seconds']:.2f}s")
             logger.info(f"Functions: {total_funcs} | Vulnerabilities: {total_vulns}")
-            logger.info(
-                f"Suppressed: {analysis_results['statistics']['suppressed_findings']} "
-                f"(profile-based filtering)")
-            logger.info(f"Complex functions: {len(complex_funcs)} | Vulnerable: {len(vuln_funcs)}")
-            if unreachable_vulns:
-                logger.info(f"Findings in unreachable functions: {unreachable_vulns}")
             if getattr(self, 'enable_threat_classification', True):
-                logger.info("Classifying threat (packing/crypto/IOC/shellcode/playbooks)...")
+                logger.info("Classifying threat...")
                 try:
                     threat = self._classify_threat(analysis_results)
                     analysis_results['threat_analysis'] = asdict(threat)
@@ -222,11 +211,6 @@ class ReverseEngineerAnalyzer(
                         f"(score {threat.score:.1f}/100) — "
                         f"{'; '.join(threat.reasons[:3]) if threat.reasons else 'no signals'}"
                     )
-                    if threat.playbook_matches:
-                        top_pb = threat.playbook_matches[0]
-                        logger.info(
-                            f"Likely family: {top_pb.get('category', '?')} "
-                            f"({top_pb.get('confidence', 0):.2f})")
                 except Exception as e:
                     logger.warning(f"Threat classification failed: {e}")
                     analysis_results['threat_analysis'] = None
@@ -234,3 +218,4 @@ class ReverseEngineerAnalyzer(
         except Exception as e:
             logger.error(f"Analysis error: {e}")
             return {'error': str(e)}
+
