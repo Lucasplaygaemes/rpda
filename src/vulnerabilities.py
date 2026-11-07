@@ -18,9 +18,6 @@ from .constants import *
 from .models import *
 from .models import _normalize_to_dict
 class VulnerabilityMixin:
-    # ==================================================================
-    # 2.1 — Classificação semântica de chamadas por linguagem
-    # ==================================================================
     def _classify_call(self, call_name: str, full_line: str) -> Tuple[Optional[str], float]:
         """Classify a call semantically. Returns (category, confidence_delta)."""
         if not call_name:
@@ -28,17 +25,14 @@ class VulnerabilityMixin:
         c = call_name.lower().strip()
         line_l = (full_line or '').lower()
         lang = self.profile.get('language', 'c') if getattr(self, 'profile', None) else 'c'
-        # -------- .NET / C# --------
+        
         if lang == 'dotnet':
-            # SerialPort → benign I/O. Context is the LINE, not the framework,
-            # so IniFile.Write stays FILE_IO even in a SerialPort-using binary.
             is_serial = 'serialport' in line_l or 'serial port' in line_l
             if is_serial and c in (
                     'open', 'close', 'read', 'write', 'readline', 'writeline',
                     'readbyte', 'writebyte', 'discardinbuffer', 'discardoutbuffer',
                     'basein', 'baseout'):
                 return 'SERIAL_IO', -0.6
-            # System.IO.* file/stream operations
             if re.search(
                 r'\b(file|filestream|streamreader|streamwriter|textreader'
                 r'|textwriter|binaryreader|binarywriter)\.', line_l):
@@ -47,20 +41,16 @@ class VulnerabilityMixin:
                     'write', 'read', 'copyto', 'close', 'flush', 'seek',
                     'setlength', 'beginread', 'beginwrite'):
                 return 'FILE_IO', -0.4
-            # IniFile / registry / config
             if re.search(r'\b(ini|inifile|config|registry|regkey)\b', line_l) and c in (
                     'read', 'write', 'readstring', 'writestring', 'readinteger',
                     'writeinteger', 'getvalue', 'setvalue', 'deletevalue',
                     'getstring', 'setstring'):
                 return 'FILE_IO', -0.4
-            # Console
             if 'console.' in line_l and c in (
                     'write', 'writeline', 'read', 'readline', 'writeerror'):
                 return 'CONSOLE_IO', -0.6
-            # Process — genuinely dangerous
             if 'process.start' in line_l or 'processstartinfo' in line_l:
                 return 'PROCESS_EXEC', +0.15
-            # Reflection / dynamic loading
             if any(k in line_l for k in (
                     'assembly.load', 'assembly.loadfrom', 'assembly.loadfile')):
                 return 'DYNAMIC_LOAD', +0.25
@@ -68,7 +58,6 @@ class VulnerabilityMixin:
                     'invoke', 'invokemember', 'getmethod', 'gettype'):
                 return 'DYNAMIC_LOAD', +0.20
             return None, 0.0
-        # -------- Go --------
         if lang == 'go':
             if 'exec.command' in line_l or (c == 'command' and 'exec' in line_l):
                 return 'PROCESS_EXEC', +0.20
@@ -78,7 +67,6 @@ class VulnerabilityMixin:
             if 'os.remove' in line_l or 'os.removeall' in line_l:
                 return 'FILE_IO', -0.2
             return None, 0.0
-        # -------- Rust --------
         if lang == 'rust':
             if 'command::new' in line_l or 'process::command' in line_l:
                 return 'PROCESS_EXEC', +0.20
@@ -86,7 +74,6 @@ class VulnerabilityMixin:
                     or 'fs::remove' in line_l):
                 return 'FILE_IO', -0.4
             return None, 0.0
-        # -------- C / C++ (default) --------
         if c in ('system', 'popen', 'execve', 'execl', 'execv', 'execvp', 'execlp'):
             return 'SHELL_EXEC', +0.10
         if c in ('strcpy', 'strcat', 'gets', 'sprintf', 'vsprintf', 'memcpy',
@@ -106,13 +93,11 @@ class VulnerabilityMixin:
             return 'CONSOLE_IO', -0.30
         return None, 0.0
     def _is_benign_category(self, category: Optional[str]) -> bool:
-        # Se a flag include_suppressed estiver ativa, NENHUMA vulnerabilidade será ignorada
         if getattr(self, 'include_suppressed', False):
             return False
         return category in BENIGN_CALL_CATEGORIES
     def _note_suppression(self, category: str, function_name: str,
                           line_no: int, snippet: str):
-        """Record a suppressed finding for the report."""
         self._suppressed_count += 1
         if len(self._suppressed_log) < 200:
             self._suppressed_log.append({
@@ -134,9 +119,130 @@ class VulnerabilityMixin:
                     if self._is_benign_category(category):
                         self._note_suppression(
                             category, fa.name, i + 1, line)
-    # ==================================================================
-    # Sink semantics
-    # ==================================================================
+    def _scan_interesting_strings(self) -> List[Dict]:
+        findings = []
+        try:
+            raw = self._execute_radare2_command('izzj')
+            strings = json.loads(raw) if raw else []
+        except Exception:
+            strings = []
+        if not isinstance(strings, list):
+            return findings
+        exec_ranges: List[Tuple[int, int]] = []
+        max_vaddr = 0
+        for sec in self._get_sections():
+            if not isinstance(sec, dict):
+                continue
+            v = sec.get('vaddr', 0) or 0
+            sz = sec.get('vsize', 0) or sec.get('size', 0) or 0
+            if not (isinstance(v, int) and isinstance(sz, int)):
+                continue
+            max_vaddr = max(max_vaddr, v + sz)
+            perm = (sec.get('perm', '') or '').lower()
+            if 'x' in perm:
+                exec_ranges.append((v, v + sz))
+        def _in_exec(addr: int) -> bool:
+            for start, end in exec_ranges:
+                if start <= addr < end:
+                    return True
+            return False
+        sig_db = getattr(self, 'signatures', None)
+        behavioral = sig_db.get_behavioral() if sig_db else {}
+        fw = (self.profile or {}).get('framework') or ''
+        if fw in INSTALLER_FRAMEWORKS:
+            behavioral = {k: v for k, v in behavioral.items()
+                          if k not in ('format', 'debug')}
+        for s in strings:
+            if not isinstance(s, dict):
+                continue
+            text = s.get('string', '')
+            if not text or len(text) < 4:
+                continue
+            vaddr = s.get('vaddr')
+            if isinstance(vaddr, int) and max_vaddr and vaddr >= max_vaddr:
+                continue
+            if isinstance(vaddr, int) and _in_exec(vaddr):
+                continue
+            if not self._is_plausible_string(text):
+                continue
+            if '%' in text and len(text) < 8:
+                continue
+            if '%' in text and any(ord(c) > 127 for c in text):
+                continue
+            if re.search(r'(Version|Culture|PublicKeyToken|Assembly)', text):
+                continue
+            if re.search(r'(please|usage:|example|parameter|command.?line|specify)',
+                         text, re.IGNORECASE):
+                continue
+            vaddr_h = hex(vaddr) if isinstance(vaddr, int) else vaddr
+            fam_hits = sig_db.match_artifacts(text) if sig_db else []
+            if fam_hits:
+                refs_names = []
+                try:
+                    raw_refs = self._execute_radare2_command(f'axtj @ {vaddr}')
+                    refs = json.loads(raw_refs) if raw_refs else []
+                    if isinstance(refs, list):
+                        for r in refs[:5]:
+                            nm = (r.get('fcn_name') or r.get('name')
+                                  or r.get('from'))
+                            if nm:
+                                refs_names.append(str(nm))
+                except Exception:
+                    pass
+                for m in fam_hits[:3]:
+                    mitre = m.get('mitre') or ['T1486']
+                    findings.append({
+                        'kind': 'known_malware',
+                        'string': text[:200],
+                        'vaddr': vaddr_h,
+                        'description': f"Known artifact: {m['family']} ({m['artifact']})",
+                        'referenced_by': refs_names,
+                        'malware_family': m['family'],
+                        'artifact': m['artifact'],
+                        'mitre': mitre[0] if isinstance(mitre, list) else mitre,
+                        'confidence': m.get('confidence', 'high'),
+                    })
+                continue
+            for kind, spec in behavioral.items():
+                matched = False
+                for rx in spec.get('regex', []):
+                    if rx.search(text):
+                        matched = True
+                        break
+                if not matched:
+                    continue
+                refs_names = []
+                try:
+                    raw_refs = self._execute_radare2_command(f'axtj @ {vaddr}')
+                    refs = json.loads(raw_refs) if raw_refs else []
+                    if isinstance(refs, list):
+                        for r in refs[:5]:
+                            nm = (r.get('fcn_name') or r.get('name')
+                                  or r.get('from'))
+                            if nm:
+                                refs_names.append(str(nm))
+                except Exception:
+                    pass
+                findings.append({
+                    'kind': kind,
+                    'string': text[:200],
+                    'vaddr': vaddr_h,
+                    'description': spec.get('description', kind),
+                    'referenced_by': refs_names,
+                })
+                break
+        return findings
+    @staticmethod
+    def _is_plausible_string(text: str) -> bool:
+        if not text or len(text) < 4:
+            return False
+        printable = sum(1 for c in text if 32 <= ord(c) < 127)
+        if printable / len(text) < 0.85:
+            return False
+        alnum = sum(1 for c in text if c.isalnum())
+        if alnum / len(text) < 0.25:
+            return False
+        return True
     def _analyze_sink_semantics(self, sink_name, args, code_lines, line_idx, layout, taint_info):
         notes, delta = [], 0.0
         key = sink_name.lower()
@@ -262,9 +368,6 @@ class VulnerabilityMixin:
                 delta += 0.2
                 notes.append("SQL is tainted")
         return delta, notes
-    # ==================================================================
-    # Severity / helpers
-    # ==================================================================
     def _compute_severity(self, vuln_type, confidence, taint_flow):
         base_impact = {
             VulnerabilityType.BUFFER_OVERFLOW: 7.0,
@@ -325,9 +428,6 @@ class VulnerabilityMixin:
     def _has_format_specifiers_in_binary(self) -> bool:
         self._init_strings_cache()
         return bool(self._strings_with_n)
-    # ==================================================================
-    # Memory safety
-    # ==================================================================
     def _detect_memory_safety(self, function_name, code_lines, layout=None):
         if layout is None:
             layout = {}
@@ -638,9 +738,6 @@ class VulnerabilityMixin:
                 base = min(1.0, base + 0.15)
                 notes.append("external input detected near sink")
         return round(base, 2), notes
-    # ==================================================================
-    # Main detection (Onda 4 Fix: pattern_clean & LEGACY_DANGEROUS_CALLS)
-    # ==================================================================
     def _detect_vulnerabilities_in_code(self, function_name, code_lines, ast=None,
                                         layout=None, func_addr=None):
         if layout is None:
@@ -658,8 +755,6 @@ class VulnerabilityMixin:
             for i, line in enumerate(normalized_lines):
                 if not re.search(pattern, line, re.IGNORECASE):
                     continue
-                # --- Bug 4 fix: pattern-match without \b conflict ---
-                # Strip regex word-boundary tokens so (?<![A-Za-z_]) works
                 pattern_clean = re.sub(r'\\[bBAZ]', ' ', pattern)
                 found_sink = None
                 for call_name, args in self._extract_calls_from_line(code_lines[i]):
@@ -668,7 +763,6 @@ class VulnerabilityMixin:
                             pattern_clean, re.IGNORECASE):
                         found_sink = (call_name, args)
                         break
-                # Fallback: the pattern key IS the semantic call name
                 if not found_sink and pname.lower() in LEGACY_DANGEROUS_CALLS:
                     found_sink = (pname, [])
                 if found_sink:
@@ -678,7 +772,6 @@ class VulnerabilityMixin:
                         self._note_suppression(
                             category, function_name, i + 1, code_lines[i])
                         continue
-                # --- End gate ---
                 context = self._get_context_window(code_lines, i)
                 confidence, notes = self._calculate_confidence(pattern, line, context)
                 flow = None
@@ -796,26 +889,6 @@ class VulnerabilityMixin:
                 )
                 v.severity = self._compute_severity(v.type, v.confidence, flow)
                 vulnerabilities.append(v)
-        for pattern in self.security_rules['memory_allocation_patterns']:
-            for i, line in enumerate(code_lines):
-                if pattern in line.lower():
-                    if 'malloc' in line.lower() or 'calloc' in line.lower():
-                        category, _delta = self._classify_call(pattern, line)
-                        if self._is_benign_category(category):
-                            continue
-                        confidence = 0.7 if 'malloc' in line.lower() else 0.6
-                        v = Vulnerability(
-                            type=VulnerabilityType.MEMORY_LEAK,
-                            function_name=function_name, line_number=i + 1,
-                            line_content=line, confidence=confidence,
-                            description=f"Memory allocation usage: {pattern}",
-                            remediation="Verify memory is properly freed",
-                        )
-                        v.severity = self._compute_severity(v.type, v.confidence, None)
-                        vulnerabilities.append(v)
-    # ==================================================================
-    # Per-function analysis
-    # ==================================================================
     def _analyze_function(self, func_info) -> FunctionAnalysis:
         try:
             func_name = func_info.get('name', 'unknown')
@@ -941,110 +1014,4 @@ class VulnerabilityMixin:
                     v.context_notes.append(
                         f"cross-decompiler: '{sink_name}' not confirmed in other decompilers"
                     )
-    # ==================================================================
-    # Interesting strings (Onda 6 Fix: precompute exec ranges)
-    # ==================================================================
-    def _scan_interesting_strings(self) -> List[Dict]:
-        findings = []
-        try:
-            raw = self._execute_radare2_command('izzj')
-            strings = json.loads(raw) if raw else []
-        except Exception:
-            strings = []
-        if not isinstance(strings, list):
-            return findings
-        # Precompute exec ranges once (avoid _get_section_for_addr per string)
-        exec_ranges: List[Tuple[int, int]] = []
-        max_vaddr = 0
-        for sec in self._get_sections():
-            if not isinstance(sec, dict):
-                continue
-            v = sec.get('vaddr', 0) or 0
-            sz = sec.get('vsize', 0) or sec.get('size', 0) or 0
-            if not (isinstance(v, int) and isinstance(sz, int)):
-                continue
-            max_vaddr = max(max_vaddr, v + sz)
-            perm = (sec.get('perm', '') or '').lower()
-            if 'x' in perm:
-                exec_ranges.append((v, v + sz))
-        def _in_exec(addr: int) -> bool:
-            for start, end in exec_ranges:
-                if start <= addr < end:
-                    return True
-            return False
-        patterns = {
-            'shell': (r'(/bin/(sh|bash|dash)|bash -c|sh -c)', 'Shell reference'),
-            'sqlish': (r'\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\s+', 'SQL string'),
-            'creds': (
-                r'(?i)(?<!publickey)(?<!version)(?<!culture)'
-                r'\b(password|passwd|secret|api[_-]?key|token)\s*[=:]',
-                'Possible credential'),
-            'format': (r'%[0-9]*[nsx]', 'Dangerous format specifier'),
-            'paths': (r'(/etc/(passwd|shadow)|/tmp/|\.\./)', 'Sensitive path'),
-            'debug': (r'(?i)(debug\s*mode|debugger\s*detected|remote\s*debug)',
-                      'Debug marker'),
-        }
-        fw = (self.profile or {}).get('framework') or ''
-        if fw in INSTALLER_FRAMEWORKS:
-            patterns.pop('format', None)
-            patterns.pop('debug', None)
-        for s in strings:
-            if not isinstance(s, dict):
-                continue
-            text = s.get('string', '')
-            if not text or len(text) < 4:
-                continue
-            vaddr = s.get('vaddr')
-            # Filter strings inside overlay
-            if isinstance(vaddr, int) and max_vaddr and vaddr >= max_vaddr:
-                continue
-            # Filter strings inside executable sections — they are .text bytes
-            # parsed by izzj as printable runs, not real format strings.
-            if isinstance(vaddr, int) and _in_exec(vaddr):
-                continue
-            if not self._is_plausible_string(text):
-                continue
-            if '%' in text and len(text) < 8:
-                continue
-            # Non-ASCII in format strings = binary junk
-            if '%' in text and any(ord(c) > 127 for c in text):
-                continue
-            if re.search(r'(Version|Culture|PublicKeyToken|Assembly)', text):
-                continue
-            if re.search(r'(please|usage:|example|parameter|command.?line|specify)',
-                         text, re.IGNORECASE):
-                continue
-            for kind, (pat, desc) in patterns.items():
-                if re.search(pat, text):
-                    refs_names = []
-                    try:
-                        raw_refs = self._execute_radare2_command(f'axtj @ {vaddr}')
-                        refs = json.loads(raw_refs) if raw_refs else []
-                        if isinstance(refs, list):
-                            for r in refs[:5]:
-                                nm = (r.get('fcn_name') or r.get('name')
-                                      or r.get('from'))
-                                if nm:
-                                    refs_names.append(str(nm))
-                    except Exception:
-                        pass
-                    findings.append({
-                        'kind': kind,
-                        'string': text[:200],
-                        'vaddr': hex(vaddr) if isinstance(vaddr, int) else vaddr,
-                        'description': desc,
-                        'referenced_by': refs_names,
-                    })
-                    break
-        return findings
-    @staticmethod
-    def _is_plausible_string(text: str) -> bool:
-        if not text or len(text) < 4:
-            return False
-        printable = sum(1 for c in text if 32 <= ord(c) < 127)
-        if printable / len(text) < 0.85:
-            return False
-        alnum = sum(1 for c in text if c.isalnum())
-        if alnum / len(text) < 0.25:
-            return False
         return True
