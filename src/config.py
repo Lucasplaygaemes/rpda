@@ -28,4 +28,3 @@ def _env_int(name: str, default: int) -> int:
         return int(v)
     except ValueError:
         return default
-        return default
