@@ -1,4 +1,4 @@
-"""Vulnerability detection: semantic analysis, classification by language/framework, taint, sinks, and memory usage. """
+"""Vulnerability detection: semantic analysis, classification by language/framework, taint, sinks, and memory usage."""
 import hashlib
 import json
 import math
@@ -231,6 +231,11 @@ class VulnerabilityMixin:
                     'referenced_by': refs_names,
                 })
                 break
+        # Cap to prevent JSON/report inflation on large binaries
+        if len(findings) > 200:
+            logger.info(
+                f"interesting_strings capped at 200 (had {len(findings)})")
+            findings = findings[:200]
         return findings
     @staticmethod
     def _is_plausible_string(text: str) -> bool:
@@ -1015,3 +1020,4 @@ class VulnerabilityMixin:
                         f"cross-decompiler: '{sink_name}' not confirmed in other decompilers"
                     )
         return True
+

@@ -34,12 +34,18 @@ class RadareMixin:
         try:
             try:
                 import r2pipe
-                self.r2 = r2pipe.open(self.binary_path, ['-e', 'bin.relocs.apply=true'])
+                self.r2 = r2pipe.open(
+                    self.binary_path,
+                    ['-2', '-e', 'bin.relocs.apply=true',
+                     '-e', 'scr.color=never',
+                     '-e', 'scr.null=false'])
                 logger.info("Connected to Radare2 via r2pipe")
             except ImportError:
                 logger.warning("r2pipe not installed; using internal r2mini")
                 import r2mini
-                self.r2 = r2mini.open(self.binary_path, ['-e', 'bin.relocs.apply=true'])
+                self.r2 = r2mini.open(
+                    self.binary_path,
+                    ['-2', '-e', 'bin.relocs.apply=true'])
                 logger.info("Connected via r2mini (fallback)")
         except Exception as e:
             logger.error(f"Failed to connect to Radare2: {e}")
@@ -62,6 +68,7 @@ class RadareMixin:
         self._aaaa_done = False
         self._layout_cache = {}
         self._decompiler_calls_cache = {}
+        self._sections_cache = None
     def _ensure_aaaa(self):
         if getattr(self, '_aaaa_done', False):
             return
@@ -435,76 +442,83 @@ class RadareMixin:
         return len(matching), matching
     def _build_call_graph(self) -> Dict[str, Dict[str, Set[str]]]:
         graph = {'forward': defaultdict(set), 'reverse': defaultdict(set)}
-        # Primary: aflj callrefs (no type filter — aflj callrefs are calls)
         try:
             functions = self._get_functions() or []
-            for f in functions:
+        except Exception as e:
+            logger.debug(f"get_functions failed: {e}")
+            return {'forward': {}, 'reverse': {}}
+        n_from_agcj = 0
+        n_from_callrefs = 0
+        n_from_pdf = 0
+        try:
+            raw = self._execute_radare2_command('agCj', timeout=60)
+            if (raw and raw.strip()
+                    and not raw.strip().startswith('ERROR')
+                    and 'Invalid' not in raw[:80]):
+                data = json.loads(raw)
+                edges = data.get('edges', []) if isinstance(data, dict) else []
+                for edge in edges:
+                    if not isinstance(edge, dict):
+                        continue
+                    frm = self._normalize_addr(edge.get('from') or edge.get('src'))
+                    to = self._normalize_addr(edge.get('to') or edge.get('dst'))
+                    if frm and to and frm != to:
+                        graph['forward'][frm].add(to)
+                        graph['reverse'][to].add(frm)
+                        n_from_agcj += 1
+        except Exception as e:
+            logger.debug(f"agCj failed: {e}")
+        if not graph['forward']:
+            for f in functions[:500]:
                 if not isinstance(f, dict):
                     continue
                 src = self._normalize_addr(f.get('addr'))
                 if not src:
                     continue
-                for ref in (f.get('callrefs') or []):
+                callrefs = f.get('callrefs') or []
+                for ref in callrefs:
                     if not isinstance(ref, dict):
                         continue
                     dst = self._normalize_addr(ref.get('addr'))
-                    if not dst or dst == src:
-                        continue
-                    graph['forward'][src].add(dst)
-                    graph['reverse'][dst].add(src)
-        except Exception as e:
-            logger.debug(f"aflj callrefs failed: {e}")
-        # Fallback 1: per-function axtj (slower but works on any r2 version)
+                    if dst and dst != src:
+                        graph['forward'][src].add(dst)
+                        graph['reverse'][dst].add(src)
+                        n_from_callrefs += 1
         if not graph['forward']:
-            try:
-                functions = self._get_functions() or []
-                for f in functions[:500]:
-                    if not isinstance(f, dict):
-                        continue
-                    src = self._normalize_addr(f.get('addr'))
-                    if not src:
-                        continue
-                    raw = self._execute_radare2_command(f'axtj @ {src}', timeout=10)
+            for f in functions[:200]:
+                if not isinstance(f, dict):
+                    continue
+                src = self._normalize_addr(f.get('addr'))
+                if not src:
+                    continue
+                try:
+                    raw = self._execute_radare2_command(
+                        f'pdfj @ {src}', timeout=15)
                     if not raw:
                         continue
-                    try:
-                        refs = json.loads(raw)
-                    except Exception:
-                        continue
-                    if not isinstance(refs, list):
-                        continue
-                    for r in refs:
-                        if not isinstance(r, dict):
-                            continue
-                        if r.get('type') != 'CALL':
-                            continue
-                        dst = self._normalize_addr(r.get('to') or r.get('addr'))
-                        if dst and dst != src:
-                            graph['forward'][src].add(dst)
-                            graph['reverse'][dst].add(src)
-            except Exception as e:
-                logger.debug(f"axtj fallback failed: {e}")
-        # Fallback 2: agCj (some r2 versions)
-        if not graph['forward']:
-            try:
-                raw = self._execute_radare2_command('agCj')
-                if (raw and raw.strip()
-                        and not raw.strip().startswith('ERROR')
-                        and 'Invalid' not in raw[:100]):
                     data = json.loads(raw)
-                    edges = data.get('edges', []) if isinstance(data, dict) else []
-                    for edge in edges:
-                        frm = edge.get('from') or edge.get('src')
-                        to = edge.get('to') or edge.get('dst')
-                        if frm is None or to is None:
-                            continue
-                        frm_s = self._normalize_addr(frm)
-                        to_s = self._normalize_addr(to)
-                        if frm_s and to_s:
-                            graph['forward'][frm_s].add(to_s)
-                            graph['reverse'][to_s].add(frm_s)
-            except Exception as e:
-                logger.debug(f"agCj fallback failed: {e}")
+                except Exception:
+                    continue
+                ops = data.get('ops', []) if isinstance(data, dict) else []
+                for op in ops:
+                    if not isinstance(op, dict):
+                        continue
+                    op_type = (op.get('type') or '').lower()
+                    if op_type not in ('call', 'ucall', 'rcall', 'icall'):
+                        continue
+                    jump = op.get('jump')
+                    if not jump:
+                        continue
+                    dst = self._normalize_addr(jump)
+                    if dst and dst != src:
+                        graph['forward'][src].add(dst)
+                        graph['reverse'][dst].add(src)
+                        n_from_pdf += 1
+        n_edges = sum(len(v) for v in graph['forward'].values())
+        logger.info(
+            f"Call graph: {n_edges} edges "
+            f"(agCj={n_from_agcj}, callrefs={n_from_callrefs}, pdfj={n_from_pdf})"
+        )
         return {'forward': dict(graph['forward']),
                 'reverse': dict(graph['reverse'])}
     def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
@@ -522,7 +536,6 @@ class RadareMixin:
         for fname, faddr in by_name.items():
             if entry_re.match(fname):
                 entries.add(faddr)
-        # Entry points via iej (iAj is invalid in modern r2)
         try:
             raw = self._execute_radare2_command('iej')
             if raw:
@@ -567,11 +580,15 @@ class RadareMixin:
                     queue.append(nxt)
         return reachable
     def _get_sections(self) -> List[Dict]:
+        if getattr(self, '_sections_cache', None) is not None:
+            return self._sections_cache
         try:
             raw = self._execute_radare2_command('iSj')
             data = json.loads(raw) if raw else []
-            return data if isinstance(data, list) else []
+            self._sections_cache = data if isinstance(data, list) else []
+            return self._sections_cache
         except Exception:
+            self._sections_cache = []
             return []
     def _get_entrypoint(self) -> Optional[int]:
         try:
@@ -748,4 +765,4 @@ class RadareMixin:
             p = c / total
             ent -= p * math.log2(p)
         return ent
-        return ent
+

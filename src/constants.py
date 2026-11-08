@@ -36,7 +36,7 @@ SINK_SEMANTICS: Dict[str, Dict] = {
 }
 DANGEROUS_CALLS_GENERIC = [
     'system', 'exec', 'execve', 'execl', 'execv', 'execvp', 'fork',
-    'popen', 'shell',
+    'popen', 'shell', 'strcpy', 'strcat', 'sprintf', 'vsprintf', 'gets', 'scanf', 'memcpy'
 ]
 DANGEROUS_CALLS_BY_LANG = {
     'c': [
@@ -106,8 +106,24 @@ CRYPTO_HEX_PATTERNS = [
     ('SHA256 IV-h1 (LE)',       '85ae67bb'),
     ('SHA256 IV-h2 (LE)',       '72f36e3c'),
     ('SHA256 IV-h3 (LE)',       '3af54fa5'),
+    ('SHA256 Alt IV-h0 (LE)',   '5be0cd19'),
+    ('SHA256 Alt IV-h1 (LE)',   '1f83d9ab'),
+    ('SHA256 Alt IV-h2 (LE)',   '9b05688c'),
+    ('SHA256 Alt IV-h3 (LE)',   '510e527f'),
     ('CRC32 polynomial',        'edb88320'),
+    # RSA public exponent (65537) — presente em QUALQUER binário que linka
+    # RSA. NÃO é sinal de implementação de crypto. Vai ser skipado.
+    ('RSA Public Exponent',     '010001'),
+    ('RSA Public Exponent (LE)', '010000'),
 ]
+# SHA256 IVs — agrupar como 1 algo só se TODAS as 4 variantes (original ou alt)
+# estiverem presentes. Isoladas não contam.
+SHA256_IV_LABELS = frozenset({
+    'SHA256 IV-h0 (LE)', 'SHA256 IV-h1 (LE)',
+    'SHA256 IV-h2 (LE)', 'SHA256 IV-h3 (LE)',
+    'SHA256 Alt IV-h0 (LE)', 'SHA256 Alt IV-h1 (LE)',
+    'SHA256 Alt IV-h2 (LE)', 'SHA256 Alt IV-h3 (LE)',
+})
 CRYPTO_STRING_PATTERNS = [
     ('ChaCha20',      'expand 32-byte k'),
     ('Salsa20',       'expand 32-byte'),
@@ -263,7 +279,8 @@ DEFAULT_PLAYBOOKS: Dict = {
                 {'category': 'overlay_benign', 'weight': 0.15},
                 {'category': 'file_io', 'weight': 0.05},
             ],
-            'when_absent': ['persistence', 'injection', 'shellcode'],
+            'when_absent': ['persistence', 'injection', 'shellcode',
+                            'profile_installer'],
             'confidence_range': [0.75, 0.95],
         },
         {

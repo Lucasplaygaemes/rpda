@@ -1,7 +1,6 @@
 from dataclasses import asdict, dataclass, field, is_dataclass
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
-
 class VulnerabilityType(Enum):
     BUFFER_OVERFLOW = "Buffer Overflow"
     FORMAT_STRING = "Format String Vulnerability"
@@ -87,6 +86,7 @@ class ThreatReport:
     playbook_matches: List[Dict] = field(default_factory=list)
     mitre_techniques: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    evidence_support: int = 0
     suspicious_strings: List[Dict] = field(default_factory=list)
 def _normalize_to_dict(obj):
     if obj is None or isinstance(obj, (str, int, float, bool)):
@@ -100,3 +100,4 @@ def _normalize_to_dict(obj):
     if isinstance(obj, (list, tuple, set)):
         return [_normalize_to_dict(x) for x in obj]
     return str(obj)
+

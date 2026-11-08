@@ -236,4 +236,3 @@ class ReverseEngineerAnalyzer(
         except Exception as e:
             logger.error(f"Analysis error: {e}")
             return {'error': str(e)}
-

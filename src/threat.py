@@ -51,8 +51,16 @@ class ThreatMixin:
         return True
     def _scan_shellcode(self) -> List[Dict]:
         is_dotnet = getattr(self, 'profile', {}).get('language') == 'dotnet'
+        is_installer = (
+            (getattr(self, 'profile', {}).get('framework') 
+             in INSTALLER_FRAMEWORKS)
+        )
         findings: List[Dict] = []
         seen_addrs: Set[int] = set()
+        # NSIS/Inno stubs contain call $+5, syscall, fnstenv in their
+        # decompressor — those are not shellcode.
+        if is_installer:
+            return findings
         for hexpat, desc in SHELLCODE_BYTE_PATTERNS:
             if is_dotnet and hexpat.lower() in DOTNET_NOISE_PATTERNS:
                 continue
@@ -164,17 +172,35 @@ class ThreatMixin:
     def _detect_crypto_constants(self) -> List[Dict]:
         found: List[Dict] = []
         seen = set()
+        sha256_hits = 0
+        sha256_first_addr = None
         for label, hexpat in CRYPTO_HEX_PATTERNS:
             addrs = self._search_hex_pattern(hexpat, max_hits=1)
-            if addrs:
-                algo = label.split()[0]
-                if algo not in seen:
-                    seen.add(algo)
-                found.append({
-                    'algo': label,
-                    'addr': hex(addrs[0]),
-                    'pattern': hexpat,
-                })
+            if not addrs:
+                continue
+            if 'RSA Public Exponent' in label:
+                continue
+            if 'SHA256' in label and 'IV' in label:
+                sha256_hits += 1
+                if sha256_first_addr is None:
+                    sha256_first_addr = hex(addrs[0])
+                continue
+            algo = label.split()[0]
+            if algo in seen:
+                continue
+            seen.add(algo)
+            found.append({
+                'algo': label,
+                'addr': hex(addrs[0]),
+                'pattern': hexpat,
+            })
+        if sha256_hits >= 4 and 'SHA256' not in seen:
+            seen.add('SHA256')
+            found.append({
+                'algo': 'SHA256 (full implementation)',
+                'addr': sha256_first_addr or '?',
+                'pattern': '4 IVs',
+            })
         try:
             raw = self._execute_radare2_command('izzj')
             strings = json.loads(raw) if raw else []
@@ -183,17 +209,16 @@ class ThreatMixin:
         for s in strings:
             if not isinstance(s, dict):
                 continue
-            text = s.get('string', '')
+            text = s.get('string', '') or ''
             for algo, needle in CRYPTO_STRING_PATTERNS:
-                if needle in text:
-                    if algo not in seen:
-                        seen.add(algo)
-                        vaddr = s.get('vaddr')
-                        found.append({
-                            'algo': algo,
-                            'addr': hex(vaddr) if isinstance(vaddr, int) else str(vaddr or '?'),
-                            'pattern': needle[:30],
-                        })
+                if needle in text and algo not in seen:
+                    seen.add(algo)
+                    vaddr = s.get('vaddr')
+                    found.append({
+                        'algo': algo,
+                        'addr': hex(vaddr) if isinstance(vaddr, int) else str(vaddr or '?'),
+                        'pattern': needle[:30],
+                    })
         return found
     @staticmethod
     def _is_plausible_ip(ip: str) -> bool:
@@ -415,31 +440,32 @@ class ThreatMixin:
             overlay = file_size - last_end
             if overlay <= 64:
                 return 0, 'none'
-            fw = (self.profile or {}).get('framework') or ''
-            if fw in INSTALLER_FRAMEWORKS:
-                return overlay, fw
             try:
                 with open(self.binary_path, 'rb') as f:
                     f.seek(-overlay, 2)
                     head = f.read(512)
             except Exception:
-                return overlay, 'unknown'
-            if not head:
-                return overlay, 'unknown'
-            if len(head) >= 8 and head[4:6] == b'\x00\x02' and head[6:8] == b'\x02\x00':
-                return overlay, 'authenticode'
-            if head[:2] == b'MZ' or head[:4] == b'\x7fELF':
-                return overlay, 'executable'
-            if b'\xef\xbe\xad\xde' in head[:256]:
-                return overlay, 'nsis'
-            if b'Inno Setup' in head:
-                return overlay, 'inno_setup'
-            if b'Nullsoft' in head or b'NSIS' in head:
-                return overlay, 'nsis'
-            if head[:2] == b'PK':
-                return overlay, 'zip'
-            if b'BSJB' in head:
-                return overlay, 'manifest'
+                head = b''
+            if head:
+                if (len(head) >= 8
+                        and head[4:6] == b'\x00\x02'
+                        and head[6:8] == b'\x02\x00'):
+                    return overlay, 'authenticode'
+                if head[:2] == b'MZ' or head[:4] == b'\x7fELF':
+                    return overlay, 'executable'
+                if b'\xef\xbe\xad\xde' in head[:256]:
+                    return overlay, 'nsis'
+                if b'Inno Setup' in head:
+                    return overlay, 'inno_setup'
+                if b'Nullsoft' in head or b'NSIS' in head:
+                    return overlay, 'nsis'
+                if head[:2] == b'PK':
+                    return overlay, 'zip'
+                if b'BSJB' in head:
+                    return overlay, 'manifest'
+            fw = (self.profile or {}).get('framework') or ''
+            if fw in INSTALLER_FRAMEWORKS:
+                return overlay, fw
             return overlay, 'unknown'
         except Exception:
             return 0, 'none'
@@ -461,10 +487,15 @@ class ThreatMixin:
                                   'section': name, 'perm': perm})
         return anomalies
     def _check_api_referenced_by(self, api_name: str) -> Dict:
+        if api_name in getattr(self, '_api_ref_cache', {}):
+            return self._api_ref_cache[api_name]
         result = {'imported': False, 'called_in': [], 'reachable_calls': []}
         try:
             raw = self._execute_radare2_command(f'is~{api_name}')
             if not raw:
+                if not hasattr(self, '_api_ref_cache'):
+                    self._api_ref_cache = {}
+                self._api_ref_cache[api_name] = result
                 return result
             result['imported'] = True
             api_addrs: List[str] = []
@@ -509,6 +540,9 @@ class ThreatMixin:
                         result['reachable_calls'].append(info)
         except Exception:
             pass
+        if not hasattr(self, '_api_ref_cache'):
+            self._api_ref_cache = {}
+        self._api_ref_cache[api_name] = result
         return result
     def _find_string_matches(self, strings_data: List[Dict],
                              pattern: str) -> List[Dict]:
@@ -641,23 +675,23 @@ class ThreatMixin:
             })
         overlay_size, overlay_kind = self._detect_overlay()
         anomalies = self._detect_anomalous_sections()
-        
+        fw = (self.profile or {}).get('framework') or ''
+        is_installer = fw in INSTALLER_FRAMEWORKS
         score = 0.0
         reasons: List[str] = []
         mitre = set()
         if packing.get('is_packed'):
-            score += 30
-            reasons.append(f"packed: {packing.get('packer_name', 'unknown')}")
-        if packing.get('entrypoint_anomaly'):
+            if is_installer:
+                reasons.append(
+                    f"packed installer stub: {packing.get('packer_name', 'unknown')} (expected)")
+            else:
+                score += 30
+                reasons.append(f"packed: {packing.get('packer_name', 'unknown')}")
+        if packing.get('entrypoint_anomaly') and not is_installer:
             score += 20
             reasons.append("entry point in anomalous section")
-        
-        fw = (self.profile or {}).get('framework') or ''
         if crypto:
-            if fw in INSTALLER_FRAMEWORKS:
-                crypto_pts = 0
-            else:
-                crypto_pts = min(10, len(crypto) * 5)
+            crypto_pts = 0 if is_installer else min(10, len(crypto) * 5)
             if crypto_pts > 0:
                 score += crypto_pts
                 reasons.append(f"crypto: {', '.join(c['algo'] for c in crypto)}")
@@ -666,7 +700,9 @@ class ThreatMixin:
         n_domains = len(iocs.get('domains', []))
         n_network = n_urls + n_ips + n_domains
         if n_network > 0:
-            if self.profile.get('language') == 'dotnet':
+            if is_installer:
+                ioc_pts = min(5, n_network)
+            elif self.profile.get('language') == 'dotnet':
                 ioc_pts = min(15, n_network * 2)
             else:
                 ioc_pts = min(25, n_network * 3)
@@ -675,8 +711,6 @@ class ThreatMixin:
         if iocs.get('mutexes'):
             score += 5
             reasons.append(f"mutexes: {len(iocs['mutexes'])}")
-        
-        # Behavioral string weights (from signatures DB if available)
         suspicious_strings = analysis_results.get('interesting_strings', []) or []
         known_hits = [s for s in suspicious_strings if s.get('kind') == 'known_malware']
         if known_hits:
@@ -710,7 +744,8 @@ class ThreatMixin:
                 string_score += weight
                 string_reasons.add(label)
         if string_score > 0:
-            score += min(string_score, 40)
+            cap = 5 if is_installer else 40
+            score += min(string_score, cap)
             reasons.append(f"suspicious strings: {', '.join(sorted(string_reasons))}")
         def _weight(items):
             w = 0
@@ -737,6 +772,8 @@ class ThreatMixin:
                     mitre.add(p['mitre'])
         if anti_debug:
             w, n = _weight(anti_debug)
+            if is_installer and n <= 2:
+                w, n = 0, 0
             if n > 0:
                 score += min(30, w)
                 reasons.append(
@@ -774,20 +811,38 @@ class ThreatMixin:
             score += 3
         if net_present:
             score += 5
-            if n_urls + n_ips + n_domains > 0:
+            if n_network > 0:
                 score += 5
-        if crypto and fw not in INSTALLER_FRAMEWORKS and (n_urls > 0 or n_ips > 0):
+        if crypto and not is_installer and (n_urls > 0 or n_ips > 0):
             score += 15
             reasons.append("crypto + network: possible C2")
+        re_ctx = analysis_results.get('re_context') or {}
+        resources = re_ctx.get('resources') or []
+        exec_resources = [r for r in resources
+                          if r.get('magic') in ('PE_EXECUTABLE', 'ELF_EXECUTABLE')]
+        if exec_resources:
+            if is_installer:
+                reasons.append(
+                    f"embedded executable in resources ({len(exec_resources)}) — "
+                    f"installer payload (benign)")
+            else:
+                score += 30
+                reasons.append(
+                    f"embedded executable in resources: {len(exec_resources)}")
+                mitre.add('T1027')
         if overlay_size > 0 and overlay_kind == 'executable':
             score += 20
             reasons.append(f"overlay: {overlay_size} bytes with embedded executable")
-        elif overlay_size > 0 and overlay_kind == 'unknown':
+        elif overlay_size > 0 and overlay_kind == 'unknown' and not is_installer:
             score += 5
             reasons.append(f"overlay: {overlay_size} bytes (unknown content)")
         if anomalies:
-            score += min(15, len(anomalies) * 5)
-            reasons.append(f"anomalous sections: {len(anomalies)}")
+            if is_installer:
+                reasons.append(
+                    f"anomalous sections: {len(anomalies)} (installer stub, expected)")
+            else:
+                score += min(15, len(anomalies) * 5)
+                reasons.append(f"anomalous sections: {len(anomalies)}")
         if overlay_kind == 'authenticode' and score > 0:
             has_malicious = bool(
                 persistence
@@ -822,6 +877,44 @@ class ThreatMixin:
         if (packing.get('is_packed') and score < 41
                 and not (persistence or injection or anti_debug or shellcode)):
             verdict = 'PACKED_PROGRAM'
+        # ---- evidence_support (independent hard-evidence categories) ----
+        evidence_support = 0
+        # Known malware artifacts — each unique artifact counts (cap 3)
+        if known_hits:
+            evidence_support += min(len(known_hits), 3)
+        # Behavioral indicators
+        if any(p.get('confidence') in ('high', 'medium') for p in persistence):
+            evidence_support += 1
+        if any(i.get('confidence') in ('high', 'medium') for i in injection):
+            evidence_support += 1
+        if any(s.get('confidence') == 'high' for s in shellcode):
+            evidence_support += 1
+        if overlay_kind == 'executable':
+            evidence_support += 1
+        if exec_resources and not is_installer:
+            evidence_support += 1
+        if n_network >= 3:
+            evidence_support += 1
+        # Behavioral strings — antirecovery/lateral/cmdline are strong signals
+        behavior_kinds = {s.get('kind') for s in suspicious_strings}
+        if 'antirecovery' in behavior_kinds:
+            evidence_support += 1
+        if 'lateral' in behavior_kinds:
+            evidence_support += 1
+        if 'cmdline' in behavior_kinds:
+            evidence_support += 1
+        # Structural anomalies (dropper indicators)
+        tc = (analysis_results.get('re_context') or {}).get('toolchain') or {}
+        if tc.get('truncated'):
+            evidence_support += 1
+        res_all = (analysis_results.get('re_context') or {}).get('resources') or []
+        large_unknown_res = [
+            r for r in res_all
+            if r.get('size', 0) > 1024 * 1024
+            and r.get('magic') in ('unknown', 'empty')
+        ]
+        if large_unknown_res:
+            evidence_support += 1
         report = ThreatReport(
             verdict=verdict,
             score=round(score, 1),
@@ -841,6 +934,7 @@ class ThreatMixin:
             playbook_matches=[],
             mitre_techniques=sorted(mitre),
             notes=[],
+            evidence_support=evidence_support,
             suspicious_strings=suspicious_strings[:50],
         )
         if getattr(self, 'enable_playbooks', True):

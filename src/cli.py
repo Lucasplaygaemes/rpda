@@ -157,35 +157,31 @@ def main():
         except Exception as e:
             print(f"Error opening DB: {e}")
             sys.exit(1)
-            
+
     if args.history:
         rows = store.history(args.history_limit)
         if not rows:
             print(f"No saved analyses in {store.db_path}")
-            print()
-            print("Analysis now saves by default. If you used --no-save before:")
-            print(f"  python rpda.py <binary>")
-            print()
-            print("Check the path is correct with: --db-dir <dir>")
             sys.exit(0)
         print(f"History — {len(rows)} entr{'y' if len(rows)==1 else 'ies'} "
               f"(DB: {store.db_path})")
         print()
-        print(f"{'SHA256':<64}  {'VERDICT':<14}  {'SCORE':>6}  "
-              f"{'FAMILY':<22}  ANALYZED")
-        print("-" * 140)
+        print(f"{'SHA256':<64}  {'VERDICT':<16}  {'SCORE':>6}  "
+              f"{'EVID':>4}  {'FAMILY':<26}  ANALYZED")
+        print("-" * 160)
         for rw in rows:
             print(
                 f"{rw['sha256']:<64}  "
-                f"{(rw['verdict'] or '?'):<14}  "
+                f"{(rw['verdict'] or '?'):<16}  "
                 f"{(rw['score'] or 0):>6.1f}  "
-                f"{(rw['family'] or '-'):<22}  "
+                f"{(rw.get('evidence_support') or 0):>4d}  "
+                f"{(rw['family'] or '-'):<26}  "
                 f"{(rw['analyzed_at'] or '?')}"
             )
         print()
         print(f"Tip: python rpda.py --show <sha256>")
         sys.exit(0)
-        
+
     if args.show:
         report = store.load(args.show)
         if not report:

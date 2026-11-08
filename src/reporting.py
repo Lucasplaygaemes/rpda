@@ -660,12 +660,19 @@ int main(int argc, char **argv) {{
             r.append(f"  Subsystem    : {tc.get('subsystem', '?')}")
             r.append(f"  Is DLL       : {tc.get('is_dll', False)}")
             r.append(f"  Compiled at  : {tc.get('compiled_at', 'unknown')}")
+            if tc.get('compiled_at_note'):
+                r.append(f"  Note         : {tc['compiled_at_note']}")
+            if tc.get('truncated'):
+                r.append(f"  ⚠ TRUNCATED : sections claim "
+                         f"{tc.get('truncated_bytes', 0):,} bytes more "
+                         f"than file contains")
             if tc.get('rich_present'):
                 r.append(f"  Rich header  : present (xor key {tc.get('rich_xor_key', '?')})")
             if tc.get('pdb_path'):
                 r.append(f"  PDB path     : {tc['pdb_path']}")
             r.append(f"  Imports/Exports : {tc.get('imports_count', 0)} / {tc.get('exports_count', 0)}")
             r.append("")
+
         # ---- ENTRY POINTS ----
         eps = re_ctx.get('entrypoints') or []
         if eps:
@@ -706,9 +713,11 @@ int main(int argc, char **argv) {{
                 r.append(f"  SSDEEP    : {hashes['ssdeep']}")
             if hashes.get('section_hashes'):
                 r.append("  Sections  :")
-                for sh in hashes['section_hashes'][:10]:
+                for sh in hashes['section_hashes'][:15]:
                     md5 = sh.get('md5') or '—'
-                    r.append(f"    {sh.get('name', '?'):10s}  size={sh.get('size', 0):>8d}  md5={md5}")
+                    marker = ' ⚠' if sh.get('truncated') else ''
+                    r.append(f"    {sh.get('name', '?'):10s}  "
+                             f"size={sh.get('size', 0):>8d}  md5={md5}{marker}")
             r.append("")
         r.append("EXECUTIVE SUMMARY:")
         if threat:
