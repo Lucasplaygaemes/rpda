@@ -1,4 +1,4 @@
-# RPDA — Reverse Programs Binary Analysis
+# RPDA — Reverse Programs Deep Analysis
 
 **Static analysis, threat classification, and security auditing for binaries — powered by Radare2, with optional local-LLM verification.**
 RPDA is a beginner-friendly, AI-assisted tool for reverse engineering and malware triage. Point it at a binary; get back a navigable map of suspicious functions, behavioral families, decrypted strings, IOCs, and ready-to-use YARA rules — in a few minutes. Meant to be used **before** IDA/Ghidra/radare2, so you know where to point the heavy tools.
