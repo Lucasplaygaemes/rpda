@@ -522,63 +522,115 @@ class RadareMixin:
         return {'forward': dict(graph['forward']),
                 'reverse': dict(graph['reverse'])}
     def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
-        entries = set()
-        by_name: Dict[str, str] = {}
-        for f in functions:
-            n = f.get('name')
-            a = self._normalize_addr(f.get('addr'))
-            if n and a:
-                by_name[n] = a
-        entry_re = re.compile(
-            r'^(?:sym\.|dbg\.|imp\.|fcn\.|reloc\.)?'
-            r'(main|_start|start|WinMain|wmain|entry0?|entry|init)$',
-            re.IGNORECASE)
-        for fname, faddr in by_name.items():
-            if entry_re.match(fname):
-                entries.add(faddr)
-        try:
-            raw = self._execute_radare2_command('iej')
-            if raw:
-                entries_json = json.loads(raw)
-                if isinstance(entries_json, list):
-                    for e in entries_json:
-                        if isinstance(e, dict):
-                            v = e.get('vaddr') or e.get('paddr')
-                            norm = self._normalize_addr(v)
-                            if norm:
-                                entries.add(norm)
-        except Exception:
-            pass
-        try:
-            raw = self._execute_radare2_command('iEj')
-            if raw:
-                exps = json.loads(raw)
-                if isinstance(exps, list):
-                    for e in exps:
-                        if isinstance(e, dict):
-                            v = e.get('vaddr') or e.get('addr')
-                            norm = self._normalize_addr(v)
-                            if norm:
-                                entries.add(norm)
-        except Exception:
-            pass
-        edges_count = sum(len(v) for v in self._call_graph['forward'].values())
-        n_funcs = len([f for f in functions if f.get('addr')])
-        if not entries:
-            return {self._normalize_addr(f.get('addr')) for f in functions
-                    if f.get('addr')}
-        if edges_count == 0 and n_funcs > 5:
-            return {self._normalize_addr(f.get('addr')) for f in functions
-                    if f.get('addr')}
-        reachable = set(entries)
-        queue = deque(entries)
+            entries = set()
+            pe_entry_addr: Optional[str] = None
+            by_name: Dict[str, str] = {}
+            for f in functions:
+                n = f.get('name')
+                a = self._normalize_addr(f.get('addr'))
+                if n and a:
+                    by_name[n] = a
+            entry_re = re.compile(
+                r'^(?:sym\.|dbg\.|imp\.|fcn\.|reloc\.)?'
+                r'(main|_start|start|WinMain|wmain|entry0?|entry|init)$',
+                re.IGNORECASE)
+            for fname, faddr in by_name.items():
+                if entry_re.match(fname):
+                    entries.add(faddr)
+            # Entry points via iej — first one is the real PE entry
+            try:
+                raw = self._execute_radare2_command('iej')
+                if raw:
+                    entries_json = json.loads(raw)
+                    if isinstance(entries_json, list):
+                        for e in entries_json:
+                            if isinstance(e, dict):
+                                v = e.get('vaddr') or e.get('paddr')
+                                norm = self._normalize_addr(v)
+                                if norm:
+                                    entries.add(norm)
+                                    if pe_entry_addr is None:
+                                        pe_entry_addr = norm
+            except Exception:
+                pass
+            try:
+                raw = self._execute_radare2_command('iEj')
+                if raw:
+                    exps = json.loads(raw)
+                    if isinstance(exps, list):
+                        for e in exps:
+                            if isinstance(e, dict):
+                                v = e.get('vaddr') or e.get('addr')
+                                norm = self._normalize_addr(v)
+                                if norm:
+                                    entries.add(norm)
+            except Exception:
+                pass
+            # Store PE entry (may be None for exotic binaries)
+            if pe_entry_addr:
+                self._pe_entry_addr = pe_entry_addr
+            edges_count = sum(len(v) for v in self._call_graph['forward'].values())
+            n_funcs = len([f for f in functions if f.get('addr')])
+            if not entries:
+                logger.warning("No entry point recognized; assuming all reachable")
+                self._entry_nodes = set()
+                return {self._normalize_addr(f.get('addr')) for f in functions
+                        if f.get('addr')}
+            if edges_count == 0 and n_funcs > 5:
+                logger.warning(
+                    f"Empty call graph ({n_funcs} functions, 0 edges); "
+                    f"assuming all reachable")
+                self._entry_nodes = set()
+                return {self._normalize_addr(f.get('addr')) for f in functions
+                        if f.get('addr')}
+            reachable = set(entries)
+            queue = deque(entries)
+            while queue:
+                cur = queue.popleft()
+                for nxt in self._call_graph['forward'].get(cur, set()):
+                    if nxt not in reachable:
+                        reachable.add(nxt)
+                        queue.append(nxt)
+            self._entry_nodes = entries
+            return reachable
+    def _compute_paths_to_entry(self, max_depth: int = 15
+                                ) -> Dict[str, Tuple[int, List[str]]]:
+        """BFS from the PE entry point -> (distance, shortest_path) per function.
+        Only the PE entry (from iej) is a root. Exports, TLS callbacks, and
+        CRT mains are ordinary nodes — otherwise PlayGame/WinMain would show
+        up as '0 hops'.
+        """
+        if not self._call_graph:
+            return {}
+        pe_entry = getattr(self, '_pe_entry_addr', None)
+        if pe_entry:
+            roots = {pe_entry}
+        else:
+            # Fallback: roots = nodes with no incoming edges (natural entries)
+            reverse = self._call_graph.get('reverse', {})
+            all_nodes = set(self._call_graph.get('forward', {}).keys())
+            for target in reverse:
+                all_nodes.add(target)
+            roots = {n for n in all_nodes if not reverse.get(n)}
+            if not roots:
+                return {}
+        forward = self._call_graph.get('forward', {})
+        result: Dict[str, Tuple[int, List[str]]] = {}
+        queue: deque = deque()
+        for root in roots:
+            result[root] = (0, [root])
+            queue.append((root, 0, [root]))
         while queue:
-            cur = queue.popleft()
-            for nxt in self._call_graph['forward'].get(cur, set()):
-                if nxt not in reachable:
-                    reachable.add(nxt)
-                    queue.append(nxt)
-        return reachable
+            addr, depth, path_list = queue.popleft()
+            if depth >= max_depth:
+                continue
+            for nxt in forward.get(addr, set()):
+                if nxt in result:
+                    continue
+                new_path = path_list + [nxt]
+                result[nxt] = (depth + 1, new_path)
+                queue.append((nxt, depth + 1, new_path))
+        return result
     def _get_sections(self) -> List[Dict]:
         if getattr(self, '_sections_cache', None) is not None:
             return self._sections_cache

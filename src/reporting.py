@@ -26,6 +26,34 @@ class ReportMixin:
         key = (vd.get('function_name') or '') + '|' + \
               (str(vd.get('type') or '')) + '|' + snippet
         return hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]
+
+    @staticmethod
+    def _path_status_suffix(finding: Dict, analysis_results: Dict) -> Optional[str]:
+        """Return explanatory suffix when path_to_entry is missing.
+        Distinguishes:
+          - export referenced by host (dynamically invoked)
+          - not reachable from PE entry
+          - None if path_to_entry exists (no suffix needed)
+        """
+        if finding.get('path_to_entry'):
+            return None
+        refs = finding.get('referenced_by') or []
+        if not refs:
+            return None
+        re_ctx = analysis_results.get('re_context') or {}
+        export_names = {
+            ep.get('name') for ep in (re_ctx.get('entrypoints') or [])
+            if ep.get('kind') == 'export'
+        }
+        if not export_names:
+            return '(not reachable from PE entry)'
+        for ref in refs:
+            short = ref.split('.')[-1] if ref else ''
+            if (short in export_names or ref in export_names
+                    or any(exp and exp in ref for exp in export_names)):
+                return '(export - dynamically invoked by host)'
+        return '(not reachable from PE entry)'
+
     def _run_subdir(self, binary_name: str, sha256: Optional[str]) -> Path:
         """Return versioned subfolder for this binary: <name>_<sha12>."""
         safe = re.sub(r'[^A-Za-z0-9_.-]', '_', binary_name or 'binary')
@@ -409,7 +437,7 @@ int main(int argc, char **argv) {{
         return '\n'.join(rule_lines) + '\n'
     def generate_resume_file(self, analysis_results: Dict,
                              filename: str = "resume.txt",
-                             path: Optional[Path] = None) -> str:
+                             path: Optional[Any] = None) -> str:
         min_conf = self.resume_min_confidence
         max_findings = self.resume_max_findings
         max_code = self.resume_max_code_lines
@@ -511,6 +539,28 @@ int main(int argc, char **argv) {{
                         f"({s.get('section', '?')}, entropy {s.get('entropy', 0)}, "
                         f"{s.get('confidence', '?')})")
             lines.append("")
+        # ---- Functions by interest ----
+        try:
+            from .ranking import compute_interest_scores
+            ranked = compute_interest_scores(analysis_results, self)
+        except Exception as e:
+            logger.debug(f"ranking failed: {e}")
+            ranked = []
+        if ranked:
+            lines.append("=" * 80)
+            lines.append("START HERE — FUNCTIONS BY INTEREST")
+            lines.append("-" * 80)
+            lines.append("  (malware artifacts > behavioral strings > suspicious")
+            lines.append("   APIs > entry proximity > complexity)")
+            lines.append("")
+            for i, item in enumerate(ranked[:10], 1):
+                lines.append(
+                    f"  {i:2d}. [{item['score']:5.1f}]  "
+                    f"{item['function']}  @ {item['address']}")
+                for reason in item['reasons'][:3]:
+                    lines.append(f"       - {reason}")
+            lines.append("")
+
         suppressed_groups = self._group_suppressed()
         if suppressed_groups:
             lines.append("=" * 80)
@@ -543,6 +593,24 @@ int main(int argc, char **argv) {{
             for s in strings[:15]:
                 lines.append(f"  [{s['kind']:8s}] {s['vaddr']}  {s['description']}")
                 lines.append(f"            text: {s['string'][:100]}")
+                if s.get('referenced_by'):
+                    lines.append(f"            refs: {', '.join(s['referenced_by'])}")
+                path_info = s.get('path_to_entry')
+                if path_info:
+                    dist = path_info.get('distance', 0)
+                    path_list = path_info.get('path') or []
+                    if 0 < len(path_list) <= 5:
+                        path_str = ' -> '.join(path_list)
+                    elif len(path_list) > 5:
+                        path_str = ' -> '.join(path_list[:3]) + ' -> ... -> ' + path_list[-1]
+                    else:
+                        path_str = '?'
+                    lines.append(
+                        f"            path: {path_str} ({dist} hops from entry)")
+                else:
+                    suffix = self._path_status_suffix(s, analysis_results)
+                    if suffix:
+                        lines.append(f"            path: {suffix}")
             if len(strings) > 15:
                 lines.append(f"  ... (+{len(strings) - 15} more)")
             lines.append("")
@@ -615,7 +683,6 @@ int main(int argc, char **argv) {{
         lines.append("=" * 80)
         lines.append("END OF RESUME")
         lines.append("=" * 80)
-        
         if path is not None:
             resume_path = Path(path)
         else:
@@ -672,7 +739,6 @@ int main(int argc, char **argv) {{
                 r.append(f"  PDB path     : {tc['pdb_path']}")
             r.append(f"  Imports/Exports : {tc.get('imports_count', 0)} / {tc.get('exports_count', 0)}")
             r.append("")
-
         # ---- ENTRY POINTS ----
         eps = re_ctx.get('entrypoints') or []
         if eps:
@@ -736,6 +802,62 @@ int main(int argc, char **argv) {{
         r.append(f"  Functions   : {stats.get('total_functions', 0)} analyzed")
         r.append(f"  Time        : {stats.get('analysis_time_seconds', 0):.2f}s")
         r.append("")
+        # ---- WHY THIS VERDICT? ----
+        r.append("WHY THIS VERDICT?")
+        r.append("-" * 60)
+        lang = profile.get('language', '?')
+        fw = profile.get('framework') or ''
+        if fw == 'dotnet_serial_io':
+            r.append(f"  Profile     : dotnet_serial_io → SERIAL_IO/FILE_IO benign")
+        elif lang == 'dotnet':
+            r.append(f"  Profile     : {lang} → FILE_IO/SERIAL_IO/CONSOLE_IO suppressed")
+        elif fw in INSTALLER_FRAMEWORKS:
+            r.append(f"  Profile     : {fw} → installer signals zeroed")
+        elif fw:
+            r.append(f"  Profile     : {lang} ({fw})")
+        else:
+            r.append(f"  Profile     : {lang}")
+        suppressed_groups = self._group_suppressed()
+        if suppressed_groups:
+            parts = [f"{sg['category']}×{sg['count']}"
+                     for sg in suppressed_groups[:4]]
+            r.append(f"  Suppressed  : {stats.get('suppressed_findings', 0)} "
+                     f"({', '.join(parts)})")
+        if threat:
+            reasons = threat.get('reasons') or []
+            if reasons:
+                r.append("  Signals in  :")
+                for rr in reasons[:6]:
+                    r.append(f"    • {rr}")
+            if threat.get('playbook_matches'):
+                top_pb = threat['playbook_matches'][0]
+                r.append(f"  Playbook    : {top_pb.get('category', '?')} "
+                         f"({top_pb.get('confidence', 0):.2f})")
+            r.append(f"   Verdict   : {threat.get('verdict', '?')} "
+                     f"({threat.get('score', 0):.1f}/100, "
+                     f"evidence_support={threat.get('evidence_support', 0)})")
+        r.append("  (Full reasoning: run with --explain)")
+        r.append("")
+        # ---- Functions by interest ----
+        from .ranking import compute_interest_scores
+        try:
+            ranked = compute_interest_scores(analysis_results, self)
+        except Exception as e:
+            logger.debug(f"ranking failed: {e}")
+            ranked = []
+        if ranked:
+            r.append("START HERE — FUNCTIONS BY INTEREST")
+            r.append("-" * 60)
+            r.append("  (ordered by malware artifacts > behavioral strings >")
+            r.append("   suspicious API usage > entry proximity > complexity)")
+            r.append("")
+            for i, item in enumerate(ranked[:15], 1):
+                r.append(f"  {i:2d}. [{item['score']:5.1f}]  "
+                         f"{item['function']}  @ {item['address']}")
+                for reason in item['reasons'][:3]:
+                    r.append(f"       - {reason}")
+            r.append("")
+
         suppressed_groups = self._group_suppressed()
         if suppressed_groups:
             r.append("SUPPRESSED FINDINGS (profile-based):")
@@ -834,6 +956,21 @@ int main(int argc, char **argv) {{
                 r.append(f"  [{s['kind']:8s}] {s['vaddr']}  {s['string'][:80]}")
                 if s.get('referenced_by'):
                     r.append(f"            refs: {', '.join(s['referenced_by'])}")
+                path_info = s.get('path_to_entry')
+                if path_info:
+                    dist = path_info.get('distance', 0)
+                    path_list = path_info.get('path') or []
+                    if 0 < len(path_list) <= 5:
+                        path_str = ' -> '.join(path_list)
+                    elif len(path_list) > 5:
+                        path_str = ' -> '.join(path_list[:3]) + ' -> ... -> ' + path_list[-1]
+                    else:
+                        path_str = '?'
+                    r.append(f"            path: {path_str} ({dist} hops from entry)")
+                else:
+                    suffix = self._path_status_suffix(s, analysis_results)
+                    if suffix:
+                        r.append(f"            path: {suffix}")
             if len(unique) < len(strings):
                 r.append(f"  ... ({len(strings) - len(unique)} duplicate(s) omitted)")
             r.append("")

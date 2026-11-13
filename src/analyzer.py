@@ -74,6 +74,9 @@ class ReverseEngineerAnalyzer(
         self._decompiler_calls_cache: Dict[str, Dict[str, Set[str]]] = {}
         self._call_graph: Dict[str, Dict[str, Set[str]]] = {'forward': {}, 'reverse': {}}
         self._reachable: Set[str] = set()
+        self._entry_nodes: Set[str] = set()
+        self._pe_entry_addr: Optional[str] = None
+        self._path_to_entry: Dict[str, Tuple[int, List[str]]] = {}
         logger.info(f"Initializing analysis for: {binary_path}")
         self.resume_min_confidence = 0.70
         self.resume_max_findings = 30
@@ -142,6 +145,13 @@ class ReverseEngineerAnalyzer(
             logger.info(f"Call graph: {n_edges} edges")
             self._reachable = self._compute_reachability(functions)
             logger.info(f"Reachable functions: {len(self._reachable)}")
+
+            # BFS from entries — gives shortest path per function
+            logger.info("Computing paths to entry points...")
+            self._path_to_entry = self._compute_paths_to_entry()
+            logger.info(
+                f"Path map: {len(self._path_to_entry)} functions reachable "
+                f"from PE entry ({getattr(self, '_pe_entry_addr', 'fallback')})")
             functions = functions[:self.max_functions]
             logger.info(f"Analyzing {len(functions)} functions...")
             analyzed_functions = []

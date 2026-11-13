@@ -32,6 +32,7 @@ def main():
             "  python rpda.py -L -V --llm-stream /usr/bin/ls\n"
             "  python rpda.py --gen-harnesses /usr/bin/ls\n"
             "  python rpda.py --gen-yara /usr/bin/ls\n"
+            "  python rpda.py --explain /usr/bin/ls\n"
             "  python rpda.py --compare analysis_output/analysis_OLD.json /usr/bin/ls\n"
             "  python rpda.py --rules ./rules /usr/bin/ls\n"
             "  python rpda.py --ghidra /usr/bin/ls\n"
@@ -107,6 +108,8 @@ def main():
                         help="Generate a YARA rule for this binary")
     parser.add_argument("--yara-name", default=None,
                         help="Custom name for the YARA rule")
+    parser.add_argument("--explain", action="store_true",
+                        help="Print detailed verdict reasoning (step-by-step)")
     parser.add_argument("--ghidra", action="store_true",
                         help="Export bookmarks/comments as a Ghidra Python script")
     parser.add_argument("--emulate", metavar="ADDR", default=None,
@@ -157,7 +160,6 @@ def main():
         except Exception as e:
             print(f"Error opening DB: {e}")
             sys.exit(1)
-
     if args.history:
         rows = store.history(args.history_limit)
         if not rows:
@@ -181,7 +183,6 @@ def main():
         print()
         print(f"Tip: python rpda.py --show <sha256>")
         sys.exit(0)
-
     if args.show:
         report = store.load(args.show)
         if not report:
@@ -449,10 +450,15 @@ def main():
                 yara_path.write_text(yara_text, encoding='utf-8')
                 print(yara_text)
                 print(f"Rule saved: {yara_path}")
+            if args.explain:
+                from .explain import generate_explanation
+                print("\n" + "=" * 80)
+                print("EXPLAINED VERDICT")
+                print("=" * 80)
+                print(generate_explanation(results, analyzer))
             print("\nAnalysis completed!")
     except Exception as e:
         print(f"Error: {e}")
         logger.error(f"Error: {e}")
         traceback.print_exc()
         sys.exit(1)
-

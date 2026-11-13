@@ -152,6 +152,26 @@ class VulnerabilityMixin:
         if fw in INSTALLER_FRAMEWORKS:
             behavioral = {k: v for k, v in behavioral.items()
                           if k not in ('format', 'debug')}
+        def _collect_refs(target_vaddr) -> Tuple[List[str], List[str]]:
+            """Return (names, addrs) from axtj. Both capped at 5."""
+            names: List[str] = []
+            addrs: List[str] = []
+            try:
+                raw_refs = self._execute_radare2_command(f'axtj @ {target_vaddr}')
+                refs = json.loads(raw_refs) if raw_refs else []
+                if isinstance(refs, list):
+                    for r in refs[:5]:
+                        nm = r.get('fcn_name') or r.get('name') or r.get('from')
+                        addr_raw = r.get('fcn_addr') or r.get('from')
+                        if nm:
+                            names.append(str(nm))
+                        if addr_raw is not None:
+                            addr_hex = self._normalize_addr(addr_raw)
+                            if addr_hex and addr_hex not in addrs:
+                                addrs.append(addr_hex)
+            except Exception:
+                pass
+            return names, addrs
         for s in strings:
             if not isinstance(s, dict):
                 continue
@@ -177,21 +197,23 @@ class VulnerabilityMixin:
             vaddr_h = hex(vaddr) if isinstance(vaddr, int) else vaddr
             fam_hits = sig_db.match_artifacts(text) if sig_db else []
             if fam_hits:
-                refs_names = []
-                try:
-                    raw_refs = self._execute_radare2_command(f'axtj @ {vaddr}')
-                    refs = json.loads(raw_refs) if raw_refs else []
-                    if isinstance(refs, list):
-                        for r in refs[:5]:
-                            nm = (r.get('fcn_name') or r.get('name')
-                                  or r.get('from'))
-                            if nm:
-                                refs_names.append(str(nm))
-                except Exception:
-                    pass
+                refs_names, refs_addrs = _collect_refs(vaddr)
+                # NEW: path-to-entry via BFS map
+                path_info = None
+                path_map = getattr(self, '_path_to_entry', {})
+                for ref_addr in refs_addrs:
+                    if ref_addr in path_map:
+                        distance, path = path_map[ref_addr]
+                        path_info = {
+                            'distance': distance,
+                            'path': path[:10],
+                            'via': refs_names[refs_addrs.index(ref_addr)]
+                                   if ref_addr in refs_addrs else path[-1],
+                        }
+                        break
                 for m in fam_hits[:3]:
                     mitre = m.get('mitre') or ['T1486']
-                    findings.append({
+                    finding = {
                         'kind': 'known_malware',
                         'string': text[:200],
                         'vaddr': vaddr_h,
@@ -201,7 +223,10 @@ class VulnerabilityMixin:
                         'artifact': m['artifact'],
                         'mitre': mitre[0] if isinstance(mitre, list) else mitre,
                         'confidence': m.get('confidence', 'high'),
-                    })
+                    }
+                    if path_info:
+                        finding['path_to_entry'] = path_info
+                    findings.append(finding)
                 continue
             for kind, spec in behavioral.items():
                 matched = False
@@ -211,25 +236,27 @@ class VulnerabilityMixin:
                         break
                 if not matched:
                     continue
-                refs_names = []
-                try:
-                    raw_refs = self._execute_radare2_command(f'axtj @ {vaddr}')
-                    refs = json.loads(raw_refs) if raw_refs else []
-                    if isinstance(refs, list):
-                        for r in refs[:5]:
-                            nm = (r.get('fcn_name') or r.get('name')
-                                  or r.get('from'))
-                            if nm:
-                                refs_names.append(str(nm))
-                except Exception:
-                    pass
-                findings.append({
+                refs_names, refs_addrs = _collect_refs(vaddr)
+                path_info = None
+                path_map = getattr(self, '_path_to_entry', {})
+                for ref_addr in refs_addrs:
+                    if ref_addr in path_map:
+                        distance, path = path_map[ref_addr]
+                        path_info = {
+                            'distance': distance,
+                            'path': path[:10],
+                        }
+                        break
+                finding = {
                     'kind': kind,
                     'string': text[:200],
                     'vaddr': vaddr_h,
                     'description': spec.get('description', kind),
                     'referenced_by': refs_names,
-                })
+                }
+                if path_info:
+                    finding['path_to_entry'] = path_info
+                findings.append(finding)
                 break
         # Cap to prevent JSON/report inflation on large binaries
         if len(findings) > 200:
@@ -935,37 +962,87 @@ class VulnerabilityMixin:
                 imports=[], exports=[], basic_blocks=0, calls=[],
                 decompiler_used="error",
             )
-    def _propagate_taint_interprocedural(self, analyzed_functions: List[FunctionAnalysis]) -> Dict:
-        by_addr = {f.address: f for f in analyzed_functions}
-        inter = {}
-        for callee in analyzed_functions:
-            callers = self._call_graph['reverse'].get(callee.address, set())
-            if not callers:
+    def _propagate_taint_interprocedural(
+            self,
+            analyzed_functions: List[FunctionAnalysis],
+            max_depth: int = 3) -> Dict:
+        """Propagate taint forward: caller → callee params, up to max_depth hops.
+        Starts from each function that has taint sources (from _taint_map).
+        For each call site, if a tainted arg flows into a callee param, the
+        callee's param becomes the tainted variable at the next level. BFS
+        continues from there, tracking the full chain and decaying confidence.
+        Returns:
+          {callee_name: {pos: {
+              from, arg, line, param,
+              level: int,       # 1, 2, or 3
+              decay: float,     # 0.85 / 0.75 / 0.65
+              chain: List[str], # ['A(L5) -> B.p1', 'B(L12) -> C.p2']
+          }}}
+        """
+        DECAY = {1: 0.85, 2: 0.75, 3: 0.65}
+        # Fast lookup: full name + short name
+        by_name: Dict[str, FunctionAnalysis] = {}
+        for fn in analyzed_functions:
+            by_name[fn.name] = fn
+            short = fn.name.split('.')[-1]
+            if short not in by_name:
+                by_name[short] = fn
+        inter: Dict[str, Dict[int, Dict]] = {}
+        frontier: deque = deque()
+        # Seed: each function that has its own tainted vars
+        for fn in analyzed_functions:
+            info = self._taint_map.get(fn.address, {})
+            tainted = info.get('tainted_vars', set())
+            if tainted:
+                frontier.append((fn, tainted, 0, []))
+        visited_best: Dict[Tuple[str, int], int] = {}
+        while frontier:
+            caller, tainted_vars, level, chain = frontier.popleft()
+            if level >= max_depth:
                 continue
-            callee_params = callee.params
-            if not callee_params:
-                continue
-            for caller_addr in callers:
-                caller = by_addr.get(caller_addr)
-                if not caller:
-                    continue
-                caller_taint = self._taint_map.get(caller.address, {})
-                tainted = caller_taint.get('tainted_vars', set())
-                if not tainted:
-                    continue
-                for i, line in enumerate(caller.code_lines):
-                    for cname, args in self._extract_calls_from_line(line):
-                        short_callee = callee.name.split('.')[-1].lower()
-                        if cname.lower() != short_callee:
+            for i, line in enumerate(caller.code_lines):
+                for cname, args in self._extract_calls_from_line(line):
+                    callee = by_name.get(cname)
+                    if not callee:
+                        callee = by_name.get(cname.split('.')[-1])
+                    if not callee or callee.address == caller.address:
+                        continue
+                    if not callee.params:
+                        continue
+                    for pos, arg in enumerate(args):
+                        if pos >= len(callee.params):
                             continue
-                        for pos, arg in enumerate(args):
-                            if pos < len(callee_params) and self._is_tainted_expression(arg, tainted):
-                                inter.setdefault(callee.name, {})[pos] = {
-                                    'from': caller.name,
-                                    'arg': arg,
-                                    'line': i + 1,
-                                    'param': callee_params[pos],
-                                }
+                        if not self._is_tainted_expression(arg, tainted_vars):
+                            continue
+                        new_level = level + 1
+                        if new_level > max_depth:
+                            continue
+                        key = (callee.name, pos)
+                        prev = visited_best.get(key)
+                        if prev is not None and prev <= new_level:
+                            continue
+                        visited_best[key] = new_level
+                        decay = DECAY.get(new_level, 0.65)
+                        step = (
+                            f"{caller.name}(L{i+1}) -> "
+                            f"{callee.name}.{callee.params[pos]}"
+                        )
+                        new_chain = chain + [step]
+                        inter.setdefault(callee.name, {})[pos] = {
+                            'from': caller.name,
+                            'arg': arg,
+                            'line': i + 1,
+                            'param': callee.params[pos],
+                            'level': new_level,
+                            'decay': decay,
+                            'chain': new_chain,
+                        }
+                        frontier.append((
+                            callee,
+                            {callee.params[pos]},
+                            new_level,
+                            new_chain,
+                        ))
         return inter
     def _rescore_with_context(self, analyzed_functions, inter_taint):
         for fa in analyzed_functions:
@@ -982,18 +1059,25 @@ class VulnerabilityMixin:
             if fa.name in inter_taint:
                 for pos, info in inter_taint[fa.name].items():
                     param = info['param']
+                    level = info.get('level', 1)
+                    decay = info.get('decay', 0.85)
+                    chain = info.get('chain') or []
                     for v in fa.vulnerabilities:
                         if param and re.search(r'\b' + re.escape(param) + r'\b', v.line_content):
                             if not v.taint_flow:
+                                chain_str = " -> ".join(chain)
                                 v.taint_flow = (
-                                    f"[interproc] {info['from']}(line {info['line']}) "
-                                    f"passes '{info['arg']}' -> param '{param}' -> {v.function_name}"
+                                    f"[interproc L{level}] {chain_str} "
+                                    f"-> {v.function_name} uses '{param}'"
                                 )
-                                v.confidence = round(min(1.0, v.confidence + 0.15), 2)
-                                v.severity = round(min(10.0, v.severity + 1.0), 1)
+                                boost = round(decay * 0.15, 3)
+                                v.confidence = round(min(1.0, v.confidence + boost), 2)
+                                sev_boost = round(decay * 1.0, 2)
+                                v.severity = round(min(10.0, v.severity + sev_boost), 1)
                                 v.context_notes.append(
-                                    f"interprocedural taint: param '{param}' receives tainted "
-                                    f"input from '{info['from']}'"
+                                    f"interprocedural taint L{level}: "
+                                    f"param '{param}' from '{info['from']}' "
+                                    f"(chain length {len(chain)})"
                                 )
             for v in fa.vulnerabilities:
                 if v.confidence < 0.6 and v.severity < 5.0:
