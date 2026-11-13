@@ -99,6 +99,11 @@ def main():
                         help="Skip playbook matching (behavioral family classification)")
     parser.add_argument("--no-decrypt", action="store_true",
                         help="Skip auto-decrypt of encrypted strings via ESIL")
+    parser.add_argument("--no-attack-chain", action="store_true",
+                        help="Skip attack chain narrative (kill-chain ordered)")
+    parser.add_argument("--tui", action="store_true",
+                        help="Open interactive TUI after analysis "
+                             "(requires: pip install textual)")
     parser.add_argument("--decrypt-max", type=int, default=20,
                         help="Max decrypted strings to recover (default: 20)")
     parser.add_argument("--no-suppress", "--include-suppressed", action="store_true",
@@ -188,6 +193,17 @@ def main():
         if not report:
             print(f"Not found: {args.show}")
             sys.exit(1)
+        if getattr(args, 'tui', False):
+            try:
+                from .tui import run_tui, is_available
+                if not is_available():
+                    print("Error: textual not installed.")
+                    print("Install: pip install textual")
+                    sys.exit(1)
+                run_tui(report, analyzer=None)
+                sys.exit(0)
+            except Exception as e:
+                print(f"TUI failed: {e}; falling back to JSON")
         print(json.dumps(report, indent=2, default=str))
         sys.exit(0)
         
@@ -280,6 +296,7 @@ def main():
             analyzer.enable_playbooks = not args.no_playbooks
             analyzer.enable_auto_decrypt = not args.no_decrypt
             analyzer.auto_decrypt_max = args.decrypt_max
+            analyzer.enable_attack_chain = not args.no_attack_chain
             analyzer.include_suppressed = args.include_suppressed
             if args.rules:
                 logger.info(f"Custom rules loaded: {analyzer.rules_loaded}")
@@ -291,6 +308,25 @@ def main():
                 sys.exit(1)
             print("\n" + "=" * 80)
             print(analyzer.generate_detailed_report(results))
+
+            # NEW: launch TUI early (before file saves clutter the screen)
+            if args.tui:
+                print("\n" + "=" * 80)
+                print("LAUNCHING TUI...")
+                print("=" * 80)
+                try:
+                    from .tui import run_tui, is_available
+                    if not is_available():
+                        print("Error: textual not installed.")
+                        print("Install: pip install textual")
+                        print("Falling back to text report (already printed above).")
+                    else:
+                        rc = run_tui(results, analyzer)
+                        if rc != 0:
+                            print("TUI exited with errors; continuing with file saves.")
+                except Exception as e:
+                    logger.warning(f"TUI launch failed: {e}")
+                    print(f"TUI failed: {e}; continuing with file saves.")
             # Versioned output: one folder per (binary, sha256), numbered runs inside
             sha = ((results.get('re_context') or {}).get('hashes') or {}).get('sha256')
             binary_name = (results.get('binary_info') or {}).get('name', 'binary')

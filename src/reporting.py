@@ -539,7 +539,24 @@ int main(int argc, char **argv) {{
                         f"({s.get('section', '?')}, entropy {s.get('entropy', 0)}, "
                         f"{s.get('confidence', '?')})")
             lines.append("")
-        # ---- Functions by interest ----
+        # ---- attack chain ----
+        chain = analysis_results.get('attack_chain') or {}
+        if chain and chain.get('phases'):
+            lines.append("=" * 80)
+            lines.append("ATTACK CHAIN (kill-chain narrative)")
+            lines.append("=" * 80)
+            lines.append(f"Coverage: {chain.get('coverage', 0)} phase(s)")
+            lines.append(f"Flow    : {chain.get('summary', '')}")
+            lines.append("")
+            for phase in chain['phases']:
+                lines.append(f"[{phase['label']}]")
+                for step in phase['steps'][:6]:
+                    conf = step.get('confidence', '?')
+                    lines.append(f"  - {step['detail']}  ({conf})")
+                if len(phase['steps']) > 6:
+                    lines.append(f"  ... (+{len(phase['steps']) - 6} more)")
+                lines.append("")
+        # ---- START HERE — FUNCTIONS BY INTEREST ----
         try:
             from .ranking import compute_interest_scores
             ranked = compute_interest_scores(analysis_results, self)
@@ -802,6 +819,22 @@ int main(int argc, char **argv) {{
         r.append(f"  Functions   : {stats.get('total_functions', 0)} analyzed")
         r.append(f"  Time        : {stats.get('analysis_time_seconds', 0):.2f}s")
         r.append("")
+        # ---- attack chain  ----
+        chain = analysis_results.get('attack_chain') or {}
+        if chain and chain.get('phases'):
+            r.append("ATTACK CHAIN (kill-chain narrative):")
+            r.append("-" * 60)
+            r.append(f"  Coverage: {chain.get('coverage', 0)} phase(s)")
+            r.append(f"  Flow    : {chain.get('summary', '')}")
+            r.append("")
+            for phase in chain['phases']:
+                r.append(f"  [{phase['label']}]")
+                for step in phase['steps'][:6]:
+                    conf = step.get('confidence', '?')
+                    r.append(f"    - {step['detail']}  ({conf})")
+                if len(phase['steps']) > 6:
+                    r.append(f"    ... (+{len(phase['steps']) - 6} more)")
+                r.append("")
         # ---- WHY THIS VERDICT? ----
         r.append("WHY THIS VERDICT?")
         r.append("-" * 60)

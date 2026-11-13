@@ -84,6 +84,7 @@ class ReverseEngineerAnalyzer(
         self.enable_threat_classification = True
         self.enable_playbooks = True
         self.enable_auto_decrypt = True
+        self.enable_attack_chain = True
         self.auto_decrypt_max = 20
         self._functions_cache: Optional[List[Dict]] = None
         self._closed: bool = False
@@ -242,6 +243,20 @@ class ReverseEngineerAnalyzer(
                 except Exception as e:
                     logger.warning(f"Threat classification failed: {e}")
                     analysis_results['threat_analysis'] = None
+            # NEW: attack chain narrative
+            if getattr(self, 'enable_attack_chain', True):
+                logger.info("Building attack chain narrative...")
+                try:
+                    from .chain import compute_attack_chain
+                    chain = compute_attack_chain(analysis_results, self)
+                    analysis_results['attack_chain'] = chain
+                    logger.info(
+                        f"Attack chain: {chain.get('coverage', 0)} phase(s) — "
+                        f"{chain.get('summary', '')}"
+                    )
+                except Exception as e:
+                    logger.warning(f"Attack chain failed: {e}")
+                    analysis_results['attack_chain'] = None
             return analysis_results
         except Exception as e:
             logger.error(f"Analysis error: {e}")
