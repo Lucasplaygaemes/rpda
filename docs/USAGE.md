@@ -1,9 +1,7 @@
 # Usage
 
-Complete command-line reference and common workflows. For a quick intro,
-see the main README. For output interpretation, see
-[OUTPUT.md](OUTPUT.md). For the internal pipeline, see
-[ARCHITECTURE.md](ARCHITECTURE.md).
+Complete command-line reference and common workflows.
+
 ---
 
 ## 1. Command-line synopsis
@@ -11,12 +9,12 @@ see the main README. For output interpretation, see
 ```
 python rpda.py <binary_path> [options]
 python rpda.py --batch <directory> [options]
+python rpda.py --tui <binary_path>
+python rpda.py --explain <binary_path>
+python rpda.py --show <sha256> [--tui]
+python rpda.py --history
+python rpda.py --search <query> | --search-ioc <value> | --search-family <name>
 ```
-
-`binary_path` is required in single-file mode. In `--batch` mode it must
-be a directory (each regular file inside is analyzed).
-If neither is provided, RPDA prints usage and exits with code 1.
----
 
 ## 2. Full flag reference
 
@@ -26,70 +24,101 @@ If neither is provided, RPDA prints usage and exits with code 1.
 | -------------------- | ---- | ------------------- | ------------------------------------------------- |
 | `binary_path`        | path | _(required)_        | Binary to analyze, or directory in `--batch` mode |
 | `-o`, `--output-dir` | dir  | `./analysis_output` | Where artifacts are written                       |
+| `-x`, `--run-tag`    | str  | _(none)_            | Tag for this run: `analysis-<tag>.json`           |
 
-### 2.2 Rules and playbooks
+### 2.2 Rules and signatures
 
-| Flag             | Type | Default  | Description                                                                                  |
-| ---------------- | ---- | -------- | -------------------------------------------------------------------------------------------- |
-| `--rules`        | dir  | _(none)_ | Directory containing `*.yaml`, `*.yml`, or `*.json` rule files and optional `playbooks.yaml` |
-| `--no-playbooks` | flag | off      | Skip behavioral-family matching entirely                                                     |
+| Flag                | Type | Default     | Description                                                       |
+| ------------------- | ---- | ----------- | ----------------------------------------------------------------- |
+| `--rules`           | dir  | _(none)_    | Directory with `*.yaml`, `*.yml`, or `*.json` rules + playbooks   |
+| `--signatures-dir`  | dir  | `signatures`| Directory with `malware_families.yaml` and `behavioral_patterns.yaml` |
+| `--no-playbooks`    | flag | off         | Skip behavioral-family matching                                   |
 
 ### 2.3 Threat classification
 
-| Flag          | Type | Default | Description                                                                                                   |
-| ------------- | ---- | ------- | ------------------------------------------------------------------------------------------------------------- |
-| `--no-threat` | flag | off     | Skip threat classification (packing/crypto/IOC/shellcode). Also disables playbooks (they need threat signals) |
+| Flag                     | Type | Default | Description                                                         |
+| ------------------------ | ---- | ------- | ------------------------------------------------------------------- |
+| `--no-threat`            | flag | off     | Skip threat classification (also disables playbooks)                |
+| `--no-attack-chain`      | flag | off     | Skip attack chain narrative (kill-chain ordered)                    |
 
 ### 2.4 String decryption
 
-| Flag            | Type | Default | Description                                |
-| --------------- | ---- | ------- | ------------------------------------------ |
-| `--no-decrypt`  | flag | off     | Skip auto-decrypt of XOR-encrypted strings |
-| `--decrypt-max` | int  | `20`    | Maximum number of plaintexts to recover    |
+| Flag             | Type | Default | Description                                |
+| ---------------- | ---- | ------- | ------------------------------------------ |
+| `--no-decrypt`   | flag | off     | Skip auto-decrypt of XOR-encrypted strings |
+| `--decrypt-max`  | int  | `20`    | Maximum number of plaintexts to recover    |
 
-### 2.5 Harnesses
+### 2.5 Suppression
 
-| Flag                 | Type  | Default | Description                                            |
-| -------------------- | ----- | ------- | ------------------------------------------------------ |
+| Flag              | Type | Default | Description                                                       |
+| ----------------- | ---- | ------- | ----------------------------------------------------------------- |
+| `--no-suppress`   | flag | off     | Do NOT suppress findings classified as benign capacity            |
+
+### 2.6 Storage and history
+
+| Flag              | Type | Default | Description                                              |
+| ----------------- | ---- | ------- | -------------------------------------------------------- |
+| `--save`          | flag | **on**  | Save to local DB (default: yes, use `--no-save` to skip) |
+| `--no-save`       | flag | off     | Do NOT save to DB                                        |
+| `--db-dir`        | dir  | `~/.rpda` | Override DB directory                                    |
+| `--history`       | flag | off     | List recent analyses and exit                            |
+| `--history-limit` | int  | `20`    | Number of history entries                                |
+| `--show`          | sha  | _(none)_| Show a saved report and exit                             |
+| `--search`        | str  | _(none)_| Search saved strings (FTS5) and exit                     |
+| `--search-ioc`    | str  | _(none)_| Search saved IOCs and exit                               |
+| `--search-family` | str  | _(none)_| Search saved samples by family and exit                  |
+
+### 2.7 TUI
+
+| Flag     | Type | Default | Description                                              |
+| -------- | ---- | ------- | -------------------------------------------------------- |
+| `--tui`  | flag | off     | Open interactive TUI after analysis                      |
+| `--editor` | path | _(none)_| External editor for `O` action (overrides `$RPDA_EDITOR`, config, `$EDITOR`) |
+
+### 2.8 Explain mode
+
+| Flag        | Type | Default | Description                                              |
+| ----------- | ---- | ------- | -------------------------------------------------------- |
+| `--explain` | flag | off     | Print detailed step-by-step verdict reasoning            |
+
+### 2.9 Harnesses
+
+| Flag                 | Type  | Default | Description                                     |
+| -------------------- | ----- | ------- | ----------------------------------------------- |
 | `--gen-harnesses`    | flag  | off     | Generate C fuzzing harness per high-confidence finding |
-| `--harness-min-conf` | float | `0.8`   | Minimum confidence for a finding to get a harness      |
+| `--harness-min-conf` | float | `0.8`   | Minimum confidence for a harness                |
 
-### 2.6 Delta analysis
+### 2.10 Delta analysis
 
-| Flag        | Type | Default  | Description                                        |
-| ----------- | ---- | -------- | -------------------------------------------------- |
-| `--compare` | path | _(none)_ | Compare with a previous `analysis_*.json` baseline |
+| Flag        | Type | Default  | Description                                |
+| ----------- | ---- | -------- | ------------------------------------------ |
+| `--compare` | path | _(none)_ | Compare with a previous `analysis-*.json`  |
 
-### 2.7 YARA
+### 2.11 YARA / Ghidra
 
-| Flag          | Type | Default         | Description          |
-| ------------- | ---- | --------------- | -------------------- |
-| `--gen-yara`  | flag | off             | Generate a YARA rule |
-| `--yara-name` | str  | `rpda_<binary>` | Custom rule name     |
+| Flag          | Type | Default         | Description                                       |
+| ------------- | ---- | --------------- | ------------------------------------------------- |
+| `--gen-yara`  | flag | off             | Generate a YARA rule                              |
+| `--yara-name` | str  | `rpda_<binary>` | Custom rule name                                  |
+| `--ghidra`    | flag | off             | Export bookmarks/comments as a Ghidra `.py` script |
 
-### 2.8 Ghidra export
+### 2.12 ESIL emulation
 
-| Flag       | Type | Default | Description                                        |
-| ---------- | ---- | ------- | -------------------------------------------------- |
-| `--ghidra` | flag | off     | Export bookmarks/comments as a Ghidra `.py` script |
+| Flag              | Type            | Default  | Description                                    |
+| ----------------- | --------------- | -------- | ---------------------------------------------- |
+| `--emulate`       | addr            | _(none)_ | Emulate function at this address               |
+| `--emulate-arg`   | `REG=VAL`       | _(none)_ | Set a register before emulation. Repeatable    |
+| `--emulate-mem`   | `ADDR=DATA`     | _(none)_ | Write bytes to memory before emulation. Repeatable |
+| `--emulate-dump`  | `REG` or `ADDR` | _(none)_ | Dump 64 bytes from register/address            |
+| `--emulate-steps` | int             | `2000`   | Maximum ESIL steps                             |
 
-### 2.9 ESIL emulation
+### 2.13 Batch mode
 
-| Flag              | Type            | Default  | Description                                         |
-| ----------------- | --------------- | -------- | --------------------------------------------------- |
-| `--emulate`       | addr            | _(none)_ | Emulate function at this address                    |
-| `--emulate-arg`   | `REG=VAL`       | _(none)_ | Set a register before emulation. Repeatable         |
-| `--emulate-mem`   | `ADDR=DATA`     | _(none)_ | Write bytes to memory before emulation. Repeatable  |
-| `--emulate-dump`  | `REG` or `ADDR` | _(none)_ | Dump 64 bytes from register/address after emulation |
-| `--emulate-steps` | int             | `2000`   | Maximum ESIL steps                                  |
+| Flag      | Type | Default | Description                                    |
+| --------- | ---- | ------- | ---------------------------------------------- |
+| `--batch` | flag | off     | Analyze every regular file in `binary_path`    |
 
-### 2.10 Batch mode
-
-| Flag      | Type | Default | Description                                           |
-| --------- | ---- | ------- | ----------------------------------------------------- |
-| `--batch` | flag | off     | Analyze every regular file in `binary_path` directory |
-
-### 2.11 LLM verification
+### 2.14 LLM verification
 
 | Flag                  | Type | Default                    | Description                                        |
 | --------------------- | ---- | -------------------------- | -------------------------------------------------- |
@@ -98,267 +127,194 @@ If neither is provided, RPDA prints usage and exits with code 1.
 | `--llm-max-lines`     | int  | `300`                      | Maximum pseudocode lines per call                  |
 | `--llm-model`         | str  | `qwen3-colibri`            | Model name                                         |
 | `--llm-url`           | url  | `http://127.0.0.1:8000/v1` | Base URL                                           |
-| `--llm-api-key`       | str  | _(empty)_                  | API key (empty = no Authorization header)          |
+| `--llm-api-key`       | str  | _(empty)_                  | API key (empty = no Authorization)                 |
 | `--llm-timeout`       | int  | `600`                      | Per-call timeout in seconds                        |
 | `--llm-no-tools`      | flag | off                        | Disable tool calling                               |
-| `--llm-tool-rounds`   | int  | `3`                        | Max tool-call rounds per finding                   |
-| `-V`, `--llm-verbose` | flag | off                        | Show LLM reasoning, tool calls, results, raw JSON  |
+| `--llm-tool-rounds`   | int  | `3`                        | Max tool-call rounds                               |
+| `-V`, `--llm-verbose` | flag | off                        | Show LLM reasoning, tool calls, raw JSON           |
 | `--llm-stream`        | flag | off                        | Stream tokens in real time (SSE)                   |
 | `--llm-audit`         | flag | off                        | Second pass to find _other_ vulnerabilities        |
 | `--llm-audit-only`    | flag | off                        | Only audit (skip verification)                     |
 
-### 2.12 Environment variables
+### 2.15 Environment variables
 
-All `--llm-*` flags accept env-var fallbacks. Flags always win.
-
-| Variable             | Default                    | Equivalent flag   |
-| -------------------- | -------------------------- | ----------------- |
-| `RPDA_LLM_URL`       | `http://127.0.0.1:8000/v1` | `--llm-url`       |
-| `RPDA_LLM_API_KEY`   | _(empty)_                  | `--llm-api-key`   |
-| `RPDA_LLM_MODEL`     | `qwen3-colibri`            | `--llm-model`     |
-| `RPDA_LLM_TIMEOUT`   | `600`                      | `--llm-timeout`   |
-| `RPDA_LLM_TOP`       | `10`                       | `--llm-top`       |
-| `RPDA_LLM_MAX_LINES` | `300`                      | `--llm-max-lines` |
-| Example:             |
-
-```bash
-export RPDA_LLM_URL=http://127.0.0.1:8000/v1
-export RPDA_LLM_MODEL=qwen3-colibri
-export RPDA_LLM_API_KEY=any-key
-# these two are equivalent now:
-python rpda.py -L /bin/suspicious
-python rpda.py --llm --llm-url "$RPDA_LLM_URL" --llm-model "$RPDA_LLM_MODEL" /bin/suspicious
-```
+| Variable             | Default                    | Equivalent flag    |
+| -------------------- | -------------------------- | ------------------ |
+| `RPDA_LLM_URL`       | `http://127.0.0.1:8000/v1` | `--llm-url`        |
+| `RPDA_LLM_API_KEY`   | _(empty)_                  | `--llm-api-key`    |
+| `RPDA_LLM_MODEL`     | `qwen3-colibri`            | `--llm-model`      |
+| `RPDA_LLM_TIMEOUT`   | `600`                      | `--llm-timeout`    |
+| `RPDA_LLM_TOP`       | `10`                       | `--llm-top`        |
+| `RPDA_LLM_MAX_LINES` | `300`                      | `--llm-max-lines`  |
+| `RPDA_EDITOR`        | _(none)_                   | `--editor`         |
 
 ---
 
-## 3. Custom rules and playbooks
-
-RPDA reads user-defined detection rules and behavioral playbooks from any
-directory you pass with `--rules`.
+## 3. Custom rules, playbooks, signatures
 
 ### 3.1 File formats
 
 Accepted: `*.yaml`, `*.yml`, `*.json`.
-If the filename is `playbooks.yaml`, `playbooks.yml`, or `playbooks.json`,
-the file is treated as a playbook file. All other files are treated as
-rule files.
-YAML requires `pyyaml`. JSON always works.
+
+If filename is `playbooks.yaml`, `playbooks.yml`, or `playbooks.json` → playbook file.
+Else → rule file.
+
+For signatures: `--signatures-dir` expects `malware_families.yaml` and
+`behavioral_patterns.yaml` (or `.json`).
 
 ### 3.2 Rule schema
 
-```yaml
-# rules/custom.yaml
-rules:
-  - name: kubernetes_token_leak
-    pattern: "eyJhbGciOiJSUzI1NiIs"
-    type: HARD_CREDENTIALS
-    description: "Kubernetes service account token found in binary"
-    remediation: "Rotate the token; never hardcode it in the binary"
-  - name: dangerous_dlopen
-    pattern: "\\bdlopen\\s*\\("
-    type: CODE_EXECUTION
-    description: "dlopen of dynamic library"
-    remediation: "Verify path is not controllable by attacker"
-```
-
-Fields:
-
-| Field                                                                  | Required | Description                                                     |
-| ---------------------------------------------------------------------- | -------- | --------------------------------------------------------------- |
-| `name`                                                                 | yes      | Unique identifier (used as the key in `vulnerability_patterns`) |
-| `pattern`                                                              | yes      | Regular expression (Python `re`)                                |
-| `type`                                                                 | yes      | One of the `VulnerabilityType` enum values (see below)          |
-| `description`                                                          | yes      | Human-readable one-liner shown in reports                       |
-| `remediation`                                                          | yes      | Suggested fix shown in reports                                  |
-| Rules with invalid regex or missing required fields are skipped with a |
-| warning in `reverse_analysis.log`.                                     |
+Same as before.
 
 ### 3.3 Valid `type` values
 
-Case-sensitive. Use the enum name, not the display string:
+Same as before.
 
-```
-BUFFER_OVERFLOW         FORMAT_STRING         INTEGER_OVERFLOW
-MEMORY_LEAK             CODE_EXECUTION        INJECTION
-UNINITIALIZED_VAR       NULL_POINTER          PATH_TRAVERSAL
-COMMAND_INJECTION       XSS                   SQL_INJECTION
-WEAK_CRYPTO             HARD_CREDENTIALS      MISCONFIGURATION
-USE_AFTER_FREE          DOUBLE_FREE           SHELLCODE
-UNKNOWN
-```
+### 3.4 Playbook schema (both supported)
 
-### 3.4 Playbook schema
-
-Playbooks are behavioral family hypotheses. They augment the eight
-built-in ones (RAT, Ransomware, Dropper, Loader, Stealer, Coinminer,
-Backdoor, Rootkit) — they never replace them.
+**New (recommended)**:
 
 ```yaml
-# rules/playbooks.yaml
+playbooks:
+  - name: my_dropper
+    category: Dropper
+    description: Writes payload + is packed
+    requires_all:
+      - any_of: [file_io, shellcode]
+      - any_of: [packing, overlay]
+    min_support: 2
+    confidence_range: [0.60, 0.90]
+    when_absent: [profile_installer]
+```
+
+**Legacy (still supported)**:
+
+```yaml
 playbooks:
   - name: my_rat_variant
     category: RAT
-    description: "Variant RAT observed in campaign X"
+    description: Variant RAT
     requires_any: [network, persistence]
     boosts:
       - { category: injection, weight: 0.15 }
-      - { category: mutex, weight: 0.10 }
     min_signals: 2
 ```
 
-Fields:
+Fields for new schema:
 
-| Field          | Required       | Description                                                                           |
-| -------------- | -------------- | ------------------------------------------------------------------------------------- |
-| `name`         | yes            | Identifier                                                                            |
-| `category`     | yes            | Display name (`RAT`, `Ransomware`, etc.)                                              |
-| `description`  | yes            | One-liner                                                                             |
-| `requires_any` | yes            | List of signal names — at least `min_signals` of them must be present                 |
-| `boosts`       | no             | List of `{category, weight}` pairs; each present category adds `weight` to confidence |
-| `min_signals`  | no (default 1) | How many of `requires_any` must be present                                            |
+| Field              | Required | Description                                         |
+| ------------------ | -------- | --------------------------------------------------- |
+| `name`             | yes      | Identifier                                          |
+| `category`         | yes      | Display name                                        |
+| `description`      | yes      | One-liner                                           |
+| `requires_all`     | yes      | List of conditions, all must be satisfied           |
+| `min_support`      | no       | Minimum matched signals (default 1)                 |
+| `when_absent`      | no       | If any of these signals present, skip               |
+| `confidence_range` | no       | [lo, hi] to clamp confidence                        |
+
+Conditions in `requires_all` can be:
+- String signal name (`'network'`)
+- `{any_of: [s1, s2]}`
+- `{all_of: [...]}` (recursive)
 
 ### 3.5 Valid signal names
 
-Signals are extracted from the threat analysis by `_extract_signals_from_threat`:
+Signals are extracted from threat analysis by `_extract_signals_from_threat`:
 
-| Signal                                                               | Triggered by                                                |
-| -------------------------------------------------------------------- | ----------------------------------------------------------- |
-| `persistence`                                                        | At least one persistence indicator                          |
-| `anti_debug`                                                         | At least one anti-debug / anti-VM indicator                 |
-| `injection`                                                          | At least one process-injection API cross-referenced to code |
-| `shellcode`                                                          | At least one shellcode pattern or RWX+high-entropy section  |
-| `crypto`                                                             | At least one crypto constant / string                       |
-| `packing`                                                            | Binary detected as packed                                   |
-| `overlay`                                                            | Non-trivial overlay present                                 |
-| `anomalous_sections`                                                 | Suspicious section name or W+X permissions                  |
-| `entrypoint_anomaly`                                                 | Entry point in anomalous section                            |
-| `network`                                                            | URLs, IPs, or domains found                                 |
-| `registry`                                                           | Registry paths found                                        |
-| `file_io`                                                            | File paths found                                            |
-| `mutex`                                                              | Mutex names found                                           |
-| Playbooks are evaluated only when `--no-threat` is **not** set (they |
-| require the threat analysis).                                        |
+`persistence`, `anti_debug`, `injection`, `shellcode`, `crypto`, `packing`,
+`overlay`, `overlay_benign`, `anomalous_sections`, `entrypoint_anomaly`,
+`network`, `registry`, `file_io`, `mutex`, `known_malware`,
+`antirecovery`, `lateral`, `shell_string`, `serial_io`,
+`profile_installer`, `profile_dotnet`, `profile_go`, `profile_rust`.
 
-### 3.6 Testing a rule
-
-```bash
-python rpda.py --rules ./test_rules /bin/ls -o /tmp/test_rule
-```
-
-Check `reverse_analysis.log` for:
-
-```
-Loaded N custom rules from ./test_rules
-Loaded M custom playbooks from playbooks.yaml
-```
-
-And check `analysis_*.json` for your custom rule's `function_name` +
-`type`.
 ---
 
 ## 4. Workflows
 
 ### 4.1 Quick triage of an unknown binary
 
-Goal: decide in under 5 minutes whether the binary is worth deeper analysis.
-
 ```bash
 python rpda.py /tmp/unknown.exe -o ./out
-less ./out/resume.txt
+less ./out/unknown.exe_<sha12>/resume-1.txt
 ```
 
-Look at the first ~20 lines (verdict + family + MITRE + IOCs). If verdict
-is `NORMAL` and no family matches, the binary is probably benign (or
-heavily packed — check `Packer`).
+Read the first 20 lines: profile, verdict, family, MITRE, IOCs, attack chain.
 
-### 4.2 Deeper triage with LLM
+### 4.2 Interactive exploration (TUI)
 
-When the static verdict is `SUSPICIOUS` or higher, ask the LLM:
+```bash
+python rpda.py --tui /tmp/unknown.exe -o ./out
+```
+
+Inside:
+
+- Navigate tree with ↑↓ (auto-updates detail)
+- `[`/`]` cycle panes, `w` cycle layout
+- `K` comment function, `L` line comment, `N` rename, `V` var rename,
+  `t` cycle tag
+- `y` yank pseudocode (with var renames applied)
+- `x` xrefs, `g` copy `goto` for Ghidra, `G` go to address
+- `O` open in external editor, `I` import edits back
+- `S`/`X`/`R`/`E` export to txt/c/r2/ghidra
+- `H`/`J` history back/forward, `q` quit
+
+### 4.3 Editor round-trip
+
+1. Select a function in TUI
+2. `O` — exports `<name>_0x<addr>.c`, opens in `$EDITOR`
+3. Edit: add `// your note` (standalone or inline), or `// COMMENT : ...`
+4. Save and exit editor
+5. Back in TUI, press `I` (or `i`) — reimports edits
+6. Verify: "Reimported N function(s)" notify, detail pane updates
+
+**Accepted comment styles in the `.c` file**:
+
+- `// note` on its own line → attaches to the next code line
+- `foo(); // note` → attaches to that line
+- `// note` inside header (between `// ADDRESS` and `// ===`) → function
+  comment
+- `// COMMENT : note` → explicit function comment
+
+`[rpda]` prefix is optional (stripped if present).
+
+### 4.4 Step-by-step verdict reasoning
+
+```bash
+python rpda.py --explain /tmp/unknown.exe -o ./out
+```
+
+Shows STEP 1-6 and CONSISTENCY CHECK.
+
+### 4.5 Deeper triage with LLM
 
 ```bash
 python rpda.py -L -V --llm-audit /tmp/unknown.exe -o ./out
-less ./out/resume_verified.txt
+less ./out/unknown.exe_<sha12>/resume_verified.txt
 ```
 
-`-V` shows the model's reasoning and tool calls in real time. `--llm-audit`
-adds a second pass asking for findings the static engine missed.
-If your LLM is slow, drop `--llm-top` and `--llm-max-lines`:
-
-```bash
-python rpda.py -L --llm-top 5 --llm-max-lines 150 /tmp/unknown.exe -o ./out
-```
-
-### 4.3 Malware sample with packing
+### 4.6 Malware sample with packing
 
 If `resume.txt` reports `Packer: upx`:
 
 ```bash
 upx -d /tmp/sample.exe -o /tmp/sample.unpacked
-python rpda.py --gen-yara /tmp/sample.unpacked -o ./out_unpacked
+python rpda.py --gen-yara --tui /tmp/sample.unpacked -o ./out_unpacked
 ```
 
-Analysis of the unpacked binary is far more informative.
-
-### 4.4 Generate YARA + harnesses
+### 4.7 Post-patch audit (delta)
 
 ```bash
-python rpda.py --gen-yara --gen-harnesses --harness-min-conf 0.9 \
-  /tmp/suspicious.exe -o ./out
-```
-
-YARA is written to `out/<binary>.yar` (review before deployment).
-Harnesses are written to `out/harnesses/*.c` (compile with
-`gcc -fsanitize=address` and fuzz with `afl-fuzz`).
-
-### 4.5 Post-patch audit (delta)
-
-You have a baseline JSON from before the patch, and want to know what
-changed:
-
-```bash
-python rpda.py --compare ./out/analysis_20240101_120000.json \
+python rpda.py --compare ./out/analysis-1.json \
   /path/to/patched_binary -o ./out_patched
 ```
 
-Read the "DELTA ANALYSIS" section printed to stdout:
-
-```
-New       : 2
-Fixed     : 5
-Unchanged : 12
-```
-
-`Fixed` are findings the patch likely addressed. `New` are regressions.
-`Unchanged` are still-present issues.
-
-### 4.6 Analyze a whole directory
+### 4.8 Analyze a whole directory
 
 ```bash
 python rpda.py --batch ./samples -o ./batch_out --rules ./rules
 ```
 
-Consolidated output:
-
-- `batch_out/batch_summary.json` — machine-readable
-- `batch_out/batch_summary.md` — human-readable table with verdicts,
-  families, IOC counts, decrypted-string counts
-- `batch_out/<sample>/` — per-sample artifacts (same as single-file mode)
-  The `batch_summary.md` includes a "Family clusters" section grouping
-  samples that share mutexes — quick way to spot campaign samples.
-  For parallel analysis across samples, use `xargs`:
-
-```bash
-ls ./samples | xargs -P 4 -I {} \
-  python rpda.py ./samples/{} -o ./batch_out/{}
-```
-
-(Do **not** parallelize inside RPDA: `r2pipe` is not thread-safe.)
-
-### 4.7 Emulate a suspected decryptor
-
-You have a function `sub_401234` that looks like it decrypts strings, and
-a ciphertext at `0x10000`:
+### 4.9 Emulate a suspected decryptor
 
 ```bash
 python rpda.py --emulate 0x401234 \
@@ -369,26 +325,25 @@ python rpda.py --emulate 0x401234 \
   /tmp/sample.exe -o ./out
 ```
 
-After emulation, RPDA prints registers of interest and a 64-byte dump
-from `rdi`. This is how auto-decrypt gets its results, and is useful to
-manually verify a decryptor when auto-decrypt fails.
-
-### 4.8 Export to Ghidra
+### 4.10 Persist your analysis
 
 ```bash
-python rpda.py --ghidra /tmp/sample.exe -o ./out
+# First run: saves to ~/.rpda/db.sqlite automatically
+python rpda.py --tui /tmp/unknown.exe
+
+# Later: review history
+python rpda.py --history
+
+# Reopen a specific analysis
+python rpda.py --tui --show dbdf262ca964...
+
+# Search across all analyses
+python rpda.py --search "cmd.exe"
+python rpda.py --search-ioc "185.220.101.5"
+python rpda.py --search-family "WannaCry"
 ```
 
-Then in Ghidra:
-
-1. Import and auto-analyze the binary (or open an existing project).
-2. **Window → Script Manager → Run Script**.
-3. Select `out/<binary>_ghidra.py`.
-   Bookmarks appear under categories `rpda_<vuln_type>`; plate comments are
-   written on function entry addresses. Findings with confidence < 0.5 are
-   skipped to avoid noise.
-
-### 4.9 Combined everything
+### 4.11 Combined everything
 
 ```bash
 python rpda.py \
@@ -398,67 +353,60 @@ python rpda.py \
   /tmp/sample.exe -o ./out
 ```
 
-This runs:
+### 4.12 Ghidra export (bookmarks)
 
-1. Static analysis + threat classification + playbooks + auto-decrypt
-2. LLM verify + audit
-3. YARA rule generation
-4. Harness generation
-5. Ghidra script export
-   Total time depends heavily on the LLM speed. On a local int4 model at
-   ~10 tok/s, expect several minutes per finding.
+```bash
+python rpda.py --ghidra /tmp/sample.exe -o ./out
+# Then in Ghidra: Script Manager -> Run Script -> select out/<binary>_ghidra.py
+```
 
 ---
 
-## 5. LLM workflow tips
+## 5. Exit codes
 
-- **Model choice**: a code-capable model (Qwen3-Coder, DeepSeek-Coder,
-  etc.) works much better than a general-purpose chat model.
-- **`--llm-max-lines 300`** is a good default. Lower for slow models,
-  higher if you have a big context window and want more pseudocode.
-- **`--llm-audit`** doubles the cost but is where the LLM adds the most
-  value: it's how you catch findings that the static engine missed.
-- **`--llm-no-tools`** if your model doesn't support `tool_calls`.
-  Verification still works, just with less context.
-- **`--llm-stream`** makes the LLM feel responsive; otherwise you wait in
-  silence for several minutes per finding.
-- **Cache is automatic**: `verified_cache.json` in the output directory.
-  Re-running on the same binary with the same settings is fast.
-- **Never use a cloud LLM** for malware analysis. RPDA is designed for
-  local endpoints; the data (decompiled code, strings, IOCs) is exactly
-  what you don't want leaving your machine.
+| Code | Meaning                                         |
+| ---- | ----------------------------------------------- |
+| 0    | Success                                         |
+| 1    | Invalid arguments, missing binary, or fatal error |
 
 ---
 
-## 6. Exit codes
-
-| Code                                            | Meaning                                                   |
-| ----------------------------------------------- | --------------------------------------------------------- |
-| 0                                               | Success                                                   |
-| 1                                               | Invalid arguments, missing binary, or unrecoverable error |
-| Parse stdout for `Error:` lines when scripting. |
-
----
-
-## 7. Recommended workflow, end to end
+## 6. Recommended workflow
 
 ```bash
 # 1. First pass — static only, fast
 python rpda.py /tmp/sample.exe -o ./out
-# 2. Read resume.txt
-less ./out/resume.txt
-# 3. Based on verdict / family:
-#    - NORMAL               → done, or run batch to confirm on more samples
-#    - SUSPICIOUS           → run -L to get second opinion
-#    - POSSIBLY_INFECTED    → unpack first (UPX?), then re-analyze
-#    - LIKELY_MALWARE       → unpack, generate YARA, run -L --llm-audit
-#    - PACKED_PROGRAM       → try upx -d, or run --emulate to inspect OEP
-# 4. Generate artifacts if suspicious/malware
+
+# 2. Read resume + attack chain
+less ./out/sample.exe_<sha12>/resume-1.txt
+
+# 3. Interactive exploration
+python rpda.py --tui /tmp/sample.exe
+
+# 4. Deep reasoning if unsure
+python rpda.py --explain /tmp/sample.exe
+
+# 5. Generate artifacts if suspicious
 python rpda.py --gen-yara --gen-harnesses --ghidra /tmp/sample.exe -o ./out
-# 5. For LLM confirmation
+
+# 6. LLM confirmation
 python rpda.py -L -V --llm-audit /tmp/sample.exe -o ./out
-# 6. Share results
-#    - resume.txt              for humans
-#    - verified.json           for scripting / SIEM ingestion
-#    - <binary>.yar            for detection deployment
 ```
+
+---
+
+## 7. Migration notes (from older versions)
+
+- Output is now per-binary (`<name>_<sha12>/`) with numbered runs — old
+  flat `analysis_YYYYMMDD_HHMMSS.json` files are not deleted but won't be
+  produced anymore.
+- `--save` is now the default. Use `--no-save` to disable.
+- New `~/.rpda/` directory: config, DB, annotations.
+- TUI requires `pip install textual`.
+- `--no-attack-chain` disables the new section.
+- `--explain` and `--tui` are new modes.
+- `--editor` and `$RPDA_EDITOR` for editor integration.
+- Old playbooks (with `requires_any` + `min_signals`) still work; new ones
+  can use `requires_all` + `when_absent`.
+- Signatures directory (`--signatures-dir`) is now expected by default at
+  `./signatures/`.
