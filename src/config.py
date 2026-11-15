@@ -1,7 +1,10 @@
-"""Global config: logging, YAML optionally, and helpers to the ambient variable"""
+"""Global config: logging, YAML optionally, and helpers to the ambient variable."""
+import json
 import logging
 import os
 import sys
+from pathlib import Path
+from typing import Dict
 try:
     import yaml as _yaml
     HAS_YAML = True
@@ -28,3 +31,16 @@ def _env_int(name: str, default: int) -> int:
         return int(v)
     except ValueError:
         return default
+def _load_rpda_config() -> Dict:
+    """Load ~/.rpda/config.json if present. Returns {} on error."""
+    path = Path.home() / '.rpda' / 'config.json'
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if isinstance(data, dict):
+            return data
+        return {}
+    except Exception:
+        return {}
+
