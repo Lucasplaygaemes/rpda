@@ -1,14 +1,26 @@
 """Interactive TUI for rpda analysis results.
-Fixes in this version:
-  - FocusableMarkdown (subclass) — Markdown não aceita can_focus no ctor
-  - VerticalScroll com can_focus=True — pane navigation funciona
-  - HelpScreen com can_focus=True + self.focus() — q/Esc FECHAM o modal
-  - top-bar com margin:0 — sem linha vazia
-  - Reopen robusto — fallback de ranking se artifacts faltarem
-  - Line comments, var renames, tag, exports (txt/c/r2/ghidra)
+Fixes aplicados (T1-T14 + editor integration):
+  - T1: query_one em modal → push_screen com callback (dismiss(value))
+  - T2: Ctrl+Shift+X → letras simples (K, L, N, V, G, H, J, S, X, R, E)
+  - T3: cursor_node.data lido no action time
+  - T4: CSS App.<layout> + add_class em App
+  - T5: escape() em strings de binário
+  - T6: itálico markdown em vez de [dim]
+  - T7: números de linha visíveis no pseudocode
+  - T9: check_action desabilita bindings no modal
+  - T10: BINDINGS apenas
+  - T12: _PANE_ORDER = widgets focáveis, walk-up de focus
+  - T14: _export_dir() monta subdiretório <name>_<sha12>/
+  - T16: xrefs avisa quando call_graph indisponível
+  - Editor: O/I integração com a2/$EDITOR + lowercase aliases
+  - Import: dedent de action_import_from_editor (era nested — bug)
+  - Suspend: refresh + refocus após suspend() para restaurar keypress
 """
 import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
 try:
@@ -17,20 +29,35 @@ try:
     from textual.widgets import Footer, Input, Markdown, Static, Tree
     from textual.binding import Binding
     from textual.screen import ModalScreen
+    from rich.markup import escape
     _TEXTUAL_OK = True
 except ImportError:
     _TEXTUAL_OK = False
+    escape = lambda s: s
 from .annotations import AnnotationStore, apply_var_renames
 def is_available() -> bool:
     return _TEXTUAL_OK
 # ----------------------------------------------------------------------
-# Session preparation
+# Session prep
 # ----------------------------------------------------------------------
 def _prepare_session(analysis_results: Dict, analyzer=None) -> Dict:
     threat = analysis_results.get('threat_analysis') or {}
     chain = analysis_results.get('attack_chain') or {}
     profile = analysis_results.get('profile') or {}
     re_ctx = analysis_results.get('re_context') or {}
+    raw_functions = analysis_results.get('functions') or []
+    legacy_corrupt = bool(raw_functions
+                          and isinstance(raw_functions[0], str))
+    if legacy_corrupt:
+        try:
+            from .config import logger
+            logger.warning(
+                "Legacy corrupt JSON detected — functions were saved as "
+                "strings (old storage.py bug). Re-run the analysis to "
+                "regenerate: rpda --tui <binary>"
+            )
+        except Exception:
+            pass
     ranked: List[Dict] = []
     if analyzer is not None:
         try:
@@ -41,16 +68,13 @@ def _prepare_session(analysis_results: Dict, analyzer=None) -> Dict:
     if not ranked:
         ranked = _rank_from_json(analysis_results)
     strings = analysis_results.get('interesting_strings') or []
-    functions = _normalize_functions(analysis_results.get('functions') or [])
+    functions = _normalize_functions(raw_functions)
     call_graph = {}
     if analyzer is not None:
         call_graph = getattr(analyzer, '_call_graph', {}) or {}
-    output_dir = str(getattr(analyzer, 'output_dir', './analysis_output')) \
-        if analyzer else './analysis_output'
     return {
         'binary_name': (analysis_results.get('binary_info') or {}).get('name', '?'),
         'binary_path': (analysis_results.get('binary_info') or {}).get('path', '?'),
-        'output_dir': output_dir,
         'sha256': ((re_ctx.get('hashes') or {}).get('sha256') or '?'),
         'verdict': threat.get('verdict', 'UNKNOWN'),
         'score': threat.get('score', 0.0),
@@ -65,12 +89,15 @@ def _prepare_session(analysis_results: Dict, analyzer=None) -> Dict:
         'mitre': threat.get('mitre_techniques') or [],
         'reasons': threat.get('reasons') or [],
         'call_graph': call_graph,
+        'legacy_corrupt': legacy_corrupt,
     }
 def _normalize_functions(functions: List) -> List[Dict]:
     out = []
     for fn in functions:
         if isinstance(fn, dict):
             out.append(fn)
+            continue
+        if isinstance(fn, str):
             continue
         out.append({
             'name': getattr(fn, 'name', '?'),
@@ -113,20 +140,21 @@ def _rank_from_json(analysis_results: Dict) -> List[Dict]:
     out.sort(key=lambda x: -x['score'])
     return out[:20]
 # ======================================================================
-# Textual widgets
+# Widgets & Modals
 # ======================================================================
 if _TEXTUAL_OK:
     class FocusableMarkdown(Markdown):
-        """Markdown que pode receber foco (para pane navigation)."""
+        """Markdown que pode receber foco."""
         can_focus = True
+    # ------------------------------------------------------------------
+    # Modals
     # ------------------------------------------------------------------
     class HelpScreen(ModalScreen):
         can_focus = True
         BINDINGS = [
-            Binding('escape', 'dismiss', 'Close'),
-            Binding('q', 'dismiss', 'Close'),
-            Binding('f1', 'dismiss', 'Close'),
-            Binding('ctrl+q', 'quit_app', 'Quit App'),
+            Binding('escape', 'close', 'Close'),
+            Binding('q', 'close', 'Close'),
+            Binding('f1', 'close', 'Close'),
         ]
         CSS = """
         HelpScreen {
@@ -154,54 +182,49 @@ if _TEXTUAL_OK:
                     Markdown(
                         "**Panes**\n"
                         "- `[` / `]` — prev/next pane\n"
-                        "- `Alt+←` / `Alt+→` — prev/next pane (backup)\n"
                         "- `Tab` / `Shift+Tab` — cycle focus\n\n"
                         "**Layout**\n"
-                        "- `w` — cycle layout\n"
-                        "- `Ctrl+L` — same as `w` (backup)\n\n"
+                        "- `w` — cycle layout (3col → 2col → focus-detail → focus-chain)\n\n"
                         "**Navigation**\n"
-                        "- `Alt+H` / `Alt+L` — back/forward in history\n"
-                        "- `Ctrl+G` — go to address\n"
+                        "- `H` / `J` — back/forward in history\n"
+                        "- `G` — go to address\n"
                         "- `Enter` — open selected\n\n"
                         "**Annotations** (saved to `~/.rpda/annotations.json`)\n"
-                        "- `Ctrl+K` — function comment\n"
-                        "- `Ctrl+Shift+K` — line comment: `<line>: <text>`\n"
-                        "- `Ctrl+N` — rename function\n"
-                        "- `Ctrl+Shift+N` — rename variable: `<old> <new>`\n"
+                        "- `K` — function comment\n"
+                        "- `L` — line comment (format: `<line>: <text>`)\n"
+                        "- `N` — rename function\n"
+                        "- `V` — rename variable (format: `<old> <new>`)\n"
                         "- `t` — cycle tag\n\n"
                         "**Actions**\n"
                         "- `y` — yank pseudocode\n"
                         "- `x` — xrefs\n"
-                        "- `g` — copy `goto <addr>` (Ghidra)\n"
+                        "- `g` — copy `goto <addr>`\n"
+                        "- `c` — copy details\n"
                         "- `d` — diff vs. saved\n"
                         "- `/` — search\n\n"
-                        "**Export**\n"
-                        "- `Ctrl+S` — `<name>_annotated.txt`\n"
-                        "- `Ctrl+Shift+S` — `<name>_annotated.c`\n"
-                        "- `Ctrl+E` — `<name>_annotated.r2`\n"
-                        "- `Ctrl+Shift+E` — `<name>_annotated_ghidra.py`\n\n"
+                        "**Export & Editor**\n"
+                        "- `S` — `<name>_annotated.txt`\n"
+                        "- `X` — `<name>_annotated.c`\n"
+                        "- `R` — `<name>_annotated.r2`\n"
+                        "- `E` — `<name>_annotated_ghidra.py`\n"
+                        "- `O` / `o` — Open in external editor\n"
+                        "- `I` / `i` — Import from external editor\n\n"
                         "**Close this help**: `Esc` / `q` / `F1`\n\n"
                         "**Quit app**: `Ctrl+Q`\n"
                     ),
                     id="help-scroll",
                 ),
-                Static("[dim]Press Esc / q / F1 to close[/dim]"),
+                Static("Press Esc / q / F1 to close", classes="dim-hint"),
                 id="help-box",
             )
         def on_mount(self):
             self.focus()
-        def action_quit_app(self):
-            self.app.exit()
-        def key_escape(self):
-            self.dismiss()
-        def key_q(self):
-            self.dismiss()
-        def key_f1(self):
+        def action_close(self):
             self.dismiss()
     # ------------------------------------------------------------------
     class PromptScreen(ModalScreen):
         can_focus = True
-        BINDINGS = [Binding('escape', 'dismiss', 'Cancel')]
+        BINDINGS = [Binding('escape', 'cancel', 'Cancel')]
         CSS = """
         PromptScreen {
             align: center middle;
@@ -222,35 +245,29 @@ if _TEXTUAL_OK:
         }
         """
         def __init__(self, title: str, placeholder: str = "",
-                     current: str = "", on_submit=None):
+                     current: str = ""):
             super().__init__()
             self._title = title
             self._placeholder = placeholder
             self._current = current
-            self._on_submit = on_submit
         def compose(self) -> ComposeResult:
             yield Vertical(
-                Static(f"[b]{self._title}[/b]", id="prompt-title"),
+                Static(f"[b]{escape(self._title)}[/b]", id="prompt-title"),
                 Input(value=self._current, placeholder=self._placeholder,
                       id="prompt-input"),
-                Static("[dim]Enter to save, Esc to cancel[/dim]"),
+                Static("Enter to save, Esc to cancel", classes="dim-hint"),
                 id="prompt-box",
             )
         def on_mount(self):
             self.query_one("#prompt-input", Input).focus()
-        def key_escape(self):
-            self.dismiss()
+        def action_cancel(self):
+            self.dismiss(None)
         def on_input_submitted(self, event: Input.Submitted):
-            if self._on_submit:
-                try:
-                    self._on_submit(event.value)
-                except Exception as e:
-                    self.app.notify(f"Error: {e}")
-            self.dismiss()
+            self.dismiss(event.value)
     # ------------------------------------------------------------------
     class SearchScreen(ModalScreen):
         can_focus = True
-        BINDINGS = [Binding('escape', 'dismiss', 'Close')]
+        BINDINGS = [Binding('escape', 'close', 'Close')]
         CSS = """
         SearchScreen {
             align: center middle;
@@ -285,14 +302,14 @@ if _TEXTUAL_OK:
                 Input(placeholder="type query, Enter to search...",
                       id="search-input"),
                 VerticalScroll(
-                    Static("", id="search-results-content"),
+                    Static("", id="search-results-content", markup=False),
                     id="search-results",
                 ),
                 id="search-box",
             )
         def on_mount(self):
             self.query_one("#search-input", Input).focus()
-        def key_escape(self):
+        def action_close(self):
             self.dismiss()
         def on_input_submitted(self, event: Input.Submitted):
             q = (event.value or '').strip().lower()
@@ -301,14 +318,16 @@ if _TEXTUAL_OK:
             results = []
             for s in self.session['strings']:
                 if q in (s.get('string', '') or '').lower():
-                    results.append(f"[{s.get('kind', '?'):12s}] "
-                                   f"{s.get('vaddr', '?'):>10s}  "
-                                   f"{s.get('string', '')[:80]}")
+                    results.append(
+                        f"[{s.get('kind', '?'):12s}] "
+                        f"{s.get('vaddr', '?'):>10s}  "
+                        f"{s.get('string', '')[:80]}")
             for fn in self.session['functions']:
                 if q in (fn.get('name', '') or '').lower():
-                    results.append(f"[function  ] "
-                                   f"{fn.get('address', '?'):>10s}  "
-                                   f"{fn.get('name', '')[:80]}")
+                    results.append(
+                        f"[function  ] "
+                        f"{fn.get('address', '?'):>10s}  "
+                        f"{fn.get('name', '')[:80]}")
             for kind, items in self.session['iocs'].items():
                 if not isinstance(items, list):
                     continue
@@ -316,7 +335,7 @@ if _TEXTUAL_OK:
                     v = it.get('value', '') if isinstance(it, dict) else str(it)
                     if q in v.lower():
                         results.append(f"[{kind:10s}] {v[:100]}")
-            body = "\n".join(results[:200]) or "[dim]No matches[/dim]"
+            body = "\n".join(results[:200]) or "No matches"
             self.query_one("#search-results-content", Static).update(body)
     # ==================================================================
     # Main App
@@ -345,6 +364,7 @@ if _TEXTUAL_OK:
             height: 1fr;
             padding: 0 1;
         }
+        #chain-pane:focus-within,
         #detail-pane:focus-within,
         #ioc-pane:focus-within {
             border: round $accent;
@@ -355,68 +375,73 @@ if _TEXTUAL_OK:
             text-style: bold;
             padding: 0 1;
         }
+        .dim-hint {
+            color: $text-muted;
+            padding: 1 0;
+        }
         Tree {
             background: $surface;
         }
         Footer {
             background: $panel;
         }
-        Screen.layout-2col #main-grid {
+        App.layout-2col #main-grid {
             grid-columns: 35 1fr 0;
         }
-        Screen.layout-2col #ioc-pane {
+        App.layout-2col #ioc-pane {
             display: none;
         }
-        Screen.layout-focus-detail #main-grid {
-            grid-columns: 0 1fr 0;
+        App.layout-focus-detail #main-grid {
+            grid-size: 1 1;
+            grid-columns: 1fr;
         }
-        Screen.layout-focus-detail #chain-pane,
-        Screen.layout-focus-detail #ioc-pane {
+        App.layout-focus-detail #chain-pane,
+        App.layout-focus-detail #ioc-pane {
             display: none;
         }
-        Screen.layout-focus-chain #main-grid {
+        App.layout-focus-chain #main-grid {
             grid-columns: 1fr 0 0;
         }
-        Screen.layout-focus-chain #detail-pane,
-        Screen.layout-focus-chain #ioc-pane {
+        App.layout-focus-chain #detail-pane,
+        App.layout-focus-chain #ioc-pane {
             display: none;
         }
         """
         BINDINGS = [
-            Binding('ctrl+q', 'quit', 'Quit'),
             Binding('q', 'quit', 'Quit'),
+            Binding('ctrl+q', 'quit_force', 'Quit', priority=True),
             Binding('?', 'help', 'Help'),
             Binding('f1', 'help', 'Help'),
             Binding('/', 'search', 'Search'),
             Binding('g', 'ghidra_goto', 'Ghidra'),
             Binding('c', 'copy_details', 'Copy'),
             Binding('d', 'diff', 'Diff'),
-            # Pane nav
-            Binding('[', 'pane_prev', '< Pane', priority=True),
-            Binding(']', 'pane_next', 'Pane >', priority=True),
-            Binding('alt+left', 'pane_prev', '< Pane', priority=True),
-            Binding('alt+right', 'pane_next', 'Pane >', priority=True),
-            # Layout
-            Binding('w', 'cycle_layout', 'Layout', priority=True),
-            Binding('ctrl+l', 'cycle_layout', 'Layout', priority=True),
+            Binding('[', 'pane_prev', '< Pane'),
+            Binding(']', 'pane_next', 'Pane >'),
+            Binding('w', 'cycle_layout', 'Layout'),
             # Annotations
-            Binding('ctrl+k', 'add_comment', 'Comment', priority=True),
-            Binding('ctrl+shift+k', 'add_line_comment', 'Line', priority=True),
-            Binding('ctrl+n', 'rename_function', 'Rename', priority=True),
-            Binding('ctrl+shift+n', 'rename_var', 'Var', priority=True),
+            Binding('K', 'add_comment', 'Comment'),
+            Binding('L', 'add_line_comment', 'Line'),
+            Binding('N', 'rename_function', 'Rename'),
+            Binding('V', 'rename_var', 'Var'),
             Binding('t', 'cycle_tag', 'Tag'),
             # Navigation
-            Binding('ctrl+g', 'goto_address', 'GoTo', priority=True),
-            Binding('alt+h', 'history_back', '< Back', priority=True),
-            Binding('alt+l', 'history_forward', 'Fwd >', priority=True),
+            Binding('G', 'goto_address', 'GoTo'),
+            Binding('H', 'history_back', '< Back'),
+            Binding('J', 'history_forward', 'Fwd >'),
             # Actions
             Binding('y', 'yank_pseudocode', 'Yank'),
             Binding('x', 'show_xrefs', 'Xrefs'),
-            # Export
-            Binding('ctrl+s', 'export_txt', 'Export txt', priority=True),
-            Binding('ctrl+shift+s', 'export_c', 'Export c', priority=True),
-            Binding('ctrl+e', 'export_r2', 'Export r2', priority=True),
-            Binding('ctrl+shift+e', 'export_ghidra', 'Export Ghidra', priority=True),
+            # Export & Editor
+            Binding('S', 'export_txt', 'Export txt'),
+            Binding('X', 'export_c', 'Export c'),
+            Binding('R', 'export_r2', 'Export r2'),
+            Binding('E', 'export_ghidra', 'Export Ghidra'),
+            Binding('O', 'open_in_editor', 'Editor'),
+            Binding('I', 'import_from_editor', 'Import'),
+            # Lowercase aliases — some terminals don't distinguish Shift
+            Binding('o', 'open_in_editor', '', show=False),
+            Binding('i', 'import_from_editor', '', show=False),
         ]
         _PANE_ORDER = ['#chain-tree', '#detail-md', '#ioc-md']
         _LAYOUTS = ['layout-3col', 'layout-2col',
@@ -433,6 +458,35 @@ if _TEXTUAL_OK:
             self._annotations = AnnotationStore()
             self._sha = session.get('sha256', '?')
             self._layout_idx = 0
+            # Editor integration
+            self._cli_editor: Optional[str] = None
+            self._rpda_config: Dict = {}
+            try:
+                from .config import _load_rpda_config
+                self._rpda_config = _load_rpda_config()
+            except Exception:
+                self._rpda_config = {}
+            self._editor_last_path: Optional[Path] = None
+            self._editor_single_addr: Optional[str] = None
+            self._building_tree: bool = False
+        # ----------------------------------------------------------
+        # Global binding check — T9 + T10
+        # ----------------------------------------------------------
+        def check_action(self, action: str, parameters: tuple):
+            modal_active = len(self.screen_stack) > 1
+            if modal_active:
+                if action in ('quit', 'help', 'cycle_layout',
+                              'pane_prev', 'pane_next',
+                              'ghidra_goto', 'copy_details', 'diff',
+                              'add_comment', 'add_line_comment',
+                              'rename_function', 'rename_var', 'cycle_tag',
+                              'goto_address', 'history_back', 'history_forward',
+                              'yank_pseudocode', 'show_xrefs',
+                              'export_txt', 'export_c', 'export_r2',
+                              'export_ghidra', 'open_in_editor',
+                              'import_from_editor', 'search'):
+                    return False
+            return True
         # ----------------------------------------------------------
         # Compose
         # ----------------------------------------------------------
@@ -445,10 +499,10 @@ if _TEXTUAL_OK:
             else:
                 color = 'green'
             yield Static(
-                f"[b]{s['binary_name']}[/b]  |  "
-                f"[{color}]{s['verdict']}[/] "
+                f"[b]{escape(s['binary_name'])}[/b]  |  "
+                f"[{color}]{escape(s['verdict'])}[/] "
                 f"(score {s['score']:.1f}, evidence={s['evidence']})  |  "
-                f"lang={s['language']} fw={s['framework']}  |  "
+                f"lang={escape(s['language'])} fw={escape(s['framework'])}  |  "
                 f"sha256={s['sha256'][:16]}...",
                 id="top-bar",
             )
@@ -464,7 +518,7 @@ if _TEXTUAL_OK:
                     yield FocusableMarkdown("", id="ioc-md")
             yield Footer()
         def on_mount(self):
-            self.add_class('layout-3col')
+            self._main_screen = self.screen
             tree = self.query_one("#chain-tree", Tree)
             self._build_tree(tree)
             self._update_ioc_pane()
@@ -492,42 +546,50 @@ if _TEXTUAL_OK:
                 return '[cyan]*[/] '
             return ''
         def _build_tree(self, tree: Tree):
-            tree.clear()
-            tree.show_root = False
-            chain = self.session['chain'] or {}
-            if chain.get('phases'):
-                chain_node = tree.root.add("ATTACK CHAIN", expand=True)
-                for phase in chain['phases']:
-                    label = f"{phase['label']} ({len(phase['steps'])})"
-                    phase_node = chain_node.add(label, expand=False)
-                    for step in phase['steps']:
-                        detail = step.get('detail', '?')
-                        conf = step.get('confidence', '?')
-                        phase_node.add_leaf(
-                            f"[{conf}] {detail[:60]}",
-                            data={'type': 'chain_step',
-                                  'detail': detail,
-                                  'confidence': conf,
-                                  'phase': phase['phase']})
-            ranking = self.session['ranking']
-            if ranking:
-                rank_node = tree.root.add("START HERE", expand=True)
-                for i, item in enumerate(ranking[:15], 1):
-                    addr = item.get('address', '')
-                    display = self._display_name(addr, item['function'])
-                    tag_pfx = self._tag_prefix(addr)
-                    label = (f"{i:2d}. [{item['score']:5.1f}] "
-                             f"{tag_pfx}{display[:40]}")
-                    rank_node.add_leaf(
-                        label,
-                        data={'type': 'ranking',
-                              'function': item['function'],
-                              'address': addr,
-                              'score': item['score'],
-                              'reasons': item.get('reasons', [])})
-            else:
-                tree.root.add_leaf(
-                    "[dim]No ranking available — no artifacts[/dim]")
+            self._building_tree = True
+            try:
+                tree.clear()
+                tree.show_root = False
+                chain = self.session['chain'] or {}
+                if chain.get('phases'):
+                    chain_node = tree.root.add("ATTACK CHAIN", expand=True)
+                    for phase in chain['phases']:
+                        label = (f"{escape(phase['label'])} "
+                                 f"({len(phase['steps'])})")
+                        phase_node = chain_node.add(label, expand=False)
+                        for step in phase['steps']:
+                            detail = step.get('detail', '?')
+                            conf = step.get('confidence', '?')
+                            phase_node.add_leaf(
+                                f"[{escape(conf)}] {escape(detail[:60])}",
+                                data={'type': 'chain_step',
+                                      'detail': detail,
+                                      'confidence': conf,
+                                      'phase': phase['phase']})
+                ranking = self.session['ranking']
+                if ranking:
+                    rank_node = tree.root.add("START HERE", expand=True)
+                    for i, item in enumerate(ranking[:15], 1):
+                        addr = item.get('address', '')
+                        display = self._display_name(addr, item['function'])
+                        tag_pfx = self._tag_prefix(addr)
+                        label = (f"{i:2d}. [{item['score']:5.1f}] "
+                                 f"{tag_pfx}{escape(display[:40])}")
+                        rank_node.add_leaf(
+                            label,
+                            data={'type': 'ranking',
+                                  'function': item['function'],
+                                  'address': addr,
+                                  'score': item['score'],
+                                  'reasons': item.get('reasons', [])})
+                else:
+                    if self.session.get('legacy_corrupt'):
+                        tree.root.add_leaf(
+                            "Legacy corrupt JSON — re-run: rpda --tui <binary>")
+                    else:
+                        tree.root.add_leaf("No ranking available")
+            finally:
+                self._building_tree = False
         def _refresh_tree(self):
             tree = self.query_one("#chain-tree", Tree)
             self._build_tree(tree)
@@ -537,6 +599,18 @@ if _TEXTUAL_OK:
             if not data:
                 return
             self._push_history(data)
+            self.selected = data
+            if data['type'] == 'ranking':
+                self._show_ranking(data)
+            elif data['type'] == 'chain_step':
+                self._show_chain_step(data)
+        def on_tree_node_highlighted(self, event: Tree.NodeHighlighted):
+            """Auto-load detail when cursor moves (arrows)."""
+            if getattr(self, '_building_tree', False):
+                return
+            data = event.node.data
+            if not data:
+                return
             self.selected = data
             if data['type'] == 'ranking':
                 self._show_ranking(data)
@@ -577,21 +651,27 @@ if _TEXTUAL_OK:
                       if self._sha != '?' else {})
                 vr = (self._annotations.get_var_renames(self._sha, addr)
                       if self._sha != '?' else {})
-                rendered = apply_var_renames(code[:100], vr)
-                lines = []
+                rendered = apply_var_renames(code[:150], vr)
+                md.append(f"\n**Pseudocode** "
+                          f"({decompiler}, {len(code)} lines):")
+                md.append("```c")
                 for i, line in enumerate(rendered, start=1):
+                    if len(line) > 100:
+                        chunks = [line[j:j + 100]
+                                  for j in range(0, len(line), 100)]
+                        md.append(f"{i:4d}  {chunks[0]}")
+                        for chunk in chunks[1:]:
+                            md.append(f"      {chunk}")
+                    else:
+                        md.append(f"{i:4d}  {line}")
                     cmt = lc.get(str(i))
                     if cmt:
-                        line = line + f"  // [rpda] {cmt}"
-                    lines.append(line)
-                md.append(f"\n**Pseudocode** ({decompiler}, {len(code)} lines):")
-                md.append("```c")
-                md.extend(lines)
-                if len(code) > 100:
-                    md.append(f"// ... ({len(code) - 100} more lines)")
+                        md.append(f"      // [rpda] {cmt}")
+                if len(code) > 150:
+                    md.append(f"      // ... ({len(code) - 150} more lines)")
                 md.append("```")
-            md.append("\n[dim]ctrl+k=comment | ctrl+shift+k=line | "
-                      "ctrl+n=rename | ctrl+shift+n=var | t=tag | y=yank | x=xrefs[/dim]")
+            md.append("\n*K=comment | L=line | N=rename | V=var | t=tag | "
+                      "y=yank | x=xrefs | O=editor | I=import*")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
         def _show_chain_step(self, data: Dict):
             md = [
@@ -610,7 +690,7 @@ if _TEXTUAL_OK:
                 md.append("\n**Top signals**:")
                 for r in self.session['reasons'][:5]:
                     md.append(f"- {r}")
-            md.append("\n[dim]Select an item from the tree.[/dim]")
+            md.append("\n*Select an item from the tree.*")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
         def _update_ioc_pane(self):
             md = []
@@ -624,8 +704,17 @@ if _TEXTUAL_OK:
                 for it in items[:5]:
                     v = it.get('value', '?') if isinstance(it, dict) else str(it)
                     md.append(f"- `{v[:80]}`")
+            hashes = iocs.get('hashes') or {}
+            if isinstance(hashes, dict):
+                for k, items in hashes.items():
+                    if isinstance(items, list) and items:
+                        total += len(items)
+                        md.append(f"**{k.upper()}** ({len(items)}):")
+                        for it in items[:3]:
+                            v = it.get('value', '?') if isinstance(it, dict) else str(it)
+                            md.append(f"- `{v}`")
             if total == 0:
-                md.append("[dim]No IOCs.[/dim]")
+                md.append("*No IOCs.*")
             if self.session['mitre']:
                 md.append("\n**MITRE ATT&CK**:")
                 for m in self.session['mitre']:
@@ -637,7 +726,7 @@ if _TEXTUAL_OK:
                     return fn
             return None
         # ----------------------------------------------------------
-        # Pane navigation
+        # Pane navigation — T12
         # ----------------------------------------------------------
         def _pane_widgets(self) -> List:
             out = []
@@ -676,14 +765,20 @@ if _TEXTUAL_OK:
             idx = self._current_pane_idx(panes)
             panes[(idx - 1) % len(panes)].focus()
         # ----------------------------------------------------------
-        # Layout cycle
+        # Layout cycle — T4
         # ----------------------------------------------------------
         def action_cycle_layout(self):
             for l in self._LAYOUTS:
-                self.remove_class(l)
+                try:
+                    self.remove_class(l)
+                except Exception:
+                    pass
             self._layout_idx = (self._layout_idx + 1) % len(self._LAYOUTS)
             new_layout = self._LAYOUTS[self._layout_idx]
-            self.add_class(new_layout)
+            try:
+                self.add_class(new_layout)
+            except Exception:
+                pass
             self.notify(f"Layout: {new_layout.replace('layout-', '')}")
         # ----------------------------------------------------------
         # History
@@ -715,8 +810,10 @@ if _TEXTUAL_OK:
             elif item.get('type') == 'chain_step':
                 self._show_chain_step(item)
         # ----------------------------------------------------------
-        # Actions
+        # Basic actions
         # ----------------------------------------------------------
+        def action_quit_force(self):
+            self.exit()
         def action_help(self):
             self.push_screen(HelpScreen())
         def action_search(self):
@@ -770,52 +867,71 @@ if _TEXTUAL_OK:
                     md.append("\n**New**:")
                     for v in delta['new'][:10]:
                         md.append(f"- [{v.get('severity', 0):.1f}] "
-                                  f"{v.get('type', '?')} — {v.get('function', '?')}")
+                                  f"{v.get('type', '?')} - {v.get('function', '?')}")
                 if delta['fixed']:
                     md.append("\n**Fixed**:")
                     for v in delta['fixed'][:10]:
                         md.append(f"- [{v.get('severity', 0):.1f}] "
-                                  f"{v.get('type', '?')} — {v.get('function', '?')}")
+                                  f"{v.get('type', '?')} - {v.get('function', '?')}")
                 self.query_one("#detail-md", Markdown).update("\n".join(md))
             except Exception as e:
                 self.notify(f"Diff failed: {e}")
         # ----------------------------------------------------------
-        # Annotations
+        # Selection helper — T3
         # ----------------------------------------------------------
         def _require_selection(self) -> Optional[str]:
-            if not self.selected or self._sha == '?':
-                self.notify("Nothing selected / no SHA256")
-                return None
-            addr = self.selected.get('address') or ''
-            if not addr:
-                self.notify("Selection has no address")
-                return None
-            return addr
+            try:
+                tree = self.query_one("#chain-tree", Tree)
+                node = tree.cursor_node
+                if node and node.data and node.data.get('type') == 'ranking':
+                    self.selected = node.data
+                    addr = node.data.get('address')
+                    if addr:
+                        return addr
+            except Exception:
+                pass
+            if self.selected and self.selected.get('type') == 'ranking':
+                addr = self.selected.get('address')
+                if addr:
+                    return addr
+            self.notify("No function selected — press Enter on a function")
+            return None
+        # ----------------------------------------------------------
+        # Annotations — T1
+        # ----------------------------------------------------------
         def action_add_comment(self):
             addr = self._require_selection()
             if not addr:
                 return
             current = self._annotations.get_comment(self._sha, addr) or ''
-            def save(text):
-                self._annotations.set_comment(self._sha, addr, text)
+            def on_close(value):
+                if value is None:
+                    return
+                self._annotations.set_comment(self._sha, addr, value)
                 self.notify(f"Comment saved for {addr}")
                 if self.selected.get('type') == 'ranking':
                     self._show_ranking(self.selected)
-            self.push_screen(PromptScreen(
-                f"Comment for {addr}", "note...", current, save))
+            self.push_screen(
+                PromptScreen(f"Comment for {addr}", "note...", current),
+                on_close,
+            )
         def action_rename_function(self):
             addr = self._require_selection()
             if not addr:
                 return
             current = self._annotations.get_name(self._sha, addr) or ''
-            def save(text):
-                self._annotations.set_name(self._sha, addr, text)
-                self.notify(f"Renamed {addr} -> {text or '(cleared)'}")
+            def on_close(value):
+                if value is None:
+                    return
+                self._annotations.set_name(self._sha, addr, value)
+                self.notify(f"Renamed {addr} -> {value or '(cleared)'}")
                 self._refresh_tree()
                 if self.selected.get('type') == 'ranking':
                     self._show_ranking(self.selected)
-            self.push_screen(PromptScreen(
-                f"Rename {addr}", "new_name", current, save))
+            self.push_screen(
+                PromptScreen(f"Rename {addr}", "new_name", current),
+                on_close,
+            )
         def action_cycle_tag(self):
             addr = self._require_selection()
             if not addr:
@@ -835,8 +951,10 @@ if _TEXTUAL_OK:
             addr = self._require_selection()
             if not addr:
                 return
-            def save(text):
-                text = (text or '').strip()
+            def on_close(value):
+                if value is None:
+                    return
+                text = (value or '').strip()
                 if not text:
                     return
                 m = re.match(r'^\s*(\d+)\s*[:=]\s*(.*)$', text)
@@ -850,15 +968,19 @@ if _TEXTUAL_OK:
                 self.notify(f"Line {line_no} comment saved")
                 if self.selected.get('type') == 'ranking':
                     self._show_ranking(self.selected)
-            self.push_screen(PromptScreen(
-                f"Line comment for {addr} — <line>: <text>",
-                "5: decrypt loop", "", save))
+            self.push_screen(
+                PromptScreen(f"Line comment for {addr} - <line>: <text>",
+                             "5: decrypt loop", ""),
+                on_close,
+            )
         def action_rename_var(self):
             addr = self._require_selection()
             if not addr:
                 return
-            def save(text):
-                text = (text or '').strip()
+            def on_close(value):
+                if value is None:
+                    return
+                text = (value or '').strip()
                 if not text:
                     return
                 parts = text.split(None, 1)
@@ -870,22 +992,23 @@ if _TEXTUAL_OK:
                 self.notify(f"Renamed var {old} -> {new}")
                 if self.selected.get('type') == 'ranking':
                     self._show_ranking(self.selected)
-            self.push_screen(PromptScreen(
-                f"Var rename for {addr} — <old> <new>",
-                "arg_0 buffer", "", save))
+            self.push_screen(
+                PromptScreen(f"Var rename for {addr} - <old> <new>",
+                             "arg_0 buffer", ""),
+                on_close,
+            )
         # ----------------------------------------------------------
-        # Go to
+        # Go to address
         # ----------------------------------------------------------
         def action_goto_address(self):
-            def go(text):
-                text = (text or '').strip()
+            def on_close(value):
+                if value is None:
+                    return
+                text = (value or '').strip()
                 if not text:
                     return
                 try:
-                    if text.lower().startswith('0x'):
-                        target = hex(int(text, 16))
-                    else:
-                        target = hex(int(text, 16))
+                    target = hex(int(text, 16))
                 except ValueError:
                     self.notify(f"Invalid address: {text}")
                     return
@@ -904,8 +1027,10 @@ if _TEXTUAL_OK:
                     self.notify(f"Jumped to {fn.get('name', '?')} @ {target}")
                 else:
                     self.notify(f"No function at {target}")
-            self.push_screen(PromptScreen(
-                "Go to address", "0x1800011a4", "", go))
+            self.push_screen(
+                PromptScreen("Go to address", "0x1800011a4", ""),
+                on_close,
+            )
         # ----------------------------------------------------------
         # Yank + xrefs
         # ----------------------------------------------------------
@@ -939,6 +1064,10 @@ if _TEXTUAL_OK:
                 self.notify("Selection has no address")
                 return
             cg = self.session.get('call_graph') or {}
+            if not cg or not cg.get('forward') and not cg.get('reverse'):
+                self.notify("Call graph not available "
+                            "(loaded from JSON — no live analyzer)")
+                return
             fwd = cg.get('forward') or {}
             rev = cg.get('reverse') or {}
             callers = sorted(rev.get(addr, []))
@@ -960,60 +1089,300 @@ if _TEXTUAL_OK:
                 md.append(f"- `{c}`  {name}")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
         # ----------------------------------------------------------
-        # Exports
+        # Exports — T14
         # ----------------------------------------------------------
         def _export_dir(self) -> Path:
-            out = Path(self.session.get('output_dir', './analysis_output'))
-            out.mkdir(parents=True, exist_ok=True)
-            return out
+            if self.analyzer is not None:
+                base = Path(getattr(self.analyzer, 'output_dir',
+                                    self.session.get('output_dir',
+                                                     './analysis_output')))
+            else:
+                base = Path(self.session.get('output_dir',
+                                             './analysis_output'))
+            sha = self.session.get('sha256', '?')
+            if sha and sha != '?':
+                safe = re.sub(r'[^A-Za-z0-9_.-]', '_',
+                              self.session.get('binary_name', 'binary'))
+                sub = base / f"{safe}_{sha[:12]}"
+                sub.mkdir(parents=True, exist_ok=True)
+                return sub
+            base.mkdir(parents=True, exist_ok=True)
+            return base
         def _safe_name(self) -> str:
             name = self.session.get('binary_name', 'binary')
             return re.sub(r'[^A-Za-z0-9_.-]', '_', name)
+        def _has_annotations(self) -> bool:
+            if self._sha == '?':
+                return False
+            try:
+                return bool(self._annotations.all_for(self._sha))
+            except Exception:
+                return False
+        def _export_guard(self) -> bool:
+            if not self._has_annotations():
+                self.notify("Nothing to export — no annotations yet")
+                return False
+            return True
         def action_export_txt(self):
+            if not self._export_guard():
+                return
             try:
                 text = self._annotations.export_text(
                     self._sha, self.session['functions'])
                 path = self._export_dir() / f"{self._safe_name()}_annotated.txt"
                 path.write_text(text, encoding='utf-8')
-                self.notify(f"Saved {path}")
+                self.notify(f"Saved {path.name}")
             except Exception as e:
                 self.notify(f"Export failed: {e}")
         def action_export_c(self):
+            if not self._export_guard():
+                return
             try:
                 text = self._annotations.export_c(
                     self._sha, self.session['functions'])
                 path = self._export_dir() / f"{self._safe_name()}_annotated.c"
                 path.write_text(text, encoding='utf-8')
-                self.notify(f"Saved {path}")
+                self.notify(f"Saved {path.name}")
             except Exception as e:
                 self.notify(f"Export failed: {e}")
         def action_export_r2(self):
+            if not self._export_guard():
+                return
             try:
                 text = self._annotations.export_r2(self._sha)
                 path = self._export_dir() / f"{self._safe_name()}_annotated.r2"
                 path.write_text(text, encoding='utf-8')
-                self.notify(f"Saved {path}")
+                self.notify(f"Saved {path.name}")
             except Exception as e:
                 self.notify(f"Export failed: {e}")
         def action_export_ghidra(self):
+            if not self._export_guard():
+                return
             try:
                 text = self._annotations.export_ghidra(self._sha)
                 path = (self._export_dir()
                         / f"{self._safe_name()}_annotated_ghidra.py")
                 path.write_text(text, encoding='utf-8')
-                self.notify(f"Saved {path}")
+                self.notify(f"Saved {path.name}")
             except Exception as e:
                 self.notify(f"Export failed: {e}")
+        # ----------------------------------------------------------
+        # Editor integration
+        # ----------------------------------------------------------
+        def _resolve_editor(self) -> Optional[str]:
+            if self._cli_editor:
+                return self._cli_editor
+            env = os.environ.get('RPDA_EDITOR')
+            if env:
+                return env
+            cfg_editor = self._rpda_config.get('editor')
+            if cfg_editor:
+                return cfg_editor
+            for var in ('EDITOR', 'VISUAL'):
+                val = os.environ.get(var)
+                if val:
+                    return val
+            for candidate in ('a2', 'nano', 'vim', 'vi'):
+                found = shutil.which(candidate)
+                if found:
+                    return found
+            return None
+        def _resolve_editor_args(self) -> List[str]:
+            raw = self._rpda_config.get('editor_args') or []
+            if not isinstance(raw, list):
+                return []
+            return [str(a) for a in raw]
+        def _get_selected_addr(self) -> Optional[str]:
+            try:
+                tree = self.query_one("#chain-tree", Tree)
+                node = tree.cursor_node
+                if node and node.data and node.data.get('type') == 'ranking':
+                    return node.data.get('address')
+            except Exception:
+                pass
+            if self.selected and self.selected.get('type') == 'ranking':
+                return self.selected.get('address')
+            return None
+        def action_open_in_editor(self):
+            addr = self._get_selected_addr()
+            try:
+                if addr:
+                    text = self._annotations.export_c_function(
+                        self._sha, addr, self.session['functions'])
+                    safe_addr = re.sub(r'[^A-Za-z0-9_.-]', '_', addr)
+                    path = (self._export_dir()
+                            / f"{self._safe_name()}_{safe_addr}.c")
+                else:
+                    if not self._export_guard():
+                        return
+                    text = self._annotations.export_c(
+                        self._sha, self.session['functions'])
+                    path = (self._export_dir()
+                            / f"{self._safe_name()}_annotated.c")
+                path.write_text(text, encoding='utf-8')
+            except Exception as e:
+                self.notify(f"Export failed: {e}")
+                return
+            self._editor_last_path = path
+            self._editor_single_addr = addr
+            editor = self._resolve_editor()
+            if not editor:
+                self.notify(f"File at {path.name} — no editor found")
+                return
+            extra_args = self._resolve_editor_args()
+            cmd = [editor] + extra_args + [str(path)]
+            try:
+                with self.suspend():
+                    rc = subprocess.call(cmd)
+                # Wake up: force redraw + refocus so next keypress lands
+                try:
+                    import time as _time
+                    _time.sleep(0.05)
+                    self.refresh(layout=True)
+                    self.query_one("#chain-tree", Tree).focus()
+                except Exception:
+                    pass
+                scope = f" ({addr})" if addr else ""
+                self.notify(
+                    f"Editor closed (rc={rc}){scope}. Press I to reimport.")
+            except FileNotFoundError:
+                self.notify(f"Editor not found: {editor}")
+            except Exception as e:
+                self.notify(f"Editor failed: {e}")
+        def action_import_from_editor(self):
+            import datetime as _dt
+            debug_path = Path.home() / '.rpda' / 'import_debug.log'
+            debug_path.parent.mkdir(parents=True, exist_ok=True)
+            def _log(msg):
+                try:
+                    with debug_path.open('a', encoding='utf-8') as f:
+                        f.write(f"[{_dt.datetime.now().isoformat()}] {msg}\n")
+                except Exception:
+                    pass
+            _log("=" * 60)
+            _log("action_import_from_editor CALLED")
+            _log(f"  _editor_last_path = {self._editor_last_path!r}")
+            _log(f"  _editor_single_addr = {self._editor_single_addr!r}")
+            _log(f"  _sha = {self._sha!r}")
+            _log(f"  selected = {self.selected!r}")
+            path = None
+            source = None
+            # 1) Preferred: file we just opened via O
+            try:
+                if (self._editor_last_path
+                        and Path(self._editor_last_path).exists()):
+                    path = Path(self._editor_last_path)
+                    source = "editor_last_path"
+            except Exception as e:
+                _log(f"  check editor_last_path failed: {e}")
+            if not path:
+                # 2) Fallback: full-file export
+                try:
+                    full = (self._export_dir()
+                            / f"{self._safe_name()}_annotated.c")
+                    _log(f"  fallback1: {full} exists={full.exists()}")
+                    if full.exists():
+                        path = full
+                        source = "full_export"
+                except Exception as e:
+                    _log(f"  fallback1 failed: {e}")
+            if not path:
+                # 3) Last resort: most recently modified single-func .c
+                try:
+                    export_dir = self._export_dir()
+                    _log(f"  fallback2: glob in {export_dir}")
+                    c_files = sorted(
+                        export_dir.glob(f"{self._safe_name()}_*.c"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    _log(f"  glob found {len(c_files)}: "
+                         f"{[p.name for p in c_files[:5]]}")
+                    if c_files:
+                        path = c_files[0]
+                        source = "glob"
+                        self._editor_last_path = path
+                        if not self._editor_single_addr:
+                            parts = path.stem.split('_')
+                            if len(parts) >= 2:
+                                cand = parts[-1]
+                                if cand.startswith('0x'):
+                                    self._editor_single_addr = cand
+                except Exception as e:
+                    _log(f"  fallback2 failed: {e}")
+            _log(f"  chosen path = {path!r} (source={source})")
+            if not path:
+                _log("  ABORT: no .c file found")
+                self.notify("No .c file to import — press O first")
+                return
+            target_addr = self._editor_single_addr
+            if not target_addr and self.selected \
+                    and self.selected.get('type') == 'ranking':
+                target_addr = self.selected.get('address')
+            _log(f"  target_addr = {target_addr!r}")
+            _log(f"  file size = {path.stat().st_size} bytes")
+            try:
+                _log(f"  first 200 chars: {path.read_text(encoding='utf-8', errors='ignore')[:200]!r}")
+            except Exception as e:
+                _log(f"  preview failed: {e}")
+            try:
+                _log("  calling import_c...")
+                n = self._annotations.import_c(
+                    self._sha, path, self.session['functions'])
+                _log(f"  import_c returned n={n}")
+            except Exception as e:
+                _log(f"  EXCEPTION in import_c: {type(e).__name__}: {e}")
+                import traceback
+                _log(traceback.format_exc())
+                self.notify(f"Import failed: {e}")
+                return
+            self.notify(f"Reimported {n} function(s) from {path.name}")
+            _log(f"  notify: Reimported {n} from {path.name}")
+            self._refresh_tree()
+            if target_addr:
+                for item in self.session['ranking']:
+                    if item.get('address') == target_addr:
+                        self.selected = {
+                            'type': 'ranking',
+                            'function': item['function'],
+                            'address': target_addr,
+                            'score': item['score'],
+                            'reasons': item.get('reasons', []),
+                        }
+                        self._show_ranking(self.selected)
+                        _log(f"  jumped to {target_addr}")
+                        return
+            if self.session['ranking']:
+                item = self.session['ranking'][0]
+                self.selected = {
+                    'type': 'ranking',
+                    'function': item['function'],
+                    'address': item['address'],
+                    'score': item['score'],
+                    'reasons': item.get('reasons', []),
+                }
+                self._show_ranking(self.selected)
+                _log(f"  jumped to first ranking item {item['address']}")
 # ----------------------------------------------------------------------
 # Public entrypoint
 # ----------------------------------------------------------------------
-def run_tui(analysis_results: Dict, analyzer=None) -> int:
+def run_tui(analysis_results: Dict, analyzer=None,
+            editor: Optional[str] = None) -> int:
+    """Run the TUI. Returns 0 on success, 1 on failure."""
     if not _TEXTUAL_OK:
         print("Error: textual not installed.")
         print("Install with:  pip install textual")
         return 1
-    session = _prepare_session(analysis_results, analyzer)
-    app = RpdaApp(session, analysis_results, analyzer)
-    app.run()
-    return 0
+    try:
+        session = _prepare_session(analysis_results, analyzer)
+        app = RpdaApp(session, analysis_results, analyzer)
+        if editor:
+            app._cli_editor = editor
+        app.run()
+        return 0
+    except Exception as e:
+        print(f"TUI failed: {e}")
+        import traceback
+        traceback.print_exc()
+        return 1
 
