@@ -1,96 +1,151 @@
 # Architecture
 
-How RPDA analyzes a binary, in enough detail to reason about false
-positives, tune thresholds, or contribute code.
+How RPDA analyzes a binary, in enough detail to reason about false positives, tune thresholds, or contribute code.
+
 ---
 
 ## 1. Pipeline overview
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│  rpda.py                                                     │
-│                                                              │
-│  Pass 0 — pre-analysis                                       │
-│      ├─ connect to Radare2 (r2pipe or r2mini)                │
-│      ├─ mitigations: iIj                                     │
-│      ├─ call graph: agCj                                     │
-│      ├─ reachability: BFS from main / _start / exports       │
-│      └─ function list: aa; aflj                              │
-│                                                              │
-│  Pass 1 — per-function analysis                              │
-│      ├─ decompile: pdg → pdd → pdc → pdf                     │
-│      ├─ AST when possible: pdgj / pddj / pdcj                │
-│      ├─ stack layout: afvj / afvd                            │
-│      ├─ intraprocedural taint: sources → assignments → sinks │
-│      ├─ sink detection (regex + AST)                         │
-│      ├─ semantic sink analysis (buffer size vs args)         │
-│      ├─ UAF / double-free (intraprocedural)                  │
-│      └─ severity scoring (type + confidence + mitigations)   │
-│                                                              │
-│  Pass 2 — interprocedural taint (1 level)                    │
-│      └─ propagate caller → callee param taint                │
-│                                                              │
-│  Pass 3 — re-scoring                                         │
-│      ├─ reachability adjustment                              │
-│      ├─ interproc taint adjustment                           │
-│      └─ cross-decompiler agreement check                     │
-│                                                              │
-│  Pass 4 — threat classification                              │
-│      ├─ packing (sections, entropy, entry point)             │
-│      ├─ crypto constants + strings                           │
-│      ├─ IOCs (URLs, IPs, domains, mutexes, registry, paths)  │
-│      ├─ persistence / anti-debug / injection with xrefs      │
-│      ├─ shellcode patterns                                   │
-│      ├─ score + verdict                                      │
-│      └─ playbook matching (families)                         │
-│                                                              │
-│  Pass 5 — auto-decrypt (optional)                            │
-│      ├─ detect XOR-single-byte decryptors                    │
-│      ├─ find encrypted string candidates                     │
-│      └─ XOR + ESIL emulation → plaintext validation          │
-│                                                              │
-│  Output                                                      │
-│      └─ analysis_*.json, analysis_*.txt, resume.txt          │
-│                                                              │
-│  Optional (off by default)                                   │
-│      ├─ llm_verify.py (verify + audit passes)                │
-│      ├─ YARA generation                                      │
-│      ├─ fuzz harness generation                              │
-│      ├─ Ghidra export                                        │
-│      ├─ delta analysis                                       │
-│      └─ batch mode                                           │
-└──────────────────────────────────────────────────────────────┘
+```text
+┌────────────────────────────────────────────────────────────────┐
+│  rpda.py                                                       │
+│                                                                │
+│  Pass 0 — pre-analysis                                         │
+│    ├─ connect to Radare2 (r2pipe or r2mini)                    │
+│    ├─ profile detection (language + framework)                 │
+│    ├─ mitigations: iIj                                         │
+│    ├─ RE context (PE parser: toolchain, resources, hashes)     │
+│    ├─ call graph: agCj → callrefs → pdfj                       │
+│    ├─ reachability: BFS from entry0                            │
+│    ├─ paths-to-entry: BFS from PE entry                        │
+│    └─ function list: aa; aflj                                  │
+│                                                                │
+│  Pass 1 — per-function analysis                                │
+│    ├─ decompile: pdg → pdd → pdc → pdf                         │
+│    ├─ AST when possible: pdgj / pddj / pdcj                    │
+│    ├─ stack layout: afvj / afvd                                │
+│    ├─ intraprocedural taint                                    │
+│    ├─ sink detection (regex + AST)                             │
+│    ├─ semantic call classification (per language/fw)           │
+│    ├─ semantic sink analysis (buffer size vs args)             │
+│    ├─ UAF / double-free                                        │
+│    └─ severity scoring                                         │
+│                                                                │
+│  Pass 2 — interprocedural taint (up to 3 levels)               │
+│    └─ caller → callee param chains, decay per hop              │
+│                                                                │
+│  Pass 3 — re-scoring                                           │
+│    ├─ reachability adjustment                                  │
+│    ├─ interproc taint adjustment (with chain)                  │
+│    ├─ cross-decompiler agreement check                         │
+│    └─ benign capacity suppression (FILE_IO, SERIAL_IO, …)      │
+│                                                                │
+│  Pass 4 — threat classification                                │
+│    ├─ packing (sections, entropy, entry point)                 │
+│    ├─ crypto constants + strings                               │
+│    ├─ IOCs (URLs, IPs, domains, mutexes, registry, paths)      │
+│    ├─ persistence / anti-debug / injection with xrefs          │
+│    ├─ shellcode patterns (context-validated)                   │
+│    ├─ signatures DB (families + behavioral patterns)           │
+│    ├─ score + verdict + evidence_support                       │
+│    └─ playbook matching                                        │
+│                                                                │
+│  Pass 5 — auto-decrypt (optional)                              │
+│                                                                │
+│  Pass 6 — attack chain narrative                               │
+│    └─ kill-chain ordered from flat signals                     │
+│                                                                │
+│  Pass 7 — function interest ranking                            │
+│    └─ START HERE list for analyst                              │
+│                                                                │
+│  Output                                                        │
+│    ├─ /analysis-N.json / .txt                                  │
+│    ├─ /resume-N.txt                                            │
+│    ├─ SQLite DB (~/.rpda/db.sqlite)                            │
+│    └─ annotations.json (~/.rpda/)                              │
+│                                                                │
+│  Interactive (optional)                                        │
+│    ├─ --tui    (Textual, panes + modals + editor)              │
+│    └─ --explain  (step-by-step verdict reasoning)              │
+│                                                                │
+│  Optional (off by default)                                     │
+│    ├─ llm_verify.py (verify + audit)                           │
+│    ├─ YARA, harnesses, Ghidra export                           │
+│    ├─ delta analysis, batch mode                               │
+│    └─ annotations export (txt/c/r2/ghidra)                     │
+└────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
 ## 2. Radare2 integration
 
-RPDA connects once at construction time (`_connect_to_radare2`).
-Two backends:
+RPDA connects once at construction time (`_connect_to_radare2`). Two backends:
 
-- **`r2pipe`** (preferred) — the official Python package.
-- **`r2mini.py`** — fallback bundled with RPDA. Implements Radare2's
-  `-q0` pipe protocol directly using `subprocess` + `select`. No dependency
-  on `pip install r2pipe`.
-  Both backends expose `.cmd(str) -> str`. Everything else is
-  backend-agnostic.
-  Commands used (grouped by purpose):
-  | Purpose                                                                    | Commands                                                     |
-  | -------------------------------------------------------------------------- | ------------------------------------------------------------ |
-  | Setup                                                                      | `aaaa` (analysis), `iIj`, `iAj`, `iEj`, `iSj`, `iej`, `izzj` |
-  | Decompile                                                                  | `pdg`, `pdd`, `pdc`, `pdf`, `pdgj`, `pddj`, `pdcj`           |
-  | Per-function                                                               | `afij`, `afvj`, `afvd`, `s <addr>`                           |
-  | Call graph                                                                 | `agCj`, `axtj @ addr`, `axfj @ addr`                         |
-  | Sections / info                                                            | `iSj`, `iEj`, `is~<name>`                                    |
-  | Strings                                                                    | `izzj`, `p8 N @ addr`, `ps @ addr`, `/x <hex>`               |
-  | ESIL                                                                       | `aei`, `aeim`, `aeip`, `aes N`, `dr`, `wx`                   |
-  | All wrapped via `_execute_radare2_command`. Errors are logged and return   |
-  | empty strings — callers treat empty as "unavailable" rather than crashing. |
+- **`r2pipe`** (preferred) — official Python package.
+- **`r2mini.py`** — fallback bundled with RPDA. Implements Radare2's `-q0` pipe protocol directly using `subprocess` + `select`. No dependency on `pip install r2pipe`.
+
+Both backends expose `.cmd(str) -> str`. Everything else is backend-agnostic.
+
+Commands used (grouped by purpose):
+
+| Purpose | Commands |
+| :--- | :--- |
+| Setup | `aaaa`, `iIj`, `iej`, `iEj`, `iSj`, `izzj` |
+| Decompile | `pdg`, `pdd`, `pdc`, `pdf`, `pdgj`, `pddj`, `pdcj` |
+| Per-function | `afij`, `afvj`, `afvd`, `s <addr>` |
+| Call graph | `agCj`, `pdfj`, `axtj @ addr` |
+| Sections/info | `iSj`, `iEj`, `is~<name>` |
+| Strings | `izzj`, `p8 N @ addr`, `ps @ addr`, `/x <hex>` |
+| ESIL | `aei`, `aeim`, `aeip`, `aes N`, `dr`, `wx` |
+
+All wrapped via `_execute_radare2_command`. Errors are logged and return empty strings — callers treat empty as "unavailable" rather than crashing.
+
+**Caches** (added for performance):
+
+- `_sections_cache` — `iSj` cached once per session
+- `_decompiler_calls_cache` — per-function call sets cached
+- `_api_ref_cache` — injected API xref lookups cached
+- `_layout_cache` — stack layouts cached
 
 ---
 
-## 3. Decompilation chain
+## 3. Profile detection (language + framework)
+
+`_detect_language_and_framework()` runs **before** any vulnerability scan. It reads `iIj`, scans `izzj` strings (capped at 8000 to avoid blowup on large binaries), and classifies:
+
+| Signal | Detection |
+| :--- | :--- |
+| `.NET` (high confidence) | `arch=cil` OR `BSJB`/`mscorlib`/`System.*` |
+| `.NET` firmware tool | `.NET` + `System.IO.Ports` / `SerialPort` |
+| `Go` | `Go build ID` OR `runtime.gopanic` |
+| `Rust` | `rustc` OR `core::panicking` |
+| `NSIS` installer | `Nullsoft`/`NSIS`/`Inno Setup` markers |
+| `C`/`C++` (default) | Everything else |
+
+Result is stored in `analysis_results['profile']`:
+
+```json
+{
+  "language": "dotnet",
+  "framework": "dotnet_serial_io",
+  "confidence": "high",
+  "indicators": ["bintype=pe", "os=windows", "arch=cil", "SerialPort"]
+}
+```
+
+This profile drives:
+
+- `dangerous_calls` merging (`DANGEROUS_CALLS_GENERIC + DANGEROUS_CALLS_BY_LANG[lang]`)
+- `_classify_call` semantic deltas
+- `_scan_shellcode` noise filtering
+- `_detect_overlay` fallback for installers
+- `_classify_threat` score gates
+- Playbook `when_absent` / `profile_installer`
+
+---
+
+## 4. Decompilation chain
 
 `_decompiler_chain` is detected once at init (`Lc`):
 
@@ -98,142 +153,139 @@ Two backends:
 - `pdd` — r2dec plugin (good quality)
 - `pdc` — native pseudo-C (always available after `aaaa`)
 - `pdf` — raw disassembly (always available)
-  `_get_decompiled_code(addr)` tries each in order and returns the first
-  non-trivial output. The decompiler name is stored in
-  `FunctionAnalysis.decompiler_used` for transparency in reports.
-  `_get_decompiled_ast(addr)` similarly tries `pdgj`, `pddj`, `pdcj` and
-  returns `None` if none produce a usable AST.
+
+`_get_decompiled_code(addr)` tries each in order and returns the first non-trivial output. The decompiler name is stored in `FunctionAnalysis.decompiler_used`.
+
+`_get_decompiled_ast(addr)` tries `pdgj`, `pddj`, `pdcj` and returns `None` if none produce a usable AST.
 
 ### Cross-decompiler agreement
 
-`_get_decompiler_calls(addr)` caches, per function, the set of function
-names extracted by each available decompiler. When the same sink (e.g.
-`strcpy`) is visible in ≥2 decompilers, confidence is reinforced. When it's
-visible in only one, confidence is downgraded. This mitigates
-decompiler-specific artifacts (e.g. a fake `strcpy` inserted by r2dec's
-heuristics).
-Applied in `_rescore_with_context`.
----
-
-## 4. Function metrics and stack layout
-
-- **`afij`** returns JSON with `cc` (cyclomatic complexity), `nbbs`
-  (basic blocks), `size`, `name`.
-- **`afvj`** returns stack variables with sizes and types; falls back to
-  **`afvd`** (text) when JSON isn't available.
-  Both are cached (`_layout_cache`, `_get_function_metrics` uses the
-  per-function call). Stack layout is critical for semantic sink analysis:
-  without it, the tool falls back to heuristics.
+`_get_decompiler_calls(addr)` caches, per function, the set of function names extracted by each available decompiler. When the same sink is visible in ≥2 decompilers, confidence is reinforced; when visible in only one, confidence is downgraded.
 
 ---
 
-## 5. Taint analysis
+## 5. Function metrics and stack layout
 
-### 5.1 Intraprocedural
+- `afij` returns JSON with `cc`, `nbbs`, `size`, `name`.
+- `afvj` returns stack variables with sizes/types; falls back to `afvd` (text) when JSON isn't available. Cached in `_layout_cache`.
+
+---
+
+## 6. Taint analysis
+
+### 6.1 Intraprocedural
 
 Per function, in `_taint_analysis`:
 
-1. **Sources**: lines containing `argv`, `getenv`, `recv`, `read`, etc.
-   Every variable referenced on such a line is marked tainted, with a
-   source string recorded for the report.
-2. **Propagation**: a fixpoint over assignments. Each `lhs = rhs` where
-   `rhs` mentions a tainted variable marks `lhs` as tainted.
-3. **Sanitization**: any tainted variable passed to a sanitizer
-   (`strncpy`, `snprintf`, `strlcpy`, `sizeof`, …) is added to the
-   `sanitized` set.
-   Result is a dict: `{tainted_vars, sources, sanitized, assignments}`.
-   When a sink has tainted arguments:
+1. **Sources**: lines containing `argv`, `getenv`, `recv`, `read`, etc. Every identifier on such a line is marked tainted.
+2. **Propagation**: fixpoint over assignments.
+3. **Sanitization**: any tainted variable passed to a sanitizer (`strncpy`, `snprintf`, `strlcpy`, `sizeof`, …) is added to `sanitized`.
 
-- If the sanitized set covers all tainted arguments → confidence **−0.25**.
-- Otherwise → confidence **+0.15** and a `taint_flow` string is
-  attached to the finding.
+Result: `{tainted_vars, sources, sanitized, assignments}`.
 
-### 5.2 Interprocedural (1 level)
+When a sink has tainted arguments:
 
-In `_propagate_taint_interprocedural`:
+- If all tainted arguments are sanitized → confidence `−0.25`.
+- Otherwise → confidence `+0.15` and a `taint_flow` string attached.
 
-1. For each callee, look up its callers via `_call_graph['reverse']`.
-2. For each caller, if the caller has tainted locals and passes one of
-   them as argument `pos` to the callee, record:
-   `{callee_name: {pos: {from, arg, line, param}}}`.
-   In `_rescore_with_context`, if a callee has a finding whose line mentions
-   the tainted parameter, the finding gets:
+### 6.2 Interprocedural (up to 3 levels)
 
-- `+0.15` confidence
-- `+1.0` severity
-- a `[interproc] caller(line) passes 'arg' -> param 'param' -> callee`
-  flow string appended
-  This catches the classic "wrapper function" pattern where the source is
-  in `main` and the sink is one call level down.
-  **Why only 1 level?** Depth > 1 causes combinatorial blowup on large
-  binaries and produces diminishing returns. In practice most wrapper bugs
-  are exactly one level deep.
+In `_propagate_taint_interprocedural(analyzed_functions, max_depth=3)`:
+
+1. Seeds frontier with each function that has its own tainted vars.
+2. BFS: for each call site, if a tainted arg flows into a callee param, the callee's param becomes tainted at the next level.
+3. Decay per level (`DECAY = {1: 0.85, 2: 0.75, 3: 0.65}`).
+4. Detects cycles via `visited_best` (prefers shorter path).
+
+Result: `{callee_name: {pos: {from, arg, line, param, level, decay, chain}}}`.
+
+In `_rescore_with_context`, findings in a callee whose line mentions a tainted parameter get:
+
+- Confidence boost `decay * 0.15`
+- Severity boost `decay * 1.0`
+- `[interproc L<n>] A(L5) -> B.p1 -> C.p2 -> D uses 'p2'` flow string
+
+Depth 1–2 covers the vast majority of wrapper bugs. Depth 3 is where chains like `main → read → decrypt → exec` start showing up.
 
 ---
 
-## 6. Sink detection
+## 7. Sink detection
 
-Three overlapping methods:
+Three overlapping methods + a semantic gate:
 
-### 6.1 Regex over normalized lines
+### 7.1 Regex over normalized lines
 
-`_normalize_line` strips:
+`_normalize_line` strips `__builtin_`/`__isoc99_` prefixes, pointer-call forms, casts, and whitespace. Then `re.search` over every pattern in `vulnerability_patterns`.
 
-- `__builtin_` / `__isoc99_` prefixes
-- `(*_func)` pointer-call form → `func`
-- casts (`(char *)`, `(const void *)`)
-- whitespace around parentheses and commas
-  Then `re.search` over every pattern in `vulnerability_patterns` (defaults
-  plus user rules).
+### 7.2 AST call extraction
 
-### 6.2 AST call extraction
+`_extract_calls_from_ast` walks the tree looking for `call`/`callee`/`op` keys. Matches are fed through the same patterns.
 
-When an AST is available, `_extract_calls_from_ast` walks the tree looking
-for `call`, `callee`, `op`, `fcn_name`, `func`, `target` keys. Matches are
-fed through the same patterns. Findings from AST have `line_number = 0`
-(AST doesn't carry line info reliably) but still count.
+### 7.3 Direct call extraction
 
-### 6.3 Direct call extraction
+`_extract_calls_from_line` parses each decompiled line, matching identifiers followed by balanced parens.
 
-`_extract_calls_from_line` parses each decompiled line, matching
-identifiers followed by balanced parentheses. Used both for sink
-detection and for `dangerous_calls`.
+### 7.4 Semantic classification (`_classify_call`)
 
-### 6.4 Semantic sink analysis
+Before a sink match becomes a finding, `_classify_call(call_name, line)` returns `(category, delta)` where `category` is one of:
 
-`_analyze_sink_semantics` is invoked when a sink is recognized. It looks
-up `SINK_SEMANTICS[sink_name]` and applies type-aware deltas:
+| Category | Effect on finding |
+| :--- | :--- |
+| `SHELL_EXEC` | Contributes (delta `+0.10`) |
+| `MEMORY_UNSAFE` | Contributes (delta `+0.10`) |
+| `PROCESS_EXEC` | Contributes (delta `+0.15`) |
+| `DYNAMIC_LOAD` | Contributes (delta `+0.20–0.25`) |
+| `FILE_IO` | Suppressed (`BENIGN_CALL_CATEGORIES`) |
+| `SERIAL_IO` | Suppressed |
+| `MEMORY_ALLOC` | Suppressed |
+| `NETWORK_IO` | Suppressed |
+| `CONSOLE_IO` | Suppressed |
+| `None` | Treated normally |
 
-| Sink                                                                      | Check                                  | Deltas                  |
-| ------------------------------------------------------------------------- | -------------------------------------- | ----------------------- |
-| `strcpy`, `strcat`                                                        | literal source fits destination        | −0.35                   |
-|                                                                           | literal source **exceeds** destination | +0.25                   |
-|                                                                           | tainted source in known buffer         | +0.10                   |
-|                                                                           | sanitizer seen nearby                  | −0.20                   |
-| `sprintf`, `snprintf`, `vsnprintf`                                        | non-literal format + `%n` in binary    | +0.30                   |
-|                                                                           | `%n` in literal format                 | +0.40                   |
-|                                                                           | pure-literal format (no specifiers)    | −0.70                   |
-| `memcpy`, `memmove`                                                       | constant length ≤ buffer               | −0.35                   |
-|                                                                           | constant length > buffer               | +0.35 (direct overflow) |
-|                                                                           | variable length + buffer known         | +0.15                   |
-| `system`, `popen`, `execve`                                               | literal command                        | −0.40                   |
-|                                                                           | non-literal command                    | +0.15                   |
-|                                                                           | tainted command                        | +0.15                   |
-| `open`, `fopen`                                                           | literal path                           | −0.30                   |
-|                                                                           | non-literal path                       | +0.10                   |
-| `sqlite3_exec`                                                            | tainted SQL                            | +0.20                   |
-| Deltas are additive but the final confidence is clamped to `[0.05, 1.0]`. |
+Classification is language- and framework-aware:
+
+- `.NET` + `serialport` on the line + `Open`/`Write`/`Read` → `SERIAL_IO`
+- `.NET` + `File.`/`StreamReader.`/`StreamWriter.` → `FILE_IO`
+- `.NET` + `Console.` → `CONSOLE_IO`
+- `C/C++` + `malloc`/`free`/`realloc` → `MEMORY_ALLOC`
+- Windows APIs (`CreateFileW`, `RegOpenKeyExW`, …) are normalized to their C equivalents before classification.
+
+When a sink is suppressed, `_note_suppression()` logs it, and `suppressed_findings` in stats is incremented. The report shows a `SUPPRESSED FINDINGS` section explaining what was filtered.
+
+### 7.5 Semantic sink analysis
+
+`_analyze_sink_semantics` looks up `SINK_SEMANTICS[sink_name]` and applies type-aware deltas:
+
+| Sink | Check | Delta |
+| :--- | :--- | :--- |
+| `strcpy`, `strcat` | literal fits destination | `−0.35` |
+| `strcpy`, `strcat` | literal exceeds destination | `+0.25` |
+| `strcpy`, `strcat` | tainted in known buffer | `+0.10` |
+| `sprintf`, `snprintf` | non-literal format + `%n` | `+0.30` |
+| `sprintf`, `snprintf` | `%n` in literal format | `+0.40` |
+| `sprintf`, `snprintf` | pure-literal format | `−0.70` |
+| `memcpy`, `memmove` | constant ≤ buffer | `−0.35` |
+| `memcpy`, `memmove` | constant > buffer | `+0.35` (direct overflow) |
+| `memcpy`, `memmove` | variable length | `+0.15` |
+| `system`, `popen`, `execve` | literal command | `−0.40` |
+| `system`, `popen`, `execve` | non-literal | `+0.15` |
+| `system`, `popen`, `execve` | tainted | `+0.15` |
+| `open`, `fopen` | literal path | `−0.30` |
+| `open`, `fopen` | non-literal | `+0.10` |
+| `sqlite3_exec` | tainted SQL | `+0.20` |
+
+Final confidence clamped to `[0.05, 1.0]`.
 
 ---
 
-## 7. Severity scoring
+## 8. Severity scoring
 
-Each finding gets a `severity` (0–10) from `_compute_severity`:
+Each finding gets a severity (0–10) from `_compute_severity`:
 
-```
-base      = type_impact[vuln_type]
+```python
+base                  = type_impact[vuln_type]
 confidence_multiplier = 0.5 if conf < 0.5 else 0.75 if conf < 0.7 else 1.0
-taint_bonus = +1.5 if taint_flow indicates NOT sanitized
+taint_bonus           = +1.5 if taint_flow indicates NOT sanitized
 mitigation_delta:
     BUFFER_OVERFLOW only:
         +1.0 if no stack canary
@@ -242,204 +294,412 @@ mitigation_delta:
 severity = clamp(base * confidence_multiplier + taint_bonus + mitigation_delta, 0, 10)
 ```
 
-Type impacts (`base`):
+Type impacts (base):
 
-```
-BUFFER_OVERFLOW       7.0     COMMAND_INJECTION    8.5
-FORMAT_STRING         7.5     SQL_INJECTION        7.0
-INTEGER_OVERFLOW      5.0     PATH_TRAVERSAL       6.0
-MEMORY_LEAK           3.0     HARD_CREDENTIALS     5.5
-CODE_EXECUTION        8.0     USE_AFTER_FREE       7.5
-INJECTION             7.5     DOUBLE_FREE          7.0
-UNINITIALIZED_VAR     3.5     SHELLCODE            8.5
-NULL_POINTER          4.0     UNKNOWN              3.0
-```
+| Vulnerability Type | Base Impact | Vulnerability Type | Base Impact |
+| :--- | :--- | :--- | :--- |
+| `BUFFER_OVERFLOW` | `7.0` | `COMMAND_INJECTION` | `8.5` |
+| `FORMAT_STRING` | `7.5` | `SQL_INJECTION` | `7.0` |
+| `INTEGER_OVERFLOW` | `5.0` | `PATH_TRAVERSAL` | `6.0` |
+| `MEMORY_LEAK` | `3.0` | `HARD_CREDENTIALS` | `5.5` |
+| `CODE_EXECUTION` | `8.0` | `USE_AFTER_FREE` | `7.5` |
+| `INJECTION` | `7.5` | `DOUBLE_FREE` | `7.0` |
+| `UNINITIALIZED_VAR` | `3.5` | `SHELLCODE` | `8.5` |
+| `NULL_POINTER` | `4.0` | `UNKNOWN` | `3.0` |
 
 ---
 
-## 8. Reachability
+## 9. Call graph, reachability, and paths-to-entry
 
-`_build_call_graph` uses `agCj` (JSON) to build forward/reverse edges.
+### 9.1 Call graph
+
+`_build_call_graph` tries 3 methods in order:
+
+1. `agCj` — dedicated call graph JSON (fastest)
+2. `aflj` callrefs — modern r2 field
+3. `pdfj` — parses call opcodes per function (universal fallback, capped at 200 functions)
+
+Logs edge counts from each method so you can see which one worked.
+
+### 9.2 Reachability
+
 `_compute_reachability` seeds from:
 
-- Functions named `main`, `_start`, `start`, `WinMain`, `wmain`, `entry0`,
-  `entry`, `init` (with optional `sym.`/`dbg.`/`imp.`/`fcn.`/`reloc.`
-  prefix)
-- The binary entry point from `iAj`
+- Named entries: `main`, `_start`, `WinMain`, `entry0`, `entry`, `init`
+- PE entry point from `iej`
 - All exports from `iEj`
-  Then BFS from those seeds. Findings in unreachable functions get:
-- confidence **−0.20**
-- severity **−2.0**
-- "function not reachable from entry points" note
-  **Guard against empty graphs**: if `agCj` returns zero edges (r2 failed,
-  or the binary is a static blob), RPDA assumes everything is reachable
-  rather than marking everything unreachable. This is logged as a warning
-  in `reverse_analysis.log`.
-  **Guard against low coverage**: if BFS reaches < 20% of functions, a
-  warning is logged. The reachability adjustment still applies (only to
-  unreachable functions, which are the minority), but you'll know the
-  graph looked suspicious.
+
+Then BFS. Findings in unreachable functions get confidence `−0.20` and severity `−2.0`.
+
+**Guards:** if the call graph is empty (r2 failed), or reachability covers `< 20%` of functions, a warning is logged and `_reachable_unavailable=True` is set. Downstream, injection/persistence APIs without reachable XRefs are downgraded.
+
+### 9.3 Paths-to-entry
+
+`_compute_paths_to_entry` BFS's from the PE entry point only (not exports, not TLS) and returns `{function_addr: (distance, [path])}`.
+
+This is used by `_scan_interesting_strings` to annotate each artifact:
+
+```text
+[known_malware] 0x1800092d0  mssecsvc.exe
+            refs: sym.launcher.dll_PlayGame
+            path: 0x1800015ec -> 0x180002448 -> 0x180003870 -> 0x1800011a4 (3 hops from entry)
+```
+
+Exports dynamically invoked (Wannacry's `PlayGame`) show:
+
+```text
+            path: (export - dynamically invoked by host)
+```
 
 ---
 
-## 9. Threat classification
+## 10. Threat classification
 
-`_classify_threat` runs all threat detectors and combines results into
-a `ThreatReport`.
+`_classify_threat` runs all detectors and combines results into a `ThreatReport`.
 
-### 9.1 Packing
+### 10.1 Packing
 
-`_detect_packing`:
+- Section names against signatures (`UPX`, `themida`, `.vmp*`, …)
+- Per-section entropy (`3× 1KB` samples), `> 7.2` in non-data sections
+- `W+X` permissions
+- Entry point in high-entropy non-`.text` section
 
-- Section names against signatures: `UPX`, `themida`, `.vmp*`, `aspack`,
-  `.adata`, `.MPRESS`, `.enigma`, `.obsidium`, `.mew`, `petite`
-- Per-section entropy: samples of 3×1KB from start / middle / end; entropy
-  > 7.2 in non-data sections → packed
-- W+X permissions → packed
-- Entry point in high-entropy non-`.text` section → entrypoint anomaly
+### 10.2 Crypto
 
-### 9.2 Crypto
+`_detect_crypto_constants` — grouped by algorithm:
 
-`_detect_crypto_constants`:
+- SHA256 IVs are grouped: only reported if all 4 IVs are present
+- RSA Public Exponent (`0x010001`) is excluded (ubiquitous)
+- Base64 alphabet (any of 3 variants) → Base64
 
-- `CRYPTO_HEX_PATTERNS`: `/x <hex>` search over the whole binary for AES
-  S-box, TEA delta, MD5/SHA256 IVs, CRC32 polynomial.
-- `CRYPTO_STRING_PATTERNS`: `izzj` for ChaCha20, Salsa20, Base64 alphabets.
+### 10.3 IOCs
 
-### 9.3 IOCs
+`_extract_iocs` filters:
 
-`_extract_iocs` scans `izzj` output with regexes for URLs, IPs, domains,
-emails, mutexes, registry paths, file paths, and hashes. Domains appearing
-inside already-extracted URLs are skipped; a hardcoded FP_DOMAINS list
-filters well-known test/standard domains.
-Caps: 50 per category (20 for hashes).
+- URLs matching `SIGNATURE_URL_PATTERNS` (OCSP, CRL, XML schema, …) → skip
+- URLs ending with `.crt`/`.pem`/`.cer`/`.p7b` → skip
+- Domains in `SIGNATURE_DOMAIN_WHITELIST` → skip
+- Domains shorter than 3 chars in base label → skip
+- Domains in `GENERIC_TOOL_DOMAINS` (`github`, `samfw`, `samsung`, …) → skip
+- IPs that are version-like (`4.0.0.0`), private, loopback, or in a version/publickeytoken context → skip
+- Strings with `Version=`/`Culture=`/`PublicKeyToken=` → skip
 
-### 9.4 Persistence / anti-debug / injection with xrefs
+### 10.4 Persistence / anti-debug / injection with xrefs
 
-For each pattern in `PERSISTENCE_PATTERNS`, `ANTI_DEBUG_PATTERNS`, and
-each API in `INJECTION_APIS`:
+For each pattern/API:
 
-- Find string matches (`_find_string_matches`) or imported API
-  (`_check_api_referenced_by`).
-- If string: cross-reference with `axtj @ vaddr`; count as reachable if
-  any referencing function is in `_reachable`.
-- If API: cross-reference with `axtj @ <api_addr>`; count as reachable if
-  any caller is in `_reachable`.
-  Confidence per indicator:
-- `high` — at least one **reachable** reference
-- `medium` — at least one reference, none reachable
-- `low` — imported/matched but no call site
-  This is what separates "the string `IsDebuggerPresent` is present" from
-  "`IsDebuggerPresent` is imported and called in `main`".
+- Find string matches or imported API
+- Cross-reference via `axtj @ vaddr`
+- Confidence:
+  - **high** — at least one reachable reference
+  - **medium** — at least one reference, none reachable
+  - **low** — imported/matched but no xref
 
-### 9.5 Shellcode
+### 10.5 Shellcode (context-validated)
 
-`_scan_shellcode`:
+`_scan_shellcode` restricts to executable sections only, then:
 
-- `SHELLCODE_BYTE_PATTERNS`: `/x` search restricted to **executable
-  sections only** (`_get_section_for_addr`).
-- RWX sections with entropy > 6.5 are reported as shellcode carriers.
-  Confidence:
-- `high` — RWX section (typical shellcode buffer)
-- `medium` — RX section only
+- `e800000000` (`call $+5`) requires the byte after to be `pop reg` (`0x58–0x5f`) or `add esp, imm` (`83 c4` / `81 c4`)
+- `0f05` / `0f34` (`syscall`) require entropy `≥ 5.5` nearby
+- `d9eed97424` (`fldz + fnstenv`) — real GetPC, not noisy
+- `.NET` noise (`DOTNET_NOISE_PATTERNS`) skipped entirely
+- Installers (`NSIS`, `Inno Setup`) skip the whole scan
 
-### 9.6 Scoring
+### 10.6 Signature database
 
-`_classify_threat` computes an additive 0–100 score:
+`SignatureDB` (`src/signatures.py`) loads `signatures/malware_families.yaml` (or `.json`) and `signatures/behavioral_patterns.yaml`.
 
-| Contribution                                                                               | Points                         |
-| ------------------------------------------------------------------------------------------ | ------------------------------ |
-| Packed                                                                                     | +30                            |
-| Entry-point anomaly                                                                        | +20                            |
-| Crypto (per algo, cap 10)                                                                  | +5 × n                         |
-| IOCs (per URL/IP/domain, cap 25)                                                           | +3 × n                         |
-| Mutexes                                                                                    | +5                             |
-| Persistence (weighted by confidence, cap 35)                                               | +15 / +8 / +3 per high/med/low |
-| Anti-debug (cap 30)                                                                        | +15 / +8 / +3 per high/med/low |
-| Injection (cap 35)                                                                         | +15 / +8 / +3 per high/med/low |
-| Shellcode (per pattern + per high)                                                         | +8, +5 extra per high          |
-| Crypto + network                                                                           | +15                            |
-| Overlay > 1 KB                                                                             | +10                            |
-| Anomalous sections                                                                         | +5 per (cap 15)                |
-| Missing PIE, NX, canary                                                                    | +5                             |
-| Then verdict from threshold (see [OUTPUT.md](OUTPUT.md#3-understanding-the-threat-score)). |
-| `PACKED_PROGRAM` override: if packed and no malicious indicators                           |
-| (persistence / injection / anti-debug / shellcode) and score < 41, the                     |
-| verdict becomes `PACKED_PROGRAM` instead of `SUSPICIOUS`. This is                          |
-| deliberate — installers like NSIS/Inno are UPX-packed but benign.                          |
+- **Families**: literal artifacts, matched against strings. Each match produces `{family, mitre, confidence, severity, note}`.
+- **Behavioral patterns**: regexes for `cmdline`, `shell`, `antirecovery`, `lateral`, `sqlish`, `creds`, `format`, `paths`, `debug`. Each has a weight used downstream.
+
+**Graceful fallback:** if the directory is missing, a built-in behavioral set is used, and family detection is disabled with a warning.
+
+### 10.7 Scoring
+
+`_classify_threat` computes an additive `0–100` score (see `OUTPUT.md#3-understanding-the-threat-score` for the full table), plus `evidence_support` — the number of independent hard-evidence categories present:
+
+| Contribution | `evidence_support` |
+| :--- | :--- |
+| Each unique `known_malware` artifact (cap 3) | `+1` |
+| Persistence (high/medium) | `+1` |
+| Injection (high/medium) | `+1` |
+| Shellcode (high) | `+1` |
+| Overlay with embedded executable | `+1` |
+| Resources with embedded executable | `+1` |
+| Network signal with `≥3` IOCs | `+1` |
+| `antirecovery` behavioral | `+1` |
+| `lateral` behavioral | `+1` |
+| `cmdline` behavioral | `+1` |
+| Truncated binary (sections claim > file) | `+1` |
+| Large unknown resource (`>1MB`) | `+1` |
+
+`evidence_support` is used by `_confidence_label` in `explain.py` and by `storage.py` for history ranking.
+
+### 10.8 Installer-aware scoring
+
+When `profile['framework']` is `nsis` or `inno_setup`:
+
+| Signal | Behavior |
+| :--- | :--- |
+| Packing | `0` (stub is packed by design) |
+| IOCs | Cap `+5` |
+| Behavioral strings | Cap `+5` |
+| Anti-debug | Zeroed if `≤2` indicators |
+| Shellcode | Skipped entirely |
+| Anomalous sections | `0` |
+| Overlay (unknown) | `0` |
+| Overlay (installer payload) | `0` |
+| Embedded exe in resources | Logged but `0` (payload is benign) |
+
+### 10.9 Authenticode
+
+`_detect_overlay` returns `(size, kind)`. For `kind == 'authenticode'`:
+
+- `-15` score if no malicious behavioral signal present
+- Skipped if persistence/injection/high-conf shellcode is present
 
 ---
 
-## 10. Playbooks
+## 11. Playbooks
 
-`_match_playbooks` receives the threat as a dict and:
+`_match_playbooks` supports both schemas:
 
-1. `_extract_signals_from_threat` maps it into a flat signal set
-   (`persistence`, `crypto`, `network`, etc.).
-2. For each playbook, count matched `requires_any` signals.
-3. If `matched >= min_signals`, base = `min(0.55 + 0.15 × matched, 0.85)`.
-4. For each `boosts` entry whose category is present, add the weight.
-5. Final confidence clamped to 0.95.
-6. Sort all matches by confidence.
-   The top match appears in the resume as "Likely family". Only `--no-playbooks`
-   disables this.
+- **Legacy**: `requires_any` + `min_signals` + `boosts`
+- **New**: `requires_all` (list of `{any_of}`/`{all_of}`) + `min_support`
+  - optional `when_absent` + `confidence_range`
+
+`when_absent` allows a playbook to be excluded if a forbidden signal is present. Used by `legit_firmware_tool` and `legit_installer`.
+
+`_extract_signals_from_threat` is profile-aware. It derives additional signals from the profile:
+
+- `serial_io` (framework `dotnet_serial_io`)
+- `profile_installer` (framework `nsis`/`inno_setup`)
+- `overlay_benign` (overlay kind `authenticode`/`inno`/`nsis`/`zip`/`manifest`)
+- `profile_dotnet`/`profile_go`/`profile_rust`
 
 ---
 
-## 11. Auto-decrypt
+## 12. Attack chain
+
+`compute_attack_chain` (`src/chain.py`) maps flat signals into MITRE ATT&CK kill-chain phases:
+
+```text
+initial-access → execution → persistence → privilege-escalation
+→ defense-evasion → credential-access → discovery → lateral-movement
+→ collection → c2 → exfiltration → impact
+```
+
+Inputs are classified by heuristic + MITRE technique mapping:
+
+- PE entry, exports, `known_malware` artifacts (executables) → `execution`
+- `cmd.exe`/`powershell`/shell → `execution`
+- Run keys / `schtasks` / `systemd` → `persistence`
+- Injection APIs → `privilege-escalation`
+- Anti-debug, shellcode → `defense-evasion`
+- `creds` behavioral → `credential-access`
+- `lateral` behavioral → `lateral-movement`
+- URLs/IPs/domains → `c2`
+- `antirecovery`, `.txt`/`readme`/`.lock` artifacts → `impact`
+
+Output:
+
+```json
+{
+  "phases": [{"phase": "execution", "label": "Execution", "steps": [...]}],
+  "summary": "Execution -> Defense Evasion -> Impact",
+  "coverage": 3
+}
+```
+
+Rendered in `resume.txt` and `analysis_*.txt`. Disabled with `--no-attack-chain`.
+
+---
+
+## 13. Function ranking
+
+`compute_interest_scores` (`src/ranking.py`) produces the `START HERE` list. Score is a weighted sum:
+
+| Signal | Points |
+| :--- | :--- |
+| References malware artifacts | `50 + (5×n, cap +20)` |
+| References behavioral strings | `25 + (3×n, cap +15)` |
+| Uses suspicious API (inj/pers/anti) | `20 + (2×n, cap +10)` |
+| Proximity to entry (0–5 hops) | `(6 − dist) × 8` |
+| Not reachable | `−15` |
+| Complexity | `+min(cc × 0.5, 10)` |
+| Live vulnerability findings | `+min(n × 3, 12)` |
+
+Sorted descending, capped at 25. In TUI, capped at 15 for display.
+
+---
+
+## 14. Auto-decrypt
 
 `_auto_decrypt_strings`:
 
-1. `_detect_xor_decryptors`: for each function, decompile and look for
-   `for`/`while` plus a `^= 0xNN` or `^ 0xNN` where the constant is
-   in `[1, 255]`. If exactly one such key is found, the function is a
-   candidate decryptor.
-2. `_find_encrypted_string_candidates`: parse `izzj`, keep strings with:
-   - length 8–200
-   - printable ratio < 0.7
-   - entropy 4.0–7.5
-3. `_try_xor_decrypt`: brute-force the single-byte key against each
-   candidate, validate with `_looks_like_plaintext` (≥85% printable,
-   contains ≥3 consecutive letters).
-4. Optional ESIL: for up to 3 decryptors × 5 candidates, call
-   `_emulate_function` with `rdi = candidate_addr` and preloaded ciphertext.
-   If the memory dump after emulation validates as plaintext, accept it
-   with confidence 0.65.
-   Recovered strings are added to `analysis_results['decrypted_strings']`
-   and surface in resume, YARA (`$decrypted_*`), and report.
-   **Why XOR only?** AES/RC4 require runtime key material that's usually
-   derived from environment or decrypted elsewhere. Auto-decrypt of those
-   would need an actual solver; for now, detect them as crypto and let the
-   analyst use `--emulate` manually.
+1. `_detect_xor_decryptors` — for each function, look for `for`/`while` plus a single `^= 0xNN` with `NN ∈ [1, 255]`.
+2. `_find_encrypted_string_candidates` — `izzj`, keep strings 8–200 length, printable ratio `< 0.7`, entropy `4.0–7.5`.
+3. `_try_xor_decrypt` — brute-force the single-byte key; validate with `_looks_like_plaintext`.
+4. Optional ESIL: up to 3 decryptors × 5 candidates, `_emulate_function` with `rdi = candidate_addr`.
+
+Recovered strings surface in `resume.txt`, `analysis_*.txt`, YARA (`$decrypted_*`), and `analysis_*.json['decrypted_strings']`.
 
 ---
 
-## 12. Where things live in the code
+## 15. Storage and history
 
-For contributors, quick map:
+`ReportStore` (`src/storage.py`) — SQLite at `~/.rpda/db.sqlite`:
 
-| Concern                   | Function(s)                                                                                                                                              |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Radare2 connection        | `_check_radare2`, `_connect_to_radare2`, `_execute_radare2_command`                                                                                      |
-| Decompilation             | `_detect_available_decompilers`, `_get_decompiled_code`, `_get_decompiled_ast`, `_get_decompiled_code_and_ast`                                           |
-| Stack layout              | `_get_stack_layout`                                                                                                                                      |
-| Metrics                   | `_get_function_metrics`                                                                                                                                  |
-| Taint                     | `_taint_analysis`, `_apply_taint_to_confidence`, `_propagate_taint_interprocedural`                                                                      |
-| Sink detection            | `_detect_vulnerabilities_in_code`, `_analyze_sink_semantics`, `_check_complexity_and_security_issues`, `_detect_memory_safety`                           |
-| Severity                  | `_compute_severity`                                                                                                                                      |
-| Call graph / reachability | `_build_call_graph`, `_compute_reachability`                                                                                                             |
-| Re-scoring                | `_rescore_with_context`                                                                                                                                  |
-| Threat                    | `_detect_packing`, `_detect_crypto_constants`, `_extract_iocs`, `_scan_shellcode`, `_classify_threat`, `_check_api_referenced_by`, `_check_refs_to_addr` |
-| Playbooks                 | `_match_playbooks`, `_extract_signals_from_threat`                                                                                                       |
-| Auto-decrypt              | `_detect_xor_decryptors`, `_find_encrypted_string_candidates`, `_try_xor_decrypt`, `_auto_decrypt_strings`                                               |
-| ESIL                      | `_emulate_function`                                                                                                                                      |
-| Rules                     | `_load_external_rules`, `_load_external_playbooks`, `_add_custom_rule`                                                                                   |
-| YARA                      | `_generate_yara_rule`                                                                                                                                    |
-| Harnesses                 | `_generate_fuzz_harnesses`, `_extract_function_signature`                                                                                                |
-| Ghidra                    | `_export_ghidra_script`                                                                                                                                  |
-| Delta                     | `_finding_identity`, `compare_analyses`                                                                                                                  |
-| Resume                    | `generate_resume_file`                                                                                                                                   |
-| Report                    | `generate_detailed_report`                                                                                                                               |
-| Persistence               | `save_analysis_results`                                                                                                                                  |
-| Batch                     | `run_batch_mode`                                                                                                                                         |
-| Entry point               | `main`                                                                                                                                                   |
+- `samples` table: `sha256`, `name`, `path`, `verdict`, `score`, `family`, `evidence_support`, `analyzed_at`
+- `iocs` table: `sha256`, `kind`, `value`
+- `strings_fts` — FTS5 full-text search over interesting strings
+
+Reports are also saved as `~/.rpda/reports/<sha256>.json` with atomic writes (`tmp` + `os.replace`).
+
+CLI: `--history`, `--show <sha>`, `--search <query>`, `--search-ioc <value>`, `--search-family <name>`.
+
+`--save` is the default (saves to DB). `--no-save` disables it.
+
+---
+
+## 16. Annotations
+
+`AnnotationStore` (`src/annotations.py`) — persistent analyst notes at `~/.rpda/annotations.json`.
+
+Schema v2:
+
+```json
+{
+  "<sha256>": {
+    "<addr>": {
+      "comment": "function note",
+      "name": "renamed_function",
+      "tag": "safe|malicious|suspect|analyzed|null",
+      "line_comments": {"5": "line 5 note"},
+      "var_renames": {"iVar1": "buffer"},
+      "updated_at": "ISO8601"
+    }
+  }
+}
+```
+
+Populated via TUI (`K`, `L`, `N`, `V`, `t`) or via `.c` round-trip:
+
+- `export_c`, `export_c_function` — dump annotated pseudocode (no line numbers, inline `// [rpda]` markers)
+- `import_c` — state-machine parser accepts `// text` and `// [rpda] text`, inline or standalone, trailing or header-anchored
+
+Exports available in TUI (`S`/`X`/`R`/`E`) to `txt`, `c`, `r2` script, Ghidra `.py`.
+
+---
+
+## 17. TUI
+
+`src/tui.py` — Textual-based interactive UI. Activated with `--tui`.
+
+Layout: `CHAIN/RANK` (left) | `DETAIL` (center) | `IOC/MITRE` (right).
+Layout cycles with `w` between `3col` / `2col` / `focus-detail` / `focus-chain`.
+
+Panes: `[`/`]` to navigate, `Tab`/`Shift+Tab` to cycle focus.
+
+Modal dialogs:
+
+- `PromptScreen` — single-line input (rename, goto, line comment)
+- `SearchScreen` — full-text search over strings/functions/IOCs
+- `HelpScreen` — keybindings
+
+Editor integration (external editors via `suspend()` + `subprocess`):
+
+- `O` / `o` — export current function `.c` and open in `$EDITOR`
+- `I` / `i` — reimport edits from the last-opened `.c`
+
+Editor resolution priority:
+
+1. `--editor` flag
+2. `RPDA_EDITOR` env var
+3. `~/.rpda/config.json` → `"editor"` key
+4. `$EDITOR` env var 5. `$VISUAL` env var
+6. `a2` (project preference)
+7. `nano`
+8. `vim`
+9. `vi`
+
+---
+
+## 18. Explain mode
+
+`src/explain.py` — activated with `--explain`. Renders a step-by-step verdict chain:
+
+- **STEP 1** — BINARY PROFILE
+- **STEP 2** — VULNERABILITY FILTER (with suppression breakdown)
+- **STEP 3** — THREAT SIGNALS (with xref status and `path_to_entry`)
+- **STEP 4** — SCORE COMPUTATION (best-effort or exact if `score_breakdown`)
+- **STEP 5** — VERDICT (threshold rule + result)
+- **STEP 6** — PLAYBOOK MATCH (with per-playbook fail reasons)
+- **CONSISTENCY CHECK** (contradiction detection)
+
+ASCII markers only (`[+]`, `[ ]`, `[!]`) for maximum terminal compatibility.
+
+---
+
+## 19. Where things live in the code
+
+| Concern | File / Function(s) |
+| :--- | :--- |
+| PE parsing (no r2) | `pe.py` — `PE` class, `classify_resource_blob` |
+| RE context orchestration | `re_context.py` — `ReContextMixin` |
+| Signature DB | `signatures.py` — `SignatureDB` |
+| Storage / history | `storage.py` — `ReportStore` |
+| Attack chain | `chain.py` — `compute_attack_chain`, `render_attack_chain` |
+| Function ranking | `ranking.py` — `compute_interest_scores` |
+| Explain mode | `explain.py` — `generate_explanation` |
+| TUI | `tui.py` — `RpdaApp`, `run_tui` |
+| Annotations | `annotations.py` — `AnnotationStore` |
+| Radare2 connection | `radare.py` — `_check_radare2`, `_connect_to_radare2`, `_execute_radare2_command` |
+| Profile detection | `radare.py` — `_detect_language_and_framework` |
+| Decompilation | `radare.py` — `_detect_available_decompilers`, `_get_decompiled_*` |
+| Call graph | `radare.py` — `_build_call_graph` |
+| Reachability | `radare.py` — `_compute_reachability` |
+| Paths to entry | `radare.py` — `_compute_paths_to_entry` |
+| Taint | `vulnerabilities.py` — `_taint_analysis`, `_propagate_taint_interprocedural` |
+| Sink detection | `vulnerabilities.py` — `_detect_vulnerabilities_in_code`, `_classify_call`, `_analyze_sink_semantics` |
+| Severity | `vulnerabilities.py` — `_compute_severity` |
+| Threat | `threat.py` — all `_detect_*` and `_classify_threat` |
+| Playbooks | `rules.py` — `_match_playbooks`, `_extract_signals_from_threat` |
+| Auto-decrypt | `decrypt.py` — all `_*_decrypt*` |
+| ESIL | `radare.py` — `_emulate_function` |
+| Resume / report | `reporting.py` — `generate_resume_file`, `generate_detailed_report` |
+| YARA / harnesses / Ghidra | `reporting.py` — `_generate_yara_rule`, `_generate_fuzz_harnesses`, `_export_ghidra_script` |
+| Delta | `reporting.py` — `_finding_identity`, `compare_analyses` |
+| Batch | `batch.py` — `run_batch_mode` |
+| CLI | `cli.py` — `main` |
+| Entry point | `rpda.py` |
+
+---
+
+# RPDA — Reverse Programs Deep Analysis
+
+Static analysis, threat classification, and security auditing for binaries — powered by Radare2, with optional local-LLM verification and an interactive TUI.
+
+RPDA is a beginner-friendly, AI-assisted tool for reverse engineering and malware triage. Point it at a binary; get back a navigable map of suspicious functions, behavioral families, decrypted strings, IOCs, attack chain, and ready-to-use YARA rules — in a few minutes. Meant to be used before IDA/Ghidra/radare2, so you know where to point the heavy tools.
+
+No cloud. No data leaves your machine (LLM is local, via any OpenAI-compatible endpoint: Colibri, Ollama, llama.cpp, vLLM).
+
+## What it gives you
+
+### Static analysis
+
+- Profile detection (language + framework): `.NET`, `Go`, `Rust`, `NSIS`, `Inno Setup`, `C/C++`
+- Multi-decompiler chain (Ghidra `pdg` → r2dec `pdd` → `pdc` → `pdf`) with cross-agreement validation
+- Semantic call classification — `File.Open`/`SerialPort.Write`/`malloc` are capacity, not vulnerability
+- Benign-capacity suppression — `FILE_IO`, `SERIAL_IO`, `MEMORY_ALLOC`, `NETWORK_IO`, `CONSOLE_IO` don't create findings by themselves
+- Intraprocedural taint + interprocedural taint up to 3 levels
+- Semantic sink analysis (buffer sizes via `afvj`/`afvd`)
+- UAF / double-free / format string / overflow detection
+- Call graph + reachability filtering + paths-to-entry
+- Signature DB (37 malware families, 9 behavioral patterns)
+
+### Threat classification
+
+- Packer detection (UPX, Themida, VMProtect, …) + entropy + entry-point anomalies
+- Crypto fingerprinting (AES, TEA, MD5, SHA256 grouped, Base64, ChaCha20) — RSA exponent excluded
+- IOC extraction with aggressive false-positive filters (signature URLs, version-like IPs, generic tool domains)
