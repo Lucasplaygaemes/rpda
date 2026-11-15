@@ -101,6 +101,10 @@ def main():
                         help="Skip auto-decrypt of encrypted strings via ESIL")
     parser.add_argument("--no-attack-chain", action="store_true",
                         help="Skip attack chain narrative (kill-chain ordered)")
+    parser.add_argument("--editor", default=None,
+                        help="External editor for TUI `O` action "
+                             "(default: $RPDA_EDITOR > ~/.rpda/config.json "
+                             "> $EDITOR > $VISUAL > a2 > nano > vim)")
     parser.add_argument("--tui", action="store_true",
                         help="Open interactive TUI after analysis "
                              "(requires: pip install textual)")
@@ -321,7 +325,7 @@ def main():
                         print("Install: pip install textual")
                         print("Falling back to text report (already printed above).")
                     else:
-                        rc = run_tui(results, analyzer)
+                        rc = run_tui(results, analyzer, editor=args.editor)
                         if rc != 0:
                             print("TUI exited with errors; continuing with file saves.")
                 except Exception as e:
