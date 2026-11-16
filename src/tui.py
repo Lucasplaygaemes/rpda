@@ -1,24 +1,44 @@
 """Interactive TUI for rpda analysis results.
-Fixes aplicados (T1-T14 + editor integration):
-  - T1: query_one em modal → push_screen com callback (dismiss(value))
-  - T2: Ctrl+Shift+X → letras simples (K, L, N, V, G, H, J, S, X, R, E)
-  - T3: cursor_node.data lido no action time
-  - T4: CSS App.<layout> + add_class em App
-  - T5: escape() em strings de binário
-  - T6: itálico markdown em vez de [dim]
-  - T7: números de linha visíveis no pseudocode
-  - T9: check_action desabilita bindings no modal
-  - T10: BINDINGS apenas
-  - T12: _PANE_ORDER = widgets focáveis, walk-up de focus
-  - T14: _export_dir() monta subdiretório <name>_<sha12>/
-  - T16: xrefs avisa quando call_graph indisponível
-  - Editor: O/I integração com a2/$EDITOR + lowercase aliases
-  - Import: dedent de action_import_from_editor (era nested — bug)
-  - Suspend: refresh + refocus após suspend() para restaurar keypress
+Fixes applied (T1-T14 + editor integration):
+  - T1: query_one in modal → push_screen with callback (dismiss(value))
+  - T2: Ctrl+Shift+X → simple letters (K, L, N, V, G, H, J, S, X, R, E)
+  - T3: cursor_node.data read at action time
+  - T4: CSS App.<layout> + add_class on App
+  - T5: escape() in binary strings
+  - T6: markdown italic instead of [dim]
+  - T7: line numbers visible in pseudocode
+  - T9: check_action disables bindings in modal
+  - T10: BINDINGS only
+  - T12: _PANE_ORDER = focusable widgets, focus walk-up
+  - T14: _export_dir() builds subdirectory <name>_sha12/
+  - T16: xrefs warns when call_graph unavailable
+  - Editor: O/I integration with a2/$EDITOR + lowercase aliases
+  - Import: dedent of action_import_from_editor (was nested — bug)
+  - Suspend: refresh + refocus after suspend() to restore keypress
   - Disasm split pane (v) + Hex modal (B)
-  - P2: Sidebar ASM/HEX (4ª coluna), scroll-sync, resize, editor D
-  - P2.1: FocusableStatic (can_focus é atributo de classe, não kwarg)
+  - P2: Sidebar ASM/HEX (4th column), scroll-sync, resize, editor D
+  - P2.1: FocusableStatic (can_focus is a class attribute, not a kwarg)
+  - 15e: Individual panes (1-5/X), layouts (sidebar/bottom-v/bottom-h/focus),
+          duplicated asm/hex panels (sidebar + stack), Z scratch editor
+  - 15e.1: CSS without :not() — Textual CSS only accepts fixed pseudo-classes
+  - 15e.2: CSS without grid-column: N / span M — Textual doesn't support shorthand;
+            focus mode uses grid-columns="0 1fr 0 0" via Python
+  - 15e.3 (patches 1-5):
+      P1: notify without "[/]" (Rich MarkupError)
+      P2: dynamic columns (1fr when center is hidden)
+      P3: exit focus mode when turning a pane on
+      P4: _focused_pane_name via ID map
+      P5: MITRE at the top of the IOC pane + re-render after layout
+  - 15e.4 (patches 6-9 — grid-columns only + refresh):
+      P6: grid always 4x1 — hiding via grid_columns="0", not display
+      P7: _update_ioc_pane uses .refresh(layout=True)
+      P8: CSS without display:none rules for grid panes; overflow:hidden
+      P9: _on_pt_scroll skips panels with display=False
+
+      This is a history comment section im letting in the code for anyone
+      who wants too see what changed with the last commits.
 """
+
 import json
 import os
 import re
@@ -147,10 +167,10 @@ def _rank_from_json(analysis_results: Dict) -> List[Dict]:
 # ======================================================================
 if _TEXTUAL_OK:
     class FocusableMarkdown(Markdown):
-        """Markdown que pode receber foco."""
+        """Markdown that can receive focus."""
         can_focus = True
     class FocusableStatic(Static):
-        """Static que pode receber foco (para #sidebar-content)."""
+        """Static that can receive focus (for asm/hex panels)."""
         can_focus = True
     # ------------------------------------------------------------------
     # Modals
@@ -187,41 +207,26 @@ if _TEXTUAL_OK:
                 VerticalScroll(
                     Markdown(
                         "**Panes**\n"
-                        "- `[` / `]` — prev/next pane\n"
-                        "- `Tab` / `Shift+Tab` — cycle focus\n\n"
+                        "- `1`/`T` chain | `2` detail | `3`/`v` ASM | `4`/`b` HEX | `5` IOC\n"
+                        "- `X` close focused pane\n"
+                        "- `[` / `]` prev/next pane | `Tab`/`Shift+Tab` cycle focus\n\n"
                         "**Layout**\n"
-                        "- `w` — cycle layout (3col → 2col → focus-detail → focus-chain)\n\n"
+                        "- `w` cycle layout: sidebar → bottom-v → bottom-h → focus\n"
+                        "- `-` / `=` resize focused pane (sidebar width or stack ratio)\n\n"
                         "**Navigation**\n"
-                        "- `H` / `J` — back/forward in history\n"
-                        "- `G` — go to address\n"
-                        "- `Enter` — open selected\n\n"
+                        "- `H` / `J` back/forward in history\n"
+                        "- `G` go to address | `Enter` open selected\n\n"
                         "**Annotations** (saved to `~/.rpda/annotations.json`)\n"
-                        "- `K` — function comment\n"
-                        "- `L` — line comment (format: `<line>: <text>`)\n"
-                        "- `N` — rename function\n"
-                        "- `V` — rename variable (format: `<old> <new>`)\n"
-                        "- `t` — cycle tag\n\n"
+                        "- `K` comment | `L` line | `N` rename fn | `V` rename var | `t` tag\n\n"
                         "**Actions**\n"
-                        "- `y` — yank pseudocode\n"
-                        "- `x` — xrefs\n"
-                        "- `v` — ASM sidebar (4th column)\n"
-                        "- `b` — HEX sidebar (4th column)\n"
-                        "- `B` — HEX fullscreen modal\n"
-                        "- `D` — open sidebar in editor (.asm / .hex)\n"
-                        "- `-` / `=` — shrink / grow focused pane\n"
-                        "- `g` — copy `goto <addr>`\n"
-                        "- `c` — copy details\n"
-                        "- `d` — diff vs. saved\n"
-                        "- `/` — search\n\n"
-                        "**Export & Editor**\n"
-                        "- `S` — `<name>_annotated.txt`\n"
-                        "- `X` — `<name>_annotated.c`\n"
-                        "- `R` — `<name>_annotated.r2`\n"
-                        "- `E` — `<name>_annotated_ghidra.py`\n"
-                        "- `O` / `o` — Open in external editor\n"
-                        "- `I` / `i` — Import from external editor\n\n"
-                        "**Close this help**: `Esc` / `q` / `F1`\n\n"
-                        "**Quit app**: `Ctrl+Q`\n"
+                        "- `y` yank pseudocode | `x` xrefs\n"
+                        "- `B` fullscreen HEX modal\n"
+                        "- `D` open ASM/HEX in editor | `I` reimport\n"
+                        "- `Z` scratch editor (empty file)\n"
+                        "- `g` copy `goto` | `c` copy details | `d` diff | `/` search\n\n"
+                        "**Export**\n"
+                        "- `S` txt | `Ctrl+X` c | `R` r2 | `E` ghidra\n\n"
+                        "**Close**: `Esc` / `q` / `F1` (modal) — **Quit app**: `Ctrl+Q`\n"
                     ),
                     id="help-scroll",
                 ),
@@ -464,51 +469,31 @@ if _TEXTUAL_OK:
         #main-grid {
             height: 1fr;
             layout: grid;
-            grid-size: 3 1;
-            grid-columns: 30 1fr 40;
-        }
-        #sidebar-pane {
-            display: none;
-            border: round $primary;
-            height: 1fr;
-            padding: 0 1;
-        }
-        #sidebar-pane:focus-within {
-            border: round $accent;
-        }
-        #sidebar-content {
-            height: 1fr;
-            overflow-y: auto;
-            overflow-x: auto;
-        }
-        #main-grid.sidebar-on {
             grid-size: 4 1;
-            grid-columns: 30 1fr 50 40;
+            grid-columns: 30 1fr 0 40;
         }
-        #main-grid.sidebar-on #sidebar-pane {
-            display: block;
-        }
-        #chain-pane, #detail-pane, #ioc-pane {
+        #chain-pane, #center-pane, #sidebar-pane, #ioc-pane {
             border: round $primary;
             height: 1fr;
             padding: 0 1;
+            min-width: 1;
         }
-        #detail-top {
-            height: 1fr;
+        /* P8: panes do grid ficam sempre display=True; ocultação é via
+           grid_columns="0" em Python. overflow:hidden evita bleed. */
+        #main-grid > #chain-pane,
+        #main-grid > #center-pane,
+        #main-grid > #sidebar-pane,
+        #main-grid > #ioc-pane {
+            overflow: hidden;
         }
-        #detail-bottom {
-            height: 0;
-            display: none;
-        }
-        #detail-pane.disasm-on #detail-top {
-            height: 3fr;
-        }
-        #detail-pane.disasm-on #detail-bottom {
-            height: 2fr;
-            display: block;
+        #main-grid.layout-focus > #chain-pane,
+        #main-grid.layout-focus > #ioc-pane,
+        #main-grid.layout-focus > #sidebar-pane {
+            visibility: hidden;
         }
         #chain-pane:focus-within,
-        #detail-pane:focus-within,
+        #center-pane:focus-within,
+        #sidebar-pane:focus-within,
         #ioc-pane:focus-within {
             border: round $accent;
         }
@@ -517,6 +502,51 @@ if _TEXTUAL_OK:
             color: $text;
             text-style: bold;
             padding: 0 1;
+        }
+        #center-pane {
+            layout: vertical;
+        }
+        #detail-pane {
+            height: 1fr;
+        }
+        #stack-area {
+            display: none;
+            height: 0;
+            layout: vertical;
+        }
+        #main-grid.layout-bottom-v #center-pane.stack-on #detail-pane {
+            height: 3fr;
+        }
+        #main-grid.layout-bottom-v #center-pane.stack-on #stack-area {
+            height: 2fr;
+            display: block;
+            layout: vertical;
+        }
+        #main-grid.layout-bottom-h #center-pane.stack-on #detail-pane {
+            height: 3fr;
+        }
+        #main-grid.layout-bottom-h #center-pane.stack-on #stack-area {
+            height: 2fr;
+            display: block;
+            layout: horizontal;
+        }
+        #stack-asm-panel, #stack-hex-panel,
+        #sidebar-asm-panel, #sidebar-hex-panel {
+            height: 1fr;
+            border: round $primary;
+            padding: 0 1;
+            overflow-y: auto;
+            overflow-x: auto;
+        }
+        #stack-asm-panel:focus, #stack-hex-panel:focus,
+        #sidebar-asm-panel:focus, #sidebar-hex-panel:focus {
+            border: round $accent;
+        }
+        #stack-asm-panel, #sidebar-asm-panel {
+            display: none;
+        }
+        #stack-hex-panel, #sidebar-hex-panel {
+            display: none;
         }
         .dim-hint {
             color: $text-muted;
@@ -527,27 +557,6 @@ if _TEXTUAL_OK:
         }
         Footer {
             background: $panel;
-        }
-        App.layout-2col #main-grid {
-            grid-columns: 35 1fr 0;
-        }
-        App.layout-2col #ioc-pane {
-            display: none;
-        }
-        App.layout-focus-detail #main-grid {
-            grid-size: 1 1;
-            grid-columns: 1fr;
-        }
-        App.layout-focus-detail #chain-pane,
-        App.layout-focus-detail #ioc-pane {
-            display: none;
-        }
-        App.layout-focus-chain #main-grid {
-            grid-columns: 1fr 0 0;
-        }
-        App.layout-focus-chain #detail-pane,
-        App.layout-focus-chain #ioc-pane {
-            display: none;
         }
         """
         BINDINGS = [
@@ -562,6 +571,16 @@ if _TEXTUAL_OK:
             Binding('[', 'pane_prev', '< Pane'),
             Binding(']', 'pane_next', 'Pane >'),
             Binding('w', 'cycle_layout', 'Layout'),
+            # Pane toggles
+            Binding('1', 'toggle_chain', 'Chain'),
+            Binding('T', 'toggle_chain', 'Chain', show=False),
+            Binding('2', 'toggle_detail', 'Detail'),
+            Binding('3', 'toggle_asm', 'ASM'),
+            Binding('v', 'toggle_asm', 'ASM', show=False),
+            Binding('4', 'toggle_hex', 'HEX'),
+            Binding('b', 'toggle_hex', 'HEX', show=False),
+            Binding('5', 'toggle_ioc', 'IOC'),
+            Binding('X', 'close_focused_pane', 'Close'),
             # Annotations
             Binding('K', 'add_comment', 'Comment'),
             Binding('L', 'add_line_comment', 'Line'),
@@ -575,25 +594,25 @@ if _TEXTUAL_OK:
             # Actions
             Binding('y', 'yank_pseudocode', 'Yank'),
             Binding('x', 'show_xrefs', 'Xrefs'),
-            Binding('v', 'toggle_asm_sidebar', 'ASM'),
-            Binding('b', 'toggle_hex_sidebar', 'HEX'),
             Binding('B', 'open_hex', 'HEX full'),
-            Binding('D', 'open_sidebar_in_editor', 'Editor ASM/HEX'),
+            Binding('D', 'open_sidebar_in_editor', 'Editor'),
+            Binding('Z', 'open_scratch_editor', 'Scratch'),
             Binding('-', 'resize_shrink', 'Resize -'),
             Binding('=', 'resize_grow', 'Resize +'),
-            # Export & Editor
+            # Export
             Binding('S', 'export_txt', 'Export txt'),
-            Binding('X', 'export_c', 'Export c'),
+            Binding('ctrl+x', 'export_c', 'Export c', priority=True),
             Binding('R', 'export_r2', 'Export r2'),
             Binding('E', 'export_ghidra', 'Export Ghidra'),
-            Binding('O', 'open_in_editor', 'Editor'),
+            Binding('O', 'open_in_editor', 'Editor fn'),
             Binding('I', 'import_from_editor', 'Import'),
-            # Lowercase aliases — some terminals don't distinguish Shift
             Binding('o', 'open_in_editor', '', show=False),
             Binding('i', 'import_from_editor', '', show=False),
         ]
         _PANE_ORDER = ['#chain-tree', '#detail-md',
-                       '#sidebar-content', '#ioc-md']
+                       '#sidebar-asm-panel', '#sidebar-hex-panel',
+                       '#stack-asm-panel', '#stack-hex-panel',
+                       '#ioc-md']
         _LAYOUTS = ['layout-3col', 'layout-2col',
                     'layout-focus-detail', 'layout-focus-chain']
         _TAG_CYCLE = [None, 'analyzed', 'safe', 'suspect', 'malicious']
@@ -619,10 +638,20 @@ if _TEXTUAL_OK:
             self._editor_last_path: Optional[Path] = None
             self._editor_single_addr: Optional[str] = None
             self._building_tree: bool = False
-            self._disasm_visible: bool = False
-            self._last_disasm_addr: Optional[str] = None
-            self._sidebar_mode: Optional[str] = None       # None | 'asm' | 'hex'
+            # Pane visibility — all 5 independently toggleable
+            self._panes_visible: Dict[str, bool] = {
+                'chain': True,
+                'detail': True,
+                'asm': False,
+                'hex': False,
+                'ioc': True,
+            }
+            # Layout mode
+            self._layout_mode: str = 'sidebar'
             self._main_cols = {'chain': 30, 'sidebar': 50, 'ioc': 40}
+            self._stack_ratios = [(2, 2), (3, 2), (2, 3)]
+            self._stack_ratio_idx = 0
+            self._last_disasm_addr: Optional[str] = None
             self._scroll_sync_on: bool = True
             self._editor_asm_last_path: Optional[Path] = None
             self._editor_asm_addr: Optional[str] = None
@@ -647,7 +676,12 @@ if _TEXTUAL_OK:
                               'toggle_disasm', 'open_hex',
                               'toggle_asm_sidebar', 'toggle_hex_sidebar',
                               'open_sidebar_in_editor',
-                              'resize_shrink', 'resize_grow'):
+                              'resize_shrink', 'resize_grow',
+                              # new:
+                              'toggle_chain', 'toggle_detail',
+                              'toggle_asm', 'toggle_hex', 'toggle_ioc',
+                              'close_focused_pane', 'open_scratch_editor',
+                              'cycle_layout'):
                     return False
             return True
         # ----------------------------------------------------------
@@ -673,13 +707,20 @@ if _TEXTUAL_OK:
                 with Vertical(id="chain-pane"):
                     yield Static("[b]CHAIN / RANK[/b]", classes="pane-title")
                     yield Tree("Root", id="chain-tree")
-                with VerticalScroll(id="detail-pane"):
-                    yield Static("[b]DETAIL[/b]", classes="pane-title")
-                    yield FocusableMarkdown("", id="detail-md")
+                with Vertical(id="center-pane"):
+                    with VerticalScroll(id="detail-pane"):
+                        yield Static("[b]DETAIL[/b]", classes="pane-title")
+                        yield FocusableMarkdown("", id="detail-md")
+                    with Vertical(id="stack-area"):
+                        yield FocusableStatic("", id="stack-asm-panel",
+                                              markup=False)
+                        yield FocusableStatic("", id="stack-hex-panel",
+                                              markup=False)
                 with Vertical(id="sidebar-pane"):
-                    yield Static("[b]ASM[/b]", id="sidebar-title",
-                                 classes="pane-title")
-                    yield FocusableStatic("", id="sidebar-content",
+                    yield Static("[b]SIDEBAR[/b]", classes="pane-title")
+                    yield FocusableStatic("", id="sidebar-asm-panel",
+                                          markup=False)
+                    yield FocusableStatic("", id="sidebar-hex-panel",
                                           markup=False)
                 with VerticalScroll(id="ioc-pane"):
                     yield Static("[b]IOCs / MITRE[/b]", classes="pane-title")
@@ -692,27 +733,38 @@ if _TEXTUAL_OK:
             self._update_ioc_pane()
             self._update_detail_default()
             tree.focus()
-            # scroll sync: when detail-pane scrolls, mirror to sidebar (asm)
+            # Initial layout rebuild
+            self._rebuild_layout()
+            # scroll sync: when detail scrolls, mirror to asm panels
             try:
                 det = self.query_one("#detail-pane", VerticalScroll)
                 det.watch(det, "scroll_y", self._on_pt_scroll)
             except Exception:
                 pass
+        # ----------------------------------------------------------
+        # P9 — _on_pt_scroll with display guard
+        # ----------------------------------------------------------
         def _on_pt_scroll(self, new_value):
             if not self._scroll_sync_on:
                 return
-            if self._sidebar_mode != 'asm':
+            if not self._panes_visible.get('asm'):
                 return
             try:
                 det = self.query_one("#detail-pane", VerticalScroll)
-                side = self.query_one("#sidebar-content", Static)
                 max_pt = max(1, det.max_scroll_y)
-                max_side = max(1, side.max_scroll_y)
-                if max_pt <= 0 or max_side <= 0:
+                if max_pt <= 0:
                     return
                 ratio = min(1.0, max(0.0, new_value / max_pt))
-                target = int(ratio * max_side)
-                side.scroll_to(y=target, animate=False)
+                for sel in self._asm_panels():
+                    try:
+                        side = self.query_one(sel, Static)
+                        if not side.display:
+                            continue  # skip hidden panels
+                        max_side = max(1, side.max_scroll_y)
+                        if max_side > 0:
+                            side.scroll_to(y=int(ratio * max_side), animate=False)
+                    except Exception:
+                        pass
             except Exception:
                 pass
         # ----------------------------------------------------------
@@ -861,13 +913,12 @@ if _TEXTUAL_OK:
                 if len(code) > 150:
                     md.append(f"      // ... ({len(code) - 150} more lines)")
                 md.append("```")
-            md.append("\n*K=comment | L=line | N=rename | V=var | t=tag | "
-                      "y=yank | x=xrefs | v=asm | b=hex | B=hex-full | "
-                      "D=editor | I=import | -/= resize*")
+            md.append("\n*1-5=toggle | X=close | w=layout | v=asm | b=hex | "
+                      "B=hex-full | D=editor | I=import | -/= resize*")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
-            if self._sidebar_mode == 'asm':
+            if self._panes_visible.get('asm'):
                 self._render_disasm_for(addr)
-            elif self._sidebar_mode == 'hex':
+            if self._panes_visible.get('hex'):
                 self._render_hex_sidebar(addr)
         def _show_chain_step(self, data: Dict):
             md = [
@@ -876,9 +927,9 @@ if _TEXTUAL_OK:
                 f"**Confidence**: {data['confidence']}",
             ]
             self.query_one("#detail-md", Markdown).update("\n".join(md))
-            if self._sidebar_mode == 'asm':
+            if self._panes_visible.get('asm'):
                 self._render_disasm_for(None)
-            elif self._sidebar_mode == 'hex':
+            if self._panes_visible.get('hex'):
                 self._render_hex_sidebar(None)
         def _update_detail_default(self):
             md = [f"### {self.session['binary_name']}"]
@@ -892,8 +943,19 @@ if _TEXTUAL_OK:
                     md.append(f"- {r}")
             md.append("\n*Select an item from the tree.*")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
+        # ----------------------------------------------------------
+        # P5 + P7 — _update_ioc_pane (MITRE at the top + refresh)
+        # ----------------------------------------------------------
         def _update_ioc_pane(self):
             md = []
+            # MITRE first — always visible at the top
+            mitre = self.session.get('mitre') or []
+            if mitre:
+                md.append("**MITRE ATT&CK**:")
+                for m in mitre:
+                    md.append(f"- `{m}`")
+                md.append("")
+            # IOCs
             iocs = self.session['iocs']
             total = 0
             for kind, items in iocs.items():
@@ -913,13 +975,17 @@ if _TEXTUAL_OK:
                         for it in items[:3]:
                             v = it.get('value', '?') if isinstance(it, dict) else str(it)
                             md.append(f"- `{v}`")
-            if total == 0:
+            if total == 0 and not mitre:
                 md.append("*No IOCs.*")
-            if self.session['mitre']:
-                md.append("\n**MITRE ATT&CK**:")
-                for m in self.session['mitre']:
-                    md.append(f"- `{m}`")
-            self.query_one("#ioc-md", Markdown).update("\n".join(md))
+            try:
+                w = self.query_one("#ioc-md", Markdown)
+                w.update("\n".join(md))
+                try:
+                    w.refresh(layout=True)
+                except Exception:
+                    pass
+            except Exception:
+                pass
         def _find_function(self, addr: str) -> Optional[Dict]:
             for fn in self.session['functions']:
                 if fn.get('address') == addr:
@@ -965,22 +1031,6 @@ if _TEXTUAL_OK:
             idx = self._current_pane_idx(panes)
             panes[(idx - 1) % len(panes)].focus()
         # ----------------------------------------------------------
-        # Layout cycle — T4
-        # ----------------------------------------------------------
-        def action_cycle_layout(self):
-            for l in self._LAYOUTS:
-                try:
-                    self.remove_class(l)
-                except Exception:
-                    pass
-            self._layout_idx = (self._layout_idx + 1) % len(self._LAYOUTS)
-            new_layout = self._LAYOUTS[self._layout_idx]
-            try:
-                self.add_class(new_layout)
-            except Exception:
-                pass
-            self.notify(f"Layout: {new_layout.replace('layout-', '')}")
-        # ----------------------------------------------------------
         # History
         # ----------------------------------------------------------
         def _push_history(self, item: Dict):
@@ -1009,10 +1059,11 @@ if _TEXTUAL_OK:
                 self._show_ranking(item)
             elif item.get('type') == 'chain_step':
                 self._show_chain_step(item)
-            if self._sidebar_mode == 'asm':
-                self._render_disasm_for(item.get('address'))
-            elif self._sidebar_mode == 'hex':
-                self._render_hex_sidebar(item.get('address'))
+            addr = item.get('address')
+            if self._panes_visible.get('asm'):
+                self._render_disasm_for(addr)
+            if self._panes_visible.get('hex'):
+                self._render_hex_sidebar(addr)
         # ----------------------------------------------------------
         # Basic actions
         # ----------------------------------------------------------
@@ -1293,34 +1344,24 @@ if _TEXTUAL_OK:
                 md.append(f"- `{c}`  {name}")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
         # ----------------------------------------------------------
-        # Sidebar (ASM / HEX)
+        # Sidebar panels (ASM / HEX) — multi-container
         # ----------------------------------------------------------
-        def _render_disasm_for(self, addr: Optional[str]):
-            """Render disasm of `addr` into #sidebar-content when in ASM mode."""
-            if self._sidebar_mode != 'asm':
-                return
-            target = self.query_one("#sidebar-content", Static)
+        def _asm_panels(self) -> List[str]:
+            return ['#sidebar-asm-panel', '#stack-asm-panel']
+        def _hex_panels(self) -> List[str]:
+            return ['#sidebar-hex-panel', '#stack-hex-panel']
+        def _format_disasm(self, addr: Optional[str]) -> str:
             if not addr:
-                target.update("(no function selected)")
-                self._last_disasm_addr = None
-                return
-            if self._last_disasm_addr == addr:
-                return
-            self._last_disasm_addr = addr
+                return "(no function selected)"
             if self.analyzer is None:
-                target.update(
-                    "ASM requires live analyzer.\n"
-                    "(loaded from JSON — re-run: rpda --tui <binary>)"
-                )
-                return
+                return ("ASM requires live analyzer.\n"
+                        "(loaded from JSON — re-run: rpda --tui <binary>)")
             try:
                 ops = self.analyzer._get_disasm_ops(addr)
             except Exception as e:
-                target.update(f"Disasm failed: {e}")
-                return
+                return f"Disasm failed: {e}"
             if not ops:
-                target.update("(no disasm available)")
-                return
+                return "(no disasm available)"
             asm_comments = (self._annotations.get_asm_comments(self._sha, addr)
                             if self._sha != '?' else {})
             lines = []
@@ -1346,21 +1387,13 @@ if _TEXTUAL_OK:
                 if cmt:
                     line += f"  ; {cmt}"
                 lines.append(line)
-            target.update('\n'.join(lines))
-        def _render_hex_sidebar(self, addr: Optional[str], n: int = 512):
-            """Render compact hexdump into #sidebar-content when in HEX mode."""
-            if self._sidebar_mode != 'hex':
-                return
-            target = self.query_one("#sidebar-content", Static)
+            return '\n'.join(lines)
+        def _format_hex(self, addr: Optional[str], n: int = 512) -> str:
             if not addr:
-                target.update("(no function selected)")
-                return
+                return "(no function selected)"
             if self.analyzer is None:
-                target.update(
-                    "HEX requires live analyzer.\n"
-                    "(loaded from JSON — re-run: rpda --tui <binary>)"
-                )
-                return
+                return ("HEX requires live analyzer.\n"
+                        "(loaded from JSON — re-run: rpda --tui <binary>)")
             try:
                 if isinstance(addr, str) and addr.lower().startswith('0x'):
                     addr_int = int(addr, 16)
@@ -1369,16 +1402,13 @@ if _TEXTUAL_OK:
                 else:
                     addr_int = int(addr)
             except (ValueError, TypeError):
-                target.update(f"Invalid address: {addr}")
-                return
+                return f"Invalid address: {addr}"
             try:
                 data = self.analyzer._read_bytes_at(addr_int, n, cap=n)
             except Exception as e:
-                target.update(f"Read failed: {e}")
-                return
+                return f"Read failed: {e}"
             if not data:
-                target.update(f"(no data at 0x{addr_int:x})")
-                return
+                return f"(no data at 0x{addr_int:x})"
             lines = []
             for i in range(0, len(data), 16):
                 chunk = data[i:i+16]
@@ -1386,88 +1416,246 @@ if _TEXTUAL_OK:
                 hex_padded = hex_part.ljust(48)
                 ascii_part = ''.join(
                     chr(b) if 32 <= b < 127 else '.'
-                    for b in chunk
-                )
+                    for b in chunk)
                 lines.append(f"{addr_int + i:08x}  {hex_padded} |{ascii_part}|")
-            target.update('\n'.join(lines))
-        def action_toggle_asm_sidebar(self):
-            grid = self.query_one("#main-grid")
-            title = self.query_one("#sidebar-title", Static)
-            if self._sidebar_mode == 'asm':
-                grid.remove_class("sidebar-on")
-                self._sidebar_mode = None
-                self._disasm_visible = False
-                self.notify("ASM sidebar OFF")
+            return '\n'.join(lines)
+        def _render_disasm_for(self, addr: Optional[str]):
+            if not self._panes_visible.get('asm'):
                 return
-            grid.add_class("sidebar-on")
-            title.update("[b]ASM[/b]")
-            self._sidebar_mode = 'asm'
-            self._disasm_visible = True
-            self._last_disasm_addr = None
-            addr = self._get_selected_addr()
-            self._render_disasm_for(addr)
-            self.notify("ASM sidebar ON")
-        def action_toggle_hex_sidebar(self):
-            grid = self.query_one("#main-grid")
-            title = self.query_one("#sidebar-title", Static)
-            if self._sidebar_mode == 'hex':
-                grid.remove_class("sidebar-on")
-                self._sidebar_mode = None
-                self.notify("HEX sidebar OFF")
+            text = self._format_disasm(addr)
+            for sel in self._asm_panels():
+                try:
+                    w = self.query_one(sel, Static)
+                    w.update(text)
+                except Exception:
+                    pass
+        def _render_hex_sidebar(self, addr: Optional[str], n: int = 512):
+            if not self._panes_visible.get('hex'):
                 return
-            grid.add_class("sidebar-on")
-            title.update("[b]HEX[/b]")
-            self._sidebar_mode = 'hex'
-            self._disasm_visible = True
-            addr = self._get_selected_addr()
-            self._render_hex_sidebar(addr)
-            self.notify("HEX sidebar ON")
-        def action_resize_shrink(self):
-            self._resize_pane(-5)
-        def action_resize_grow(self):
-            self._resize_pane(+5)
-        def _resize_pane(self, delta: int):
-            panes = self._pane_widgets()
-            if not panes:
-                return
-            idx = self._current_pane_idx(panes)
-            if idx < 0:
-                return
-            focused = panes[idx]
-            wid = focused.id or ''
-            if wid == 'chain-tree':
-                self._main_cols['chain'] = max(20, min(60,
-                    self._main_cols['chain'] + delta))
-            elif wid == 'sidebar-content':
-                self._main_cols['sidebar'] = max(30, min(90,
-                    self._main_cols['sidebar'] + delta))
-            elif wid == 'ioc-md':
-                self._main_cols['ioc'] = max(25, min(70,
-                    self._main_cols['ioc'] + delta))
-            else:
-                return
-            self._apply_main_cols()
-            self.notify(
-                f"chain={self._main_cols['chain']} "
-                f"side={self._main_cols['sidebar']} "
-                f"ioc={self._main_cols['ioc']}")
-        def _apply_main_cols(self):
+            text = self._format_hex(addr, n)
+            for sel in self._hex_panels():
+                try:
+                    w = self.query_one(sel, Static)
+                    w.update(text)
+                except Exception:
+                    pass
+        # ----------------------------------------------------------
+        # Pane toggles + layout rebuild
+        # ----------------------------------------------------------
+        def _set_display(self, sel: str, on: bool):
             try:
-                grid = self.query_one("#main-grid")
-                grid.styles.grid_columns = (
-                    f"{self._main_cols['chain']} 1fr "
-                    f"{self._main_cols['sidebar']} {self._main_cols['ioc']}"
-                )
-                if not grid.has_class("sidebar-on"):
-                    grid.styles.grid_columns = (
-                        f"{self._main_cols['chain']} 1fr "
-                        f"{self._main_cols['ioc']}"
-                    )
-                    grid.styles.grid_size = "3 1"
-                else:
-                    grid.styles.grid_size = "4 1"
+                w = self.query_one(sel)
+                w.display = on
             except Exception:
                 pass
+        # ----------------------------------------------------------
+        # P6 + P5 + P8 — _rebuild_layout: grid 4x1, hide via cols
+        # ----------------------------------------------------------
+        def _rebuild_layout(self):
+            grid = self.query_one("#main-grid")
+            panes = self._panes_visible
+            mode = self._layout_mode
+            # Reset classes
+            for c in ('sidebar-on', 'stack-on', 'layout-focus',
+                      'layout-bottom-v', 'layout-bottom-h'):
+                try:
+                    grid.remove_class(c)
+                except Exception:
+                    pass
+            show_sidebar = mode == 'sidebar' and (panes['asm'] or panes['hex'])
+            show_stack = mode in ('bottom-v', 'bottom-h') and (
+                panes['asm'] or panes['hex'])
+            center_visible = panes['detail'] or show_stack
+            # Focus mode: all 0 except center
+            if mode == 'focus':
+                cols = ["0", "1fr", "0", "0"]
+            else:
+                cols = []
+                for name, is_visible, fixed_width in [
+                    ('chain',   panes['chain'], self._main_cols['chain']),
+                    ('center',  center_visible, None),
+                    ('sidebar', show_sidebar,   self._main_cols['sidebar']),
+                    ('ioc',     panes['ioc'],   self._main_cols['ioc']),
+                ]:
+                    if not is_visible:
+                        cols.append("0")
+                    elif name == 'center' or not center_visible:
+                        cols.append("1fr")
+                    else:
+                        cols.append(str(fixed_width))
+            # CRITICAL: keep grid 4x1 always. Hidden panes get column=0,
+            # but stay display=True so Textual doesn't reflow the grid and
+            # shift ioc into column 1.
+            grid.styles.grid_size = "4 1"
+            grid.styles.grid_columns = " ".join(cols)
+            for wid in ('#chain-pane', '#center-pane',
+                        '#sidebar-pane', '#ioc-pane'):
+                self._set_display(wid, True)
+            # Sub-panes still use display (they live inside the
+            # center/sidebar containers, not directly in the grid)
+            try:
+                self.query_one('#center-pane').set_class(show_stack, 'stack-on')
+            except Exception:
+                pass
+            self._set_display('#detail-pane', panes['detail'])
+            self._set_display('#stack-area', show_stack)
+            for sel in self._asm_panels():
+                self._set_display(sel, panes['asm'])
+            for sel in self._hex_panels():
+                self._set_display(sel, panes['hex'])
+            # Mode classes
+            if show_sidebar:
+                grid.add_class('sidebar-on')
+            if mode == 'bottom-v':
+                grid.add_class('layout-bottom-v')
+            elif mode == 'bottom-h':
+                grid.add_class('layout-bottom-h')
+            # Re-render aux panels
+            addr = self._get_selected_addr()
+            if panes['asm']:
+                self._render_disasm_for(addr)
+            if panes['hex']:
+                self._render_hex_sidebar(addr)
+            # Defer IOC update — layout must settle before Markdown renders
+            try:
+                self.call_after_refresh(self._update_ioc_pane)
+            except AttributeError:
+                try:
+                    self.set_timer(0.05, self._update_ioc_pane)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            # Focus safety
+            try:
+                if self.focused is None:
+                    self.query_one("#chain-tree", Tree).focus()
+            except Exception:
+                pass
+        def _count_visible(self) -> int:
+            return sum(1 for v in self._panes_visible.values() if v)
+        # ----------------------------------------------------------
+        # P3 — _toggle_pane with exit-focus
+        # ----------------------------------------------------------
+        def _toggle_pane(self, name: str):
+            if self._panes_visible[name] and self._count_visible() <= 1:
+                self.notify("Can't hide the last visible pane")
+                return
+            self._panes_visible[name] = not self._panes_visible[name]
+            # If focus mode and enabling a non-detail pane, exit focus mode
+            # (focus mode hides everything except center, so a toggle would
+            # otherwise be invisible)
+            if self._layout_mode == 'focus' and self._panes_visible[name]:
+                self._layout_mode = 'sidebar'
+                self.notify(f"{name}: on — layout: sidebar")
+            else:
+                state = "on" if self._panes_visible[name] else "off"
+                self.notify(f"{name}: {state}")
+            self._rebuild_layout()
+        def action_toggle_chain(self):
+            self._toggle_pane('chain')
+        def action_toggle_detail(self):
+            self._toggle_pane('detail')
+        def action_toggle_asm(self):
+            self._toggle_pane('asm')
+        def action_toggle_hex(self):
+            self._toggle_pane('hex')
+        def action_toggle_ioc(self):
+            self._toggle_pane('ioc')
+        def action_close_focused_pane(self):
+            name = self._focused_pane_name()
+            if not name:
+                self.notify("No pane focused")
+                return
+            self._toggle_pane(name)
+        # ----------------------------------------------------------
+        # P4 — _focused_pane_name via ID map
+        # ----------------------------------------------------------
+        def _focused_pane_name(self) -> Optional[str]:
+            # Direct ID map — much more robust than ancestor walking
+            _id_to_pane = {
+                'chain-tree': 'chain',
+                'detail-md': 'detail',
+                'ioc-md': 'ioc',
+                'sidebar-asm-panel': 'asm',
+                'sidebar-hex-panel': 'hex',
+                'stack-asm-panel': 'asm',
+                'stack-hex-panel': 'hex',
+            }
+            try:
+                focused = self.focused
+            except Exception:
+                return None
+            if focused is None:
+                return None
+            w = focused
+            while w is not None:
+                try:
+                    wid = w.id or ''
+                    if wid in _id_to_pane:
+                        return _id_to_pane[wid]
+                except Exception:
+                    pass
+                try:
+                    w = w.parent
+                except Exception:
+                    break
+            return None
+        def action_cycle_layout(self):
+            modes = ['sidebar', 'bottom-v', 'bottom-h', 'focus']
+            try:
+                idx = modes.index(self._layout_mode)
+            except ValueError:
+                idx = 0
+            self._layout_mode = modes[(idx + 1) % len(modes)]
+            self.notify(f"Layout: {self._layout_mode}")
+            self._rebuild_layout()
+        # ----------------------------------------------------------
+        # Resize (uses _focused_pane_name)
+        # ----------------------------------------------------------
+        # ----------------------------------------------------------
+        # P1 — _resize_pane with notify without "[/]"
+        # ----------------------------------------------------------
+        def _resize_pane(self, delta: int):
+            name = self._focused_pane_name()
+            if not name:
+                # No brackets in notify — Rich markup parser crashes on [/]
+                self.notify("No pane focused — press LEFT or RIGHT bracket")
+                return
+            if name == 'chain':
+                self._main_cols['chain'] = max(15, min(60,
+                    self._main_cols['chain'] + delta))
+            elif name in ('asm', 'hex'):
+                if self._layout_mode == 'sidebar':
+                    self._main_cols['sidebar'] = max(20, min(90,
+                        self._main_cols['sidebar'] + delta))
+                else:
+                    # In bottom layouts, resize = change detail:stack ratio
+                    self._stack_ratio_idx = max(0, min(
+                        len(self._stack_ratios) - 1,
+                        self._stack_ratio_idx + (1 if delta > 0 else -1)))
+                    self._apply_stack_ratio()
+            elif name == 'ioc':
+                self._main_cols['ioc'] = max(20, min(70,
+                    self._main_cols['ioc'] + delta))
+            elif name == 'detail':
+                self._main_cols['chain'] = max(15, min(60,
+                    self._main_cols['chain'] - delta))
+            self._rebuild_layout()
+        def _apply_stack_ratio(self):
+            try:
+                stack = self.query_one('#stack-area')
+                detail = self.query_one('#detail-pane')
+                d, s = self._stack_ratios[self._stack_ratio_idx]
+                detail.styles.height = f"{d}fr"
+                stack.styles.height = f"{s}fr"
+                self.notify(f"detail:stack = {d}:{s}")
+            except Exception:
+                pass
+        def action_resize_shrink(self):
+            self._resize_pane(-5 if self._layout_mode == 'sidebar' else -1)
+        def action_resize_grow(self):
+            self._resize_pane(+5 if self._layout_mode == 'sidebar' else +1)
         # ----------------------------------------------------------
         # Full hex modal (unchanged API)
         # ----------------------------------------------------------
@@ -1623,7 +1811,6 @@ if _TEXTUAL_OK:
             try:
                 with self.suspend():
                     rc = subprocess.call(cmd)
-                # Wake up: force redraw + refocus so next keypress lands
                 try:
                     import time as _time
                     _time.sleep(0.05)
@@ -1668,8 +1855,7 @@ if _TEXTUAL_OK:
                         self.notify(
                             f"Reimported {n} asm comment(s) from "
                             f"{self._editor_asm_last_path.name}")
-                        # Re-render sidebar
-                        if self._sidebar_mode == 'asm':
+                        if self._panes_visible.get('asm'):
                             self._last_disasm_addr = None
                             self._render_disasm_for(self._editor_asm_addr)
                         return
@@ -1679,7 +1865,6 @@ if _TEXTUAL_OK:
                 # .hex has no import path (bytes are read-only) — fallthrough
                 # to the normal .c path if any exists, otherwise notify
             source = None
-            # 1) Preferred: file we just opened via O
             try:
                 if (self._editor_last_path
                         and Path(self._editor_last_path).exists()):
@@ -1688,7 +1873,6 @@ if _TEXTUAL_OK:
             except Exception as e:
                 _log(f"  check editor_last_path failed: {e}")
             if not path:
-                # 2) Fallback: full-file export
                 try:
                     full = (self._export_dir()
                             / f"{self._safe_name()}_annotated.c")
@@ -1699,7 +1883,6 @@ if _TEXTUAL_OK:
                 except Exception as e:
                     _log(f"  fallback1 failed: {e}")
             if not path:
-                # 3) Last resort: most recently modified single-func .c
                 try:
                     export_dir = self._export_dir()
                     _log(f"  fallback2: glob in {export_dir}")
@@ -1780,13 +1963,16 @@ if _TEXTUAL_OK:
             if not addr:
                 self.notify("No function selected")
                 return
-            if self._sidebar_mode not in ('asm', 'hex'):
-                self.notify("ASM/HEX sidebar is off — press v or b first")
+            if self._panes_visible.get('asm'):
+                mode = 'asm'
+            elif self._panes_visible.get('hex'):
+                mode = 'hex'
+            else:
+                self.notify("ASM/HEX panel is off — press 3 or 4 first")
                 return
             safe_name = self._safe_name()
             safe_addr = re.sub(r'[^A-Za-z0-9_.-]', '_', addr)
-            if self._sidebar_mode == 'asm':
-                # Export asm text
+            if mode == 'asm':
                 if self.analyzer is None:
                     self.notify("ASM export requires live analyzer")
                     return
@@ -1808,7 +1994,6 @@ if _TEXTUAL_OK:
                     f"; Function: {fname}",
                     f"; SHA256: {self._sha}",
                     "; Lines ending in `; [rpda] <text>` will be reimported",
-                    "; on `I`. Plain `; <text>` works too.",
                     "",
                 ]
                 for op in ops:
@@ -1819,19 +2004,17 @@ if _TEXTUAL_OK:
                     except Exception:
                         addr_s = str(a)
                     b = (op.get('bytes', '') or '')[:24]
-                    d = op.get('disasm', '') or ''
+                    d = (op.get('disasm', '') or '')
                     line = f"{addr_s:<14} {b:<24} {d}"
                     cmt = asm_comments.get(addr_s)
                     if cmt:
                         line += f"  ; [rpda] {cmt}"
                     lines.append(line)
-                path = (self._export_dir()
-                        / f"{safe_name}_{safe_addr}.asm")
+                path = self._export_dir() / f"{safe_name}_{safe_addr}.asm"
                 path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
                 self._editor_asm_last_path = path
                 self._editor_asm_addr = addr
             else:
-                # Export hex text
                 if self.analyzer is None:
                     self.notify("HEX export requires live analyzer")
                     return
@@ -1858,12 +2041,10 @@ if _TEXTUAL_OK:
                     chunk = data[i:i+16]
                     hex_part = ' '.join(f'{b:02x}' for b in chunk)
                     ascii_part = ''.join(
-                        chr(b) if 32 <= b < 127 else '.'
-                        for b in chunk)
+                        chr(b) if 32 <= b < 127 else '.' for b in chunk)
                     lines.append(
                         f"{addr_int + i:08x}  {hex_part.ljust(48)} |{ascii_part}|")
-                path = (self._export_dir()
-                        / f"{safe_name}_{safe_addr}.hex")
+                path = self._export_dir() / f"{safe_name}_{safe_addr}.hex"
                 path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
                 self._editor_asm_last_path = path
                 self._editor_asm_addr = addr
@@ -1884,6 +2065,35 @@ if _TEXTUAL_OK:
                     pass
                 self.notify(
                     f"Editor closed (rc={rc}) on {path.name}. Press I to reimport.")
+            except FileNotFoundError:
+                self.notify(f"Editor not found: {editor}")
+            except Exception as e:
+                self.notify(f"Editor failed: {e}")
+        def action_open_scratch_editor(self):
+            """Open an empty scratch file in the external editor."""
+            scratch = self._export_dir() / f"{self._safe_name()}_scratch.txt"
+            if not scratch.exists():
+                scratch.write_text(
+                    f"; rpda scratch — {self.session.get('binary_name','?')}\n"
+                    f"; SHA256: {self._sha}\n"
+                    f"; Saved at: {scratch}\n"
+                    f"\n", encoding='utf-8')
+            editor = self._resolve_editor()
+            if not editor:
+                self.notify(f"File at {scratch.name} — no editor found")
+                return
+            cmd = [editor] + self._resolve_editor_args() + [str(scratch)]
+            try:
+                with self.suspend():
+                    rc = subprocess.call(cmd)
+                try:
+                    import time as _time
+                    _time.sleep(0.05)
+                    self.refresh(layout=True)
+                    self.query_one("#chain-tree", Tree).focus()
+                except Exception:
+                    pass
+                self.notify(f"Editor closed (rc={rc}) on {scratch.name}")
             except FileNotFoundError:
                 self.notify(f"Editor not found: {editor}")
             except Exception as e:
