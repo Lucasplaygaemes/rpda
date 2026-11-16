@@ -15,6 +15,9 @@ Fixes aplicados (T1-T14 + editor integration):
   - Editor: O/I integração com a2/$EDITOR + lowercase aliases
   - Import: dedent de action_import_from_editor (era nested — bug)
   - Suspend: refresh + refocus após suspend() para restaurar keypress
+  - Disasm split pane (v) + Hex modal (B)
+  - P2: Sidebar ASM/HEX (4ª coluna), scroll-sync, resize, editor D
+  - P2.1: FocusableStatic (can_focus é atributo de classe, não kwarg)
 """
 import json
 import os
@@ -146,6 +149,9 @@ if _TEXTUAL_OK:
     class FocusableMarkdown(Markdown):
         """Markdown que pode receber foco."""
         can_focus = True
+    class FocusableStatic(Static):
+        """Static que pode receber foco (para #sidebar-content)."""
+        can_focus = True
     # ------------------------------------------------------------------
     # Modals
     # ------------------------------------------------------------------
@@ -198,6 +204,11 @@ if _TEXTUAL_OK:
                         "**Actions**\n"
                         "- `y` — yank pseudocode\n"
                         "- `x` — xrefs\n"
+                        "- `v` — ASM sidebar (4th column)\n"
+                        "- `b` — HEX sidebar (4th column)\n"
+                        "- `B` — HEX fullscreen modal\n"
+                        "- `D` — open sidebar in editor (.asm / .hex)\n"
+                        "- `-` / `=` — shrink / grow focused pane\n"
                         "- `g` — copy `goto <addr>`\n"
                         "- `c` — copy details\n"
                         "- `d` — diff vs. saved\n"
@@ -266,77 +277,174 @@ if _TEXTUAL_OK:
             self.dismiss(event.value)
     # ------------------------------------------------------------------
     class SearchScreen(ModalScreen):
-        can_focus = True
-        BINDINGS = [Binding('escape', 'close', 'Close')]
-        CSS = """
-        SearchScreen {
-            align: center middle;
-            background: $surface;
-        }
-        #search-box {
-            background: $surface;
-            border: thick $primary;
-            padding: 1 2;
-            width: 85%;
-            height: 70%;
-        }
-        #search-title {
-            background: $primary;
-            color: $text;
-            padding: 0 1;
-            width: 100%;
-        }
-        #search-results {
-            height: 1fr;
-            border: round $primary;
-            padding: 0 1;
-        }
-        """
-        def __init__(self, session: Dict):
-            super().__init__()
-            self.session = session
-        def compose(self) -> ComposeResult:
-            yield Vertical(
-                Static("[b]Search[/b] (strings, functions, IOCs)",
-                       id="search-title"),
-                Input(placeholder="type query, Enter to search...",
-                      id="search-input"),
-                VerticalScroll(
-                    Static("", id="search-results-content", markup=False),
-                    id="search-results",
-                ),
-                id="search-box",
-            )
-        def on_mount(self):
-            self.query_one("#search-input", Input).focus()
-        def action_close(self):
-            self.dismiss()
-        def on_input_submitted(self, event: Input.Submitted):
-            q = (event.value or '').strip().lower()
-            if not q:
-                return
-            results = []
-            for s in self.session['strings']:
-                if q in (s.get('string', '') or '').lower():
-                    results.append(
-                        f"[{s.get('kind', '?'):12s}] "
-                        f"{s.get('vaddr', '?'):>10s}  "
-                        f"{s.get('string', '')[:80]}")
-            for fn in self.session['functions']:
-                if q in (fn.get('name', '') or '').lower():
-                    results.append(
-                        f"[function  ] "
-                        f"{fn.get('address', '?'):>10s}  "
-                        f"{fn.get('name', '')[:80]}")
-            for kind, items in self.session['iocs'].items():
-                if not isinstance(items, list):
-                    continue
-                for it in items:
-                    v = it.get('value', '') if isinstance(it, dict) else str(it)
-                    if q in v.lower():
-                        results.append(f"[{kind:10s}] {v[:100]}")
-            body = "\n".join(results[:200]) or "No matches"
-            self.query_one("#search-results-content", Static).update(body)
+            can_focus = True
+            BINDINGS = [Binding('escape', 'close', 'Close')]
+            CSS = """
+            SearchScreen {
+                align: center middle;
+                background: $surface;
+            }
+            #search-box {
+                background: $surface;
+                border: thick $primary;
+                padding: 1 2;
+                width: 85%;
+                height: 70%;
+            }
+            #search-title {
+                background: $primary;
+                color: $text;
+                padding: 0 1;
+                width: 100%;
+            }
+            #search-results {
+                height: 1fr;
+                border: round $primary;
+                padding: 0 1;
+            }
+            """
+            def __init__(self, session: Dict):
+                super().__init__()
+                self.session = session
+            def compose(self) -> ComposeResult:
+                yield Vertical(
+                    Static("[b]Search[/b] (strings, functions, IOCs)",
+                           id="search-title"),
+                    Input(placeholder="type query, Enter to search...",
+                          id="search-input"),
+                    VerticalScroll(
+                        Static("", id="search-results-content", markup=False),
+                        id="search-results",
+                    ),
+                    id="search-box",
+                )
+            def on_mount(self):
+                self.query_one("#search-input", Input).focus()
+            def action_close(self):
+                self.dismiss()
+            def on_input_submitted(self, event: Input.Submitted):
+                q = (event.value or '').strip().lower()
+                if not q:
+                    return
+                results = []
+                for s in self.session['strings']:
+                    if q in (s.get('string', '') or '').lower():
+                        results.append(
+                            f"[{s.get('kind', '?'):12s}] "
+                            f"{s.get('vaddr', '?'):>10s}  "
+                            f"{s.get('string', '')[:80]}")
+                for fn in self.session['functions']:
+                    if q in (fn.get('name', '') or '').lower():
+                        results.append(
+                            f"[function  ] "
+                            f"{fn.get('address', '?'):>10s}  "
+                            f"{fn.get('name', '')[:80]}")
+                for kind, items in self.session['iocs'].items():
+                    if not isinstance(items, list):
+                        continue
+                    for it in items:
+                        v = it.get('value', '') if isinstance(it, dict) else str(it)
+                        if q in v.lower():
+                            results.append(f"[{kind:10s}] {v[:100]}")
+                body = "\n".join(results[:200]) or "No matches"
+                self.query_one("#search-results-content", Static).update(body)
+        # ------------------------------------------------------------------
+    class HexScreen(ModalScreen):
+            can_focus = True
+            BINDINGS = [
+                Binding('escape', 'close', 'Close'),
+                Binding('q', 'close', 'Close'),
+            ]
+            CSS = """
+            HexScreen {
+                align: center middle;
+                background: $surface;
+            }
+            #hex-box {
+                background: $surface;
+                border: thick $primary;
+                padding: 1 2;
+                width: 90%;
+                height: 75%;
+            }
+            #hex-title {
+                background: $primary;
+                color: $text;
+                padding: 0 1;
+                width: 100%;
+            }
+            #hex-scroll {
+                height: 1fr;
+            }
+            #hex-content {
+                height: 1fr;
+                padding: 0 1;
+            }
+            """
+            def __init__(self, analyzer, addr: str, size: int = 512):
+                super().__init__()
+                # NOTE: do NOT use self._size — it conflicts with Widget._size
+                self._hex_analyzer = analyzer
+                self._hex_addr = addr
+                self._hex_size = size
+            def compose(self) -> ComposeResult:
+                yield Vertical(
+                    Static(
+                        f"[b]HEX — {escape(self._hex_addr)}[/b]  "
+                        f"({self._hex_size} bytes)",
+                        id="hex-title",
+                    ),
+                    VerticalScroll(
+                        Static("", id="hex-content", markup=False),
+                        id="hex-scroll",
+                    ),
+                    Static("Esc / q to close", classes="dim-hint"),
+                    id="hex-box",
+                )
+            def on_mount(self):
+                self.focus()
+                target = self.query_one("#hex-content", Static)
+                if self._hex_analyzer is None:
+                    target.update(
+                        "Hex view requires a live analyzer.\n"
+                        "Loaded from JSON — re-run: rpda --tui <binary>"
+                    )
+                    return
+                addr_raw = self._hex_addr
+                try:
+                    if isinstance(addr_raw, str):
+                        s = addr_raw.strip()
+                        if s.lower().startswith('0x'):
+                            addr_int = int(s, 16)
+                        else:
+                            addr_int = int(s, 16)  # rpda always emits 0x, but be safe
+                    else:
+                        addr_int = int(addr_raw)
+                except (ValueError, TypeError):
+                    target.update(f"Invalid address: {addr_raw}")
+                    return
+                try:
+                    data = self._hex_analyzer._read_bytes_at(
+                        addr_int, self._hex_size, cap=self._hex_size)
+                except Exception as e:
+                    target.update(f"Read failed: {e}")
+                    return
+                if not data:
+                    target.update(f"(no data at 0x{addr_int:x})")
+                    return
+                lines = []
+                for i in range(0, len(data), 16):
+                    chunk = data[i:i+16]
+                    hex_part = ' '.join(f'{b:02x}' for b in chunk)
+                    hex_padded = hex_part.ljust(48)
+                    ascii_part = ''.join(
+                        chr(b) if 32 <= b < 127 else '.'
+                        for b in chunk
+                    )
+                    lines.append(f"{addr_int + i:08x}  {hex_padded} |{ascii_part}|")
+                target.update('\n'.join(lines))
+            def action_close(self):
+                self.dismiss()
     # ==================================================================
     # Main App
     # ==================================================================
@@ -357,12 +465,47 @@ if _TEXTUAL_OK:
             height: 1fr;
             layout: grid;
             grid-size: 3 1;
-            grid-columns: 35 1fr 40;
+            grid-columns: 30 1fr 40;
+        }
+        #sidebar-pane {
+            display: none;
+            border: round $primary;
+            height: 1fr;
+            padding: 0 1;
+        }
+        #sidebar-pane:focus-within {
+            border: round $accent;
+        }
+        #sidebar-content {
+            height: 1fr;
+            overflow-y: auto;
+            overflow-x: auto;
+        }
+        #main-grid.sidebar-on {
+            grid-size: 4 1;
+            grid-columns: 30 1fr 50 40;
+        }
+        #main-grid.sidebar-on #sidebar-pane {
+            display: block;
         }
         #chain-pane, #detail-pane, #ioc-pane {
             border: round $primary;
             height: 1fr;
             padding: 0 1;
+        }
+        #detail-top {
+            height: 1fr;
+        }
+        #detail-bottom {
+            height: 0;
+            display: none;
+        }
+        #detail-pane.disasm-on #detail-top {
+            height: 3fr;
+        }
+        #detail-pane.disasm-on #detail-bottom {
+            height: 2fr;
+            display: block;
         }
         #chain-pane:focus-within,
         #detail-pane:focus-within,
@@ -432,6 +575,12 @@ if _TEXTUAL_OK:
             # Actions
             Binding('y', 'yank_pseudocode', 'Yank'),
             Binding('x', 'show_xrefs', 'Xrefs'),
+            Binding('v', 'toggle_asm_sidebar', 'ASM'),
+            Binding('b', 'toggle_hex_sidebar', 'HEX'),
+            Binding('B', 'open_hex', 'HEX full'),
+            Binding('D', 'open_sidebar_in_editor', 'Editor ASM/HEX'),
+            Binding('-', 'resize_shrink', 'Resize -'),
+            Binding('=', 'resize_grow', 'Resize +'),
             # Export & Editor
             Binding('S', 'export_txt', 'Export txt'),
             Binding('X', 'export_c', 'Export c'),
@@ -443,7 +592,8 @@ if _TEXTUAL_OK:
             Binding('o', 'open_in_editor', '', show=False),
             Binding('i', 'import_from_editor', '', show=False),
         ]
-        _PANE_ORDER = ['#chain-tree', '#detail-md', '#ioc-md']
+        _PANE_ORDER = ['#chain-tree', '#detail-md',
+                       '#sidebar-content', '#ioc-md']
         _LAYOUTS = ['layout-3col', 'layout-2col',
                     'layout-focus-detail', 'layout-focus-chain']
         _TAG_CYCLE = [None, 'analyzed', 'safe', 'suspect', 'malicious']
@@ -469,6 +619,13 @@ if _TEXTUAL_OK:
             self._editor_last_path: Optional[Path] = None
             self._editor_single_addr: Optional[str] = None
             self._building_tree: bool = False
+            self._disasm_visible: bool = False
+            self._last_disasm_addr: Optional[str] = None
+            self._sidebar_mode: Optional[str] = None       # None | 'asm' | 'hex'
+            self._main_cols = {'chain': 30, 'sidebar': 50, 'ioc': 40}
+            self._scroll_sync_on: bool = True
+            self._editor_asm_last_path: Optional[Path] = None
+            self._editor_asm_addr: Optional[str] = None
         # ----------------------------------------------------------
         # Global binding check — T9 + T10
         # ----------------------------------------------------------
@@ -484,7 +641,13 @@ if _TEXTUAL_OK:
                               'yank_pseudocode', 'show_xrefs',
                               'export_txt', 'export_c', 'export_r2',
                               'export_ghidra', 'open_in_editor',
-                              'import_from_editor', 'search'):
+                              'import_from_editor', 'search',
+                              'export_ghidra', 'open_in_editor',
+                              'import_from_editor', 'search',
+                              'toggle_disasm', 'open_hex',
+                              'toggle_asm_sidebar', 'toggle_hex_sidebar',
+                              'open_sidebar_in_editor',
+                              'resize_shrink', 'resize_grow'):
                     return False
             return True
         # ----------------------------------------------------------
@@ -513,6 +676,11 @@ if _TEXTUAL_OK:
                 with VerticalScroll(id="detail-pane"):
                     yield Static("[b]DETAIL[/b]", classes="pane-title")
                     yield FocusableMarkdown("", id="detail-md")
+                with Vertical(id="sidebar-pane"):
+                    yield Static("[b]ASM[/b]", id="sidebar-title",
+                                 classes="pane-title")
+                    yield FocusableStatic("", id="sidebar-content",
+                                          markup=False)
                 with VerticalScroll(id="ioc-pane"):
                     yield Static("[b]IOCs / MITRE[/b]", classes="pane-title")
                     yield FocusableMarkdown("", id="ioc-md")
@@ -524,6 +692,29 @@ if _TEXTUAL_OK:
             self._update_ioc_pane()
             self._update_detail_default()
             tree.focus()
+            # scroll sync: when detail-pane scrolls, mirror to sidebar (asm)
+            try:
+                det = self.query_one("#detail-pane", VerticalScroll)
+                det.watch(det, "scroll_y", self._on_pt_scroll)
+            except Exception:
+                pass
+        def _on_pt_scroll(self, new_value):
+            if not self._scroll_sync_on:
+                return
+            if self._sidebar_mode != 'asm':
+                return
+            try:
+                det = self.query_one("#detail-pane", VerticalScroll)
+                side = self.query_one("#sidebar-content", Static)
+                max_pt = max(1, det.max_scroll_y)
+                max_side = max(1, side.max_scroll_y)
+                if max_pt <= 0 or max_side <= 0:
+                    return
+                ratio = min(1.0, max(0.0, new_value / max_pt))
+                target = int(ratio * max_side)
+                side.scroll_to(y=target, animate=False)
+            except Exception:
+                pass
         # ----------------------------------------------------------
         # Tree
         # ----------------------------------------------------------
@@ -671,8 +862,13 @@ if _TEXTUAL_OK:
                     md.append(f"      // ... ({len(code) - 150} more lines)")
                 md.append("```")
             md.append("\n*K=comment | L=line | N=rename | V=var | t=tag | "
-                      "y=yank | x=xrefs | O=editor | I=import*")
+                      "y=yank | x=xrefs | v=asm | b=hex | B=hex-full | "
+                      "D=editor | I=import | -/= resize*")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
+            if self._sidebar_mode == 'asm':
+                self._render_disasm_for(addr)
+            elif self._sidebar_mode == 'hex':
+                self._render_hex_sidebar(addr)
         def _show_chain_step(self, data: Dict):
             md = [
                 f"### Phase: {data.get('phase', '?')}",
@@ -680,6 +876,10 @@ if _TEXTUAL_OK:
                 f"**Confidence**: {data['confidence']}",
             ]
             self.query_one("#detail-md", Markdown).update("\n".join(md))
+            if self._sidebar_mode == 'asm':
+                self._render_disasm_for(None)
+            elif self._sidebar_mode == 'hex':
+                self._render_hex_sidebar(None)
         def _update_detail_default(self):
             md = [f"### {self.session['binary_name']}"]
             md.append(f"**Path**: `{self.session['binary_path']}`")
@@ -809,6 +1009,10 @@ if _TEXTUAL_OK:
                 self._show_ranking(item)
             elif item.get('type') == 'chain_step':
                 self._show_chain_step(item)
+            if self._sidebar_mode == 'asm':
+                self._render_disasm_for(item.get('address'))
+            elif self._sidebar_mode == 'hex':
+                self._render_hex_sidebar(item.get('address'))
         # ----------------------------------------------------------
         # Basic actions
         # ----------------------------------------------------------
@@ -1089,6 +1293,191 @@ if _TEXTUAL_OK:
                 md.append(f"- `{c}`  {name}")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
         # ----------------------------------------------------------
+        # Sidebar (ASM / HEX)
+        # ----------------------------------------------------------
+        def _render_disasm_for(self, addr: Optional[str]):
+            """Render disasm of `addr` into #sidebar-content when in ASM mode."""
+            if self._sidebar_mode != 'asm':
+                return
+            target = self.query_one("#sidebar-content", Static)
+            if not addr:
+                target.update("(no function selected)")
+                self._last_disasm_addr = None
+                return
+            if self._last_disasm_addr == addr:
+                return
+            self._last_disasm_addr = addr
+            if self.analyzer is None:
+                target.update(
+                    "ASM requires live analyzer.\n"
+                    "(loaded from JSON — re-run: rpda --tui <binary>)"
+                )
+                return
+            try:
+                ops = self.analyzer._get_disasm_ops(addr)
+            except Exception as e:
+                target.update(f"Disasm failed: {e}")
+                return
+            if not ops:
+                target.update("(no disasm available)")
+                return
+            asm_comments = (self._annotations.get_asm_comments(self._sha, addr)
+                            if self._sha != '?' else {})
+            lines = []
+            for op in ops:
+                a = op.get('addr', 0)
+                try:
+                    a_int = int(a) if not isinstance(a, str) else int(a, 0)
+                    addr_s = f"{a_int:08x}"
+                    addr_hex = f"0x{a_int:x}"
+                except Exception:
+                    addr_s = str(a)
+                    addr_hex = str(a)
+                b = (op.get('bytes', '') or '')[:20]
+                d = op.get('disasm', '') or ''
+                line = f"{addr_s}  {b:<20}  {d}"
+                j = op.get('jump')
+                if j:
+                    try:
+                        line += f"  -> {int(j):x}"
+                    except Exception:
+                        line += f"  -> {j}"
+                cmt = op.get('comment') or asm_comments.get(addr_hex)
+                if cmt:
+                    line += f"  ; {cmt}"
+                lines.append(line)
+            target.update('\n'.join(lines))
+        def _render_hex_sidebar(self, addr: Optional[str], n: int = 512):
+            """Render compact hexdump into #sidebar-content when in HEX mode."""
+            if self._sidebar_mode != 'hex':
+                return
+            target = self.query_one("#sidebar-content", Static)
+            if not addr:
+                target.update("(no function selected)")
+                return
+            if self.analyzer is None:
+                target.update(
+                    "HEX requires live analyzer.\n"
+                    "(loaded from JSON — re-run: rpda --tui <binary>)"
+                )
+                return
+            try:
+                if isinstance(addr, str) and addr.lower().startswith('0x'):
+                    addr_int = int(addr, 16)
+                elif isinstance(addr, str):
+                    addr_int = int(addr, 16)
+                else:
+                    addr_int = int(addr)
+            except (ValueError, TypeError):
+                target.update(f"Invalid address: {addr}")
+                return
+            try:
+                data = self.analyzer._read_bytes_at(addr_int, n, cap=n)
+            except Exception as e:
+                target.update(f"Read failed: {e}")
+                return
+            if not data:
+                target.update(f"(no data at 0x{addr_int:x})")
+                return
+            lines = []
+            for i in range(0, len(data), 16):
+                chunk = data[i:i+16]
+                hex_part = ' '.join(f'{b:02x}' for b in chunk)
+                hex_padded = hex_part.ljust(48)
+                ascii_part = ''.join(
+                    chr(b) if 32 <= b < 127 else '.'
+                    for b in chunk
+                )
+                lines.append(f"{addr_int + i:08x}  {hex_padded} |{ascii_part}|")
+            target.update('\n'.join(lines))
+        def action_toggle_asm_sidebar(self):
+            grid = self.query_one("#main-grid")
+            title = self.query_one("#sidebar-title", Static)
+            if self._sidebar_mode == 'asm':
+                grid.remove_class("sidebar-on")
+                self._sidebar_mode = None
+                self._disasm_visible = False
+                self.notify("ASM sidebar OFF")
+                return
+            grid.add_class("sidebar-on")
+            title.update("[b]ASM[/b]")
+            self._sidebar_mode = 'asm'
+            self._disasm_visible = True
+            self._last_disasm_addr = None
+            addr = self._get_selected_addr()
+            self._render_disasm_for(addr)
+            self.notify("ASM sidebar ON")
+        def action_toggle_hex_sidebar(self):
+            grid = self.query_one("#main-grid")
+            title = self.query_one("#sidebar-title", Static)
+            if self._sidebar_mode == 'hex':
+                grid.remove_class("sidebar-on")
+                self._sidebar_mode = None
+                self.notify("HEX sidebar OFF")
+                return
+            grid.add_class("sidebar-on")
+            title.update("[b]HEX[/b]")
+            self._sidebar_mode = 'hex'
+            self._disasm_visible = True
+            addr = self._get_selected_addr()
+            self._render_hex_sidebar(addr)
+            self.notify("HEX sidebar ON")
+        def action_resize_shrink(self):
+            self._resize_pane(-5)
+        def action_resize_grow(self):
+            self._resize_pane(+5)
+        def _resize_pane(self, delta: int):
+            panes = self._pane_widgets()
+            if not panes:
+                return
+            idx = self._current_pane_idx(panes)
+            if idx < 0:
+                return
+            focused = panes[idx]
+            wid = focused.id or ''
+            if wid == 'chain-tree':
+                self._main_cols['chain'] = max(20, min(60,
+                    self._main_cols['chain'] + delta))
+            elif wid == 'sidebar-content':
+                self._main_cols['sidebar'] = max(30, min(90,
+                    self._main_cols['sidebar'] + delta))
+            elif wid == 'ioc-md':
+                self._main_cols['ioc'] = max(25, min(70,
+                    self._main_cols['ioc'] + delta))
+            else:
+                return
+            self._apply_main_cols()
+            self.notify(
+                f"chain={self._main_cols['chain']} "
+                f"side={self._main_cols['sidebar']} "
+                f"ioc={self._main_cols['ioc']}")
+        def _apply_main_cols(self):
+            try:
+                grid = self.query_one("#main-grid")
+                grid.styles.grid_columns = (
+                    f"{self._main_cols['chain']} 1fr "
+                    f"{self._main_cols['sidebar']} {self._main_cols['ioc']}"
+                )
+                if not grid.has_class("sidebar-on"):
+                    grid.styles.grid_columns = (
+                        f"{self._main_cols['chain']} 1fr "
+                        f"{self._main_cols['ioc']}"
+                    )
+                    grid.styles.grid_size = "3 1"
+                else:
+                    grid.styles.grid_size = "4 1"
+            except Exception:
+                pass
+        # ----------------------------------------------------------
+        # Full hex modal (unchanged API)
+        # ----------------------------------------------------------
+        def action_open_hex(self):
+            addr = self._get_selected_addr()
+            if not addr:
+                self.notify("No function selected")
+                return
+            self.push_screen(HexScreen(self.analyzer, addr, size=512))
+        # ----------------------------------------------------------
         # Exports — T14
         # ----------------------------------------------------------
         def _export_dir(self) -> Path:
@@ -1266,6 +1655,29 @@ if _TEXTUAL_OK:
             _log(f"  _sha = {self._sha!r}")
             _log(f"  selected = {self.selected!r}")
             path = None
+            # Route to .asm importer if we just exported an asm/hex file
+            if (self._editor_asm_last_path
+                    and Path(self._editor_asm_last_path).exists()
+                    and self._editor_asm_addr):
+                suffix = self._editor_asm_last_path.suffix.lower()
+                if suffix == '.asm':
+                    try:
+                        n = self._annotations.import_asm(
+                            self._sha, self._editor_asm_addr,
+                            self._editor_asm_last_path)
+                        self.notify(
+                            f"Reimported {n} asm comment(s) from "
+                            f"{self._editor_asm_last_path.name}")
+                        # Re-render sidebar
+                        if self._sidebar_mode == 'asm':
+                            self._last_disasm_addr = None
+                            self._render_disasm_for(self._editor_asm_addr)
+                        return
+                    except Exception as e:
+                        self.notify(f"ASM import failed: {e}")
+                        return
+                # .hex has no import path (bytes are read-only) — fallthrough
+                # to the normal .c path if any exists, otherwise notify
             source = None
             # 1) Preferred: file we just opened via O
             try:
@@ -1363,6 +1775,119 @@ if _TEXTUAL_OK:
                 }
                 self._show_ranking(self.selected)
                 _log(f"  jumped to first ranking item {item['address']}")
+        def action_open_sidebar_in_editor(self):
+            addr = self._get_selected_addr()
+            if not addr:
+                self.notify("No function selected")
+                return
+            if self._sidebar_mode not in ('asm', 'hex'):
+                self.notify("ASM/HEX sidebar is off — press v or b first")
+                return
+            safe_name = self._safe_name()
+            safe_addr = re.sub(r'[^A-Za-z0-9_.-]', '_', addr)
+            if self._sidebar_mode == 'asm':
+                # Export asm text
+                if self.analyzer is None:
+                    self.notify("ASM export requires live analyzer")
+                    return
+                try:
+                    ops = self.analyzer._get_disasm_ops(addr)
+                except Exception as e:
+                    self.notify(f"Disasm failed: {e}")
+                    return
+                if not ops:
+                    self.notify("(no disasm to export)")
+                    return
+                asm_comments = (self._annotations.get_asm_comments(
+                    self._sha, addr) if self._sha != '?' else {})
+                entry = (self._annotations.all_for(self._sha).get(addr, {})
+                         if self._sha != '?' else {})
+                fname = entry.get('name') or addr
+                lines = [
+                    f"; rpda disassembly for {addr}",
+                    f"; Function: {fname}",
+                    f"; SHA256: {self._sha}",
+                    "; Lines ending in `; [rpda] <text>` will be reimported",
+                    "; on `I`. Plain `; <text>` works too.",
+                    "",
+                ]
+                for op in ops:
+                    a = op.get('addr', 0)
+                    try:
+                        a_int = int(a) if not isinstance(a, str) else int(a, 0)
+                        addr_s = f"0x{a_int:x}"
+                    except Exception:
+                        addr_s = str(a)
+                    b = (op.get('bytes', '') or '')[:24]
+                    d = op.get('disasm', '') or ''
+                    line = f"{addr_s:<14} {b:<24} {d}"
+                    cmt = asm_comments.get(addr_s)
+                    if cmt:
+                        line += f"  ; [rpda] {cmt}"
+                    lines.append(line)
+                path = (self._export_dir()
+                        / f"{safe_name}_{safe_addr}.asm")
+                path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+                self._editor_asm_last_path = path
+                self._editor_asm_addr = addr
+            else:
+                # Export hex text
+                if self.analyzer is None:
+                    self.notify("HEX export requires live analyzer")
+                    return
+                try:
+                    addr_int = int(addr, 16) if addr.lower().startswith('0x') \
+                        else int(addr, 16)
+                except (ValueError, TypeError):
+                    self.notify(f"Invalid address: {addr}")
+                    return
+                try:
+                    data = self.analyzer._read_bytes_at(addr_int, 512, cap=512)
+                except Exception as e:
+                    self.notify(f"Read failed: {e}")
+                    return
+                if not data:
+                    self.notify("(no data)")
+                    return
+                lines = [
+                    f"; rpda hexdump for {addr}",
+                    f"; SHA256: {self._sha}",
+                    "",
+                ]
+                for i in range(0, len(data), 16):
+                    chunk = data[i:i+16]
+                    hex_part = ' '.join(f'{b:02x}' for b in chunk)
+                    ascii_part = ''.join(
+                        chr(b) if 32 <= b < 127 else '.'
+                        for b in chunk)
+                    lines.append(
+                        f"{addr_int + i:08x}  {hex_part.ljust(48)} |{ascii_part}|")
+                path = (self._export_dir()
+                        / f"{safe_name}_{safe_addr}.hex")
+                path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+                self._editor_asm_last_path = path
+                self._editor_asm_addr = addr
+            editor = self._resolve_editor()
+            if not editor:
+                self.notify(f"File at {path.name} — no editor found")
+                return
+            cmd = [editor] + self._resolve_editor_args() + [str(path)]
+            try:
+                with self.suspend():
+                    rc = subprocess.call(cmd)
+                try:
+                    import time as _time
+                    _time.sleep(0.05)
+                    self.refresh(layout=True)
+                    self.query_one("#chain-tree", Tree).focus()
+                except Exception:
+                    pass
+                self.notify(
+                    f"Editor closed (rc={rc}) on {path.name}. Press I to reimport.")
+            except FileNotFoundError:
+                self.notify(f"Editor not found: {editor}")
+            except Exception as e:
+                self.notify(f"Editor failed: {e}")
 # ----------------------------------------------------------------------
 # Public entrypoint
 # ----------------------------------------------------------------------

@@ -69,6 +69,7 @@ class RadareMixin:
         self._layout_cache = {}
         self._decompiler_calls_cache = {}
         self._sections_cache = None
+        self._disasm_cache = {}          # ← NEW
     def _ensure_aaaa(self):
         if getattr(self, '_aaaa_done', False):
             return
@@ -406,6 +407,40 @@ class RadareMixin:
         except Exception:
             pass
         return {}
+    def _get_disasm_ops(self, addr: str) -> List[Dict]:
+        """Return list of disassembled instructions for a function. Cached."""
+        cache = getattr(self, '_disasm_cache', None)
+        if cache is None:
+            self._disasm_cache = {}
+            cache = self._disasm_cache
+        norm = self._normalize_addr(addr) or str(addr)
+        if norm in cache:
+            return cache[norm]
+        try:
+            self._execute_radare2_command(f's {norm}')
+            raw = self._execute_radare2_command('pdfj', timeout=30)
+            if not raw or not raw.strip():
+                cache[norm] = []
+                return []
+            data = json.loads(raw)
+        except Exception:
+            cache[norm] = []
+            return []
+        ops = data.get('ops', []) if isinstance(data, dict) else []
+        out = []
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            out.append({
+                'addr': op.get('addr', 0),
+                'disasm': op.get('disasm', ''),
+                'bytes': op.get('bytes', ''),
+                'type': op.get('type', ''),
+                'jump': op.get('jump'),
+                'comment': op.get('comment', ''),
+            })
+        cache[norm] = out
+        return out
     def _parse_function_code(self, code: str) -> List[str]:
         if not code:
             return []

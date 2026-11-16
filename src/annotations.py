@@ -9,6 +9,7 @@ Schema (v2):
         "tag":           "safe|malicious|suspect|analyzed|null",
         "line_comments": {"5": "line 5 note", ...},
         "var_renames":   {"arg_0": "buffer", ...},
+        "asm_comments":  {"0x401000": "asm note", ...},
         "updated_at":    "ISO8601"
       }
     }
@@ -31,15 +32,33 @@ class AnnotationStore:
         try:
             return json.loads(self.path.read_text(encoding='utf-8'))
         except Exception:
+            # Preserve corrupt file for forensics — never silently overwrite
+            try:
+                import datetime as _dt
+                ts = _dt.datetime.now().strftime('%Y%m%d-%H%M%S')
+                backup = self.path.with_suffix(f'.json.corrupt-{ts}')
+                self.path.rename(backup)
+            except Exception:
+                pass
             return {}
     def _save(self):
+        """Atomic write — tmp + os.replace. Never truncates on interrupt."""
         try:
-            self.path.write_text(
+            import os
+            tmp = self.path.with_suffix('.json.tmp')
+            tmp.write_text(
                 json.dumps(self._data, indent=2, ensure_ascii=False),
                 encoding='utf-8',
             )
+            os.replace(tmp, self.path)
         except Exception:
-            pass
+            # Clean up leftover tmp on error
+            try:
+                import os
+                if tmp.exists():
+                    os.remove(tmp)
+            except Exception:
+                pass
     @staticmethod
     def _now() -> str:
         return datetime.datetime.utcnow().isoformat() + 'Z'
@@ -93,6 +112,53 @@ class AnnotationStore:
         entry['var_renames'] = vr
         entry['updated_at'] = self._now()
         self._save()
+    # ---- asm line comments ----
+    def get_asm_comments(self, sha256: str, addr: str) -> Dict[str, str]:
+        return self._get(sha256, addr).get('asm_comments') or {}
+    def set_asm_comment(self, sha256: str, addr: str, asm_addr: str, text: str):
+        bucket = self._data.setdefault(sha256, {})
+        entry = bucket.setdefault(addr, {})
+        ac = entry.get('asm_comments') or {}
+        key = asm_addr.lower()
+        if text:
+            ac[key] = text
+        else:
+            ac.pop(key, None)
+        entry['asm_comments'] = ac
+        entry['updated_at'] = self._now()
+        self._save()
+    def import_asm(self, sha256: str, addr: str, asm_path) -> int:
+        """Parse an edited .asm file, extract per-line comments, save.
+        Accepts lines of form:
+          <addr>  <bytes>  <disasm>  ; <text>
+          <addr>  <bytes>  <disasm>  ; [rpda] <text>
+        """
+        import re as _re
+        from pathlib import Path as _P
+        text = _P(asm_path).read_text(encoding='utf-8', errors='ignore')
+        new_ac: Dict[str, str] = {}
+        for line in text.splitlines():
+            s = line.strip()
+            if not s or s.startswith(';'):
+                continue
+            m = _re.match(
+                r'^\s*(0x[0-9a-fA-F]+)\s+.+?;\s*(?:\[rpda\]\s*)?(.*)$',
+                line)
+            if not m:
+                continue
+            asm_addr = m.group(1).lower()
+            cmt = m.group(2).strip()
+            if cmt:
+                new_ac[asm_addr] = cmt
+        bucket = self._data.setdefault(sha256, {})
+        entry = bucket.setdefault(addr, {})
+        old = entry.get('asm_comments') or {}
+        if new_ac != old:
+            entry['asm_comments'] = new_ac
+            entry['updated_at'] = self._now()
+            self._save()
+            return len(new_ac)
+        return 0
     # ---- queries ----
     def all_for(self, sha256: str) -> Dict:
         return self._data.get(sha256, {})
@@ -114,7 +180,12 @@ class AnnotationStore:
         for fn in functions:
             if isinstance(fn, dict):
                 func_by_addr[fn.get('address', '')] = fn
-        for addr in sorted(data.keys()):
+        def _addr_key(a):
+            try:
+                return int(a, 16) if a.startswith('0x') else 0
+            except (ValueError, AttributeError):
+                return 0
+        for addr in sorted(data.keys(), key=_addr_key):
             entry = data[addr]
             fn = func_by_addr.get(addr) or {}
             display = entry.get('name') or fn.get('name') or addr
@@ -395,24 +466,54 @@ class AnnotationStore:
         _log(f"  RESULT: {updated} function(s)")
         return updated
     def export_r2(self, sha256: str) -> str:
+        def _r2_safe(s: str) -> str:
+            """Strip characters that r2 interprets as command separators."""
+            if not s:
+                return ''
+            s = str(s)
+            s = s.replace('"', "'").replace('\\', '/')
+            s = s.replace('\n', ' ').replace('\r', ' ').replace('\t', ' ')
+            for ch in (';', '|', '&', '>', '<', '`', '$'):
+                s = s.replace(ch, '_')
+            return s.strip()
+        def _addr_key(a):
+            try:
+                return int(a, 16) if a.startswith('0x') else 0
+            except (ValueError, AttributeError):
+                return 0
         out = [
             f"# rpda annotations for {sha256}",
             "# Usage: r2 binary  ->  . script.r2",
             "",
         ]
         data = self._data.get(sha256, {})
-        for addr in sorted(data.keys()):
+        for addr in sorted(data.keys(), key=_addr_key):
             entry = data[addr]
             if entry.get('comment'):
-                c = entry['comment'].replace('\n', ' ').replace('"', "'")
-                out.append(f'CC "{c}" @ {addr}')
+                c = _r2_safe(entry['comment'])
+                if c:
+                    out.append(f'CC "{c}" @ {addr}')
             if entry.get('name'):
-                n = entry['name'].replace(' ', '_')
-                out.append(f'afn {n} @ {addr}')
+                n = _r2_safe(entry['name']).replace(' ', '_')
+                if n:
+                    out.append(f'afn {n} @ {addr}')
             for old, new in (entry.get('var_renames') or {}).items():
-                out.append(f'afvn {old} {new} @ {addr}')
+                old_s = _r2_safe(old)
+                new_s = _r2_safe(new).replace(' ', '_')
+                if old_s and new_s:
+                    # r2 syntax: afvn <new> <old>
+                    out.append(f'afvn {new_s} {old_s} @ {addr}')
         return "\n".join(out) + "\n"
     def export_ghidra(self, sha256: str) -> str:
+        import json as _json
+        def _addr_key(a):
+            try:
+                return int(a, 16) if a.startswith('0x') else 0
+            except (ValueError, AttributeError):
+                return 0
+        def _py_str(s: str) -> str:
+            """Return a valid Python string literal (quoted)."""
+            return _json.dumps(str(s))
         out = [
             "# rpda annotations — Ghidra Python script",
             "# Run via: Script Manager -> Run",
@@ -442,14 +543,19 @@ class AnnotationStore:
             "",
         ]
         data = self._data.get(sha256, {})
-        for addr in sorted(data.keys()):
+        for addr in sorted(data.keys(), key=_addr_key):
             entry = data[addr]
             if entry.get('comment'):
-                c = entry['comment'].replace('"', "'").replace('\n', ' ')
-                out.append(f'set_comment("{addr}", "{c}")')
+                out.append(
+                    f"set_comment({_py_str(addr)}, "
+                    f"{_py_str(entry['comment'])})"
+                )
             if entry.get('name'):
-                n = entry['name'].replace(' ', '_').replace('"', "'")
-                out.append(f'rename_function("{addr}", "{n}")')
+                name_safe = entry['name'].replace(' ', '_')
+                out.append(
+                    f"rename_function({_py_str(addr)}, "
+                    f"{_py_str(name_safe)})"
+                )
         out.append("")
         out.append("print('rpda: done')")
         return "\n".join(out) + "\n"
