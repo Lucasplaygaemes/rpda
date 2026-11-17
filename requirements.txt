@@ -1,0 +1,4 @@
+# Recommended Radare2 Python bridge; RPDA can fall back to bundled r2mini.py.
+r2pipe>=1.5.0
+dnfile>=0.18,<0.19
+dncil>=1.0.2,<2
