@@ -89,13 +89,20 @@ def compute_attack_chain(analysis_results: Dict, analyzer) -> Dict:
         })
     # ---- Entry / initial access ----
     entrypoints = re_ctx.get('entrypoints') or []
-    for ep in entrypoints:
-        if ep.get('kind') == 'pe_entry':
-            add('execution',
-                'entry',
-                f"PE entry {ep.get('name', '?')} @ {ep.get('addr', '?')}",
-                'high')
-            break
+    clr_entry = next(
+        (ep for ep in entrypoints if ep.get('kind') == 'clr_managed'), None)
+    if clr_entry:
+        add('execution', 'entry',
+            f"CLR entry {clr_entry.get('name', '?')} @ {clr_entry.get('addr', '?')}",
+            'high')
+    else:
+        for ep in entrypoints:
+            if ep.get('kind') == 'pe_entry':
+                add('execution',
+                    'entry',
+                    f"PE entry {ep.get('name', '?')} @ {ep.get('addr', '?')}",
+                    'high')
+                break
     # ---- Exports — dynamic invocation (Wannacry-style) ----
     for exp in [ep for ep in entrypoints if ep.get('kind') == 'export'][:5]:
         add('execution',

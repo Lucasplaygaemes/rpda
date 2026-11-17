@@ -50,6 +50,11 @@ class FunctionAnalysis:
     decompiler_used: str = "unknown"
     reachable: bool = True
     params: List[str] = field(default_factory=list)
+    managed: bool = False
+    managed_rva: Optional[str] = None
+    metadata_token: Optional[str] = None
+    is_entrypoint: bool = False
+    analysis_error: Optional[str] = None
 @dataclass
 class PlaybookMatch:
     name: str

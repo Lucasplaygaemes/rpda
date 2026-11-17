@@ -76,6 +76,10 @@ class ReverseEngineerAnalyzer(
         self._reachable: Set[str] = set()
         self._entry_nodes: Set[str] = set()
         self._pe_entry_addr: Optional[str] = None
+        self._analysis_entry_addr: Optional[str] = None
+        self._managed_entry_addr: Optional[str] = None
+        self._managed_analysis: Dict = {}
+        self._managed_methods_by_addr: Dict[str, Dict] = {}
         self._path_to_entry: Dict[str, Tuple[int, List[str]]] = {}
         logger.info(f"Initializing analysis for: {binary_path}")
         self.resume_min_confidence = 0.70
@@ -145,14 +149,18 @@ class ReverseEngineerAnalyzer(
             n_edges = sum(len(v) for v in self._call_graph['forward'].values())
             logger.info(f"Call graph: {n_edges} edges")
             self._reachable = self._compute_reachability(functions)
-            logger.info(f"Reachable functions: {len(self._reachable)}")
+            logger.info(f"Reachable function addresses: {len(self._reachable)}")
 
             # BFS from entries — gives shortest path per function
             logger.info("Computing paths to entry points...")
             self._path_to_entry = self._compute_paths_to_entry()
+            analysis_entry = (
+                getattr(self, '_analysis_entry_addr', None)
+                or getattr(self, '_pe_entry_addr', None)
+                or 'fallback')
             logger.info(
-                f"Path map: {len(self._path_to_entry)} functions reachable "
-                f"from PE entry ({getattr(self, '_pe_entry_addr', 'fallback')})")
+                f"Path map: {len(self._path_to_entry)} function addresses reachable "
+                f"from analysis entry ({analysis_entry})")
             functions = functions[:self.max_functions]
             logger.info(f"Analyzing {len(functions)} functions...")
             analyzed_functions = []
@@ -208,6 +216,11 @@ class ReverseEngineerAnalyzer(
                 'binary_info': binary_info,
                 'profile': self.profile,
                 're_context': re_context,          # ← NOVO
+                'managed_analysis': {
+                    key: value for key, value in
+                    (getattr(self, '_managed_analysis', {}) or {}).items()
+                    if key not in ('functions', 'strings')
+                },
                 'mitigations': self.mitigations,
                 'import_export': import_export_info,
                 'functions': analyzed_functions,

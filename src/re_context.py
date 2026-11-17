@@ -30,6 +30,12 @@ class ReContextMixin:
             ctx['entrypoints'] = self._detect_real_entrypoints(pe)
         except Exception as e:
             logger.debug(f"Entrypoint detection failed: {e}")
+        managed = getattr(self, '_managed_analysis', {}) or {}
+        if managed:
+            ctx['managed_analysis'] = {
+                key: value for key, value in managed.items()
+                if key not in ('functions', 'strings')
+            }
         try:
             ctx['resources'] = pe.resources
         except Exception as e:
@@ -66,6 +72,15 @@ class ReContextMixin:
         # 1. PE entry
         if pe.headers.get('entry_va'):
             add('entry0', pe.headers['entry_va'], 'pe_entry')
+        # 1b. CLR entry method (the managed program's actual starting point)
+        managed = getattr(self, '_managed_analysis', {}) or {}
+        managed_entry = managed.get('entrypoint')
+        if managed_entry:
+            add(
+                managed_entry.get('name', 'managed_entry'),
+                managed_entry.get('addr'),
+                'clr_managed',
+            )
         # 2. Well-known CRT/main functions (via r2)
         try:
             funcs = self._get_functions() or []

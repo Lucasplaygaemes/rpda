@@ -127,7 +127,23 @@ class VulnerabilityMixin:
         except Exception:
             strings = []
         if not isinstance(strings, list):
-            return findings
+            strings = []
+        managed_string_refs: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+        managed = getattr(self, '_managed_analysis', {}) or {}
+        existing_texts = {
+            item.get('string') for item in strings if isinstance(item, dict)
+        }
+        for item in managed.get('strings', []):
+            value = item.get('value')
+            if not isinstance(value, str) or not value:
+                continue
+            managed_string_refs[value].append((
+                item.get('method', ''),
+                item.get('method_addr', ''),
+            ))
+            if value not in existing_texts:
+                strings.append({'string': value, 'managed_only': True})
+                existing_texts.add(value)
         exec_ranges: List[Tuple[int, int]] = []
         max_vaddr = 0
         for sec in self._get_sections():
@@ -195,9 +211,16 @@ class VulnerabilityMixin:
                          text, re.IGNORECASE):
                 continue
             vaddr_h = hex(vaddr) if isinstance(vaddr, int) else vaddr
+            managed_refs = managed_string_refs.get(text, [])
             fam_hits = sig_db.match_artifacts(text) if sig_db else []
             if fam_hits:
-                refs_names, refs_addrs = _collect_refs(vaddr)
+                refs_names, refs_addrs = (
+                    ([], []) if s.get('managed_only') else _collect_refs(vaddr))
+                for ref_name, ref_addr in managed_refs:
+                    if ref_name and ref_name not in refs_names:
+                        refs_names.append(ref_name)
+                    if ref_addr and ref_addr not in refs_addrs:
+                        refs_addrs.append(ref_addr)
                 # NEW: path-to-entry via BFS map
                 path_info = None
                 path_map = getattr(self, '_path_to_entry', {})
@@ -236,7 +259,13 @@ class VulnerabilityMixin:
                         break
                 if not matched:
                     continue
-                refs_names, refs_addrs = _collect_refs(vaddr)
+                refs_names, refs_addrs = (
+                    ([], []) if s.get('managed_only') else _collect_refs(vaddr))
+                for ref_name, ref_addr in managed_refs:
+                    if ref_name and ref_name not in refs_names:
+                        refs_names.append(ref_name)
+                    if ref_addr and ref_addr not in refs_addrs:
+                        refs_addrs.append(ref_addr)
                 path_info = None
                 path_map = getattr(self, '_path_to_entry', {})
                 for ref_addr in refs_addrs:
@@ -660,23 +689,58 @@ class VulnerabilityMixin:
         tainted_vars, sources, sanitized = set(), {}, set()
         for i, line in enumerate(code_lines):
             lowered = line.lower()
-            for src in self.security_rules['taint_sources']:
-                if src.lower() in lowered:
-                    m = re.match(
-                        r'^\s*(?:[A-Za-z_]\w*[\s\*]+)?([A-Za-z_]\w*)\s*'
-                        r'(?:=|\+=|-=|\*=|/=)\s*(.+)$', line)
-                    if m:
-                        lhs = m.group(1)
-                        tainted_vars.add(lhs)
-                        sources[lhs] = f"source '{src}' (line {i+1})"
-                    for var_m in re.finditer(r'\b([A-Za-z_]\w*)\b', line):
-                        var = var_m.group(1)
-                        if var not in ('if', 'else', 'while', 'for', 'return',
-                                       'int', 'char', 'void', 'const', 'unsigned',
-                                       'signed', 'long', 'short', 'float', 'double'):
-                            if var not in tainted_vars:
-                                tainted_vars.add(var)
-                                sources[var] = f"source '{src}' (line {i+1})"
+            matching_sources = [
+                src for src in self.security_rules['taint_sources']
+                if src.lower() in lowered
+            ]
+            if not matching_sources:
+                continue
+            calls = self._extract_calls_from_line(line)
+            call_names = {name.lower() for name, _ in calls}
+            matched_source = next(
+                (src for src in matching_sources
+                 if src.lower().rstrip('(') in call_names),
+                max(matching_sources, key=len),
+            )
+            m = re.match(
+                r'^\s*(?:[A-Za-z_]\w*[\s\*]+)?([A-Za-z_]\w*)\s*'
+                r'(?:=|\+=|-=|\*=|/=)\s*(.+)$', line)
+            if m:
+                lhs = m.group(1)
+                if lhs not in tainted_vars:
+                    tainted_vars.add(lhs)
+                    sources[lhs] = (
+                        f"source '{matched_source}' (line {i+1})")
+                continue
+
+            source_function = matched_source.lower().rstrip('(')
+            for name, args in calls:
+                if source_function not in name.lower():
+                    continue
+                call_name = name.lower()
+                if call_name in ('recv', 'recvfrom', 'read'):
+                    output_arg_indices = {1}
+                elif call_name in ('fgets', 'gets', 'fread'):
+                    output_arg_indices = {0}
+                elif call_name == 'scanf':
+                    output_arg_indices = set(range(1, len(args)))
+                elif call_name == 'fscanf':
+                    output_arg_indices = set(range(2, len(args)))
+                else:
+                    output_arg_indices = set(range(1, len(args)))
+                for idx, arg in enumerate(args):
+                    if idx not in output_arg_indices:
+                        continue
+                    arg_s = arg.strip()
+                    if not re.fullmatch(r'&?\s*[A-Za-z_]\w*', arg_s):
+                        continue
+                    var = arg_s.lstrip('&').strip()
+                    if var in tainted_vars:
+                        continue
+                    tainted_vars.add(var)
+                    sources[var] = (
+                        f"source '{matched_source}' arg {idx} "
+                        f"(line {i+1})")
         for _ in range(max_iterations):
             changed = False
             for lhs, rhs in assignments:
@@ -704,26 +768,36 @@ class VulnerabilityMixin:
         tainted_vars = taint_info.get('tainted_vars', set())
         sanitized = taint_info.get('sanitized', set())
         sources = taint_info.get('sources', {})
-        tainted_args = [a for a in args if self._is_tainted_expression(a, tainted_vars)]
+        flow_vars = {
+            var for var in tainted_vars
+            if var.lower() != sink_name.lower()
+        }
+        tainted_args = [
+            arg for arg in args
+            if self._is_tainted_expression(arg, flow_vars)
+        ]
         if not tainted_args:
             return base_confidence, None
         all_sanitized = True
         for arg in tainted_args:
-            if not self._is_sanitized_expression(arg):
-                found_unsanitized = True
-                for var in sorted(tainted_vars):
-                    if re.search(r'\b' + re.escape(var) + r'\b', arg) and var not in sanitized:
-                        found_unsanitized = False
-                        break
-                if found_unsanitized:
-                    all_sanitized = False
+            if self._is_sanitized_expression(arg):
+                continue
+            has_unsanitized = False
+            for var in sorted(flow_vars):
+                if not re.search(r'\b' + re.escape(var) + r'\b', arg):
+                    continue
+                if var not in sanitized:
+                    has_unsanitized = True
                     break
+            if has_unsanitized:
+                all_sanitized = False
+                break
         if all_sanitized:
             new_conf = max(0.1, base_confidence - 0.25)
             notes.append(f"taint: tainted arg sanitized before '{sink_name}'")
             flow_parts = []
             for arg in tainted_args:
-                for var in sorted(tainted_vars):
+                for var in sorted(flow_vars):
                     if re.search(r'\b' + re.escape(var) + r'\b', arg):
                         flow_parts.append(
                             f"{sources.get(var, '?')} -> {var} -> {sink_name} (sanitized)")
@@ -733,7 +807,7 @@ class VulnerabilityMixin:
         notes.append(f"taint: external input reaches '{sink_name}' without sanitization")
         flow_parts = []
         for arg in tainted_args:
-            for var in sorted(tainted_vars):
+            for var in sorted(flow_vars):
                 if re.search(r'\b' + re.escape(var) + r'\b', arg):
                     flow_parts.append(
                         f"{sources.get(var, '?')} -> {var} -> {sink_name} (NOT sanitized)")
@@ -923,6 +997,8 @@ class VulnerabilityMixin:
                 vulnerabilities.append(v)
     def _analyze_function(self, func_info) -> FunctionAnalysis:
         try:
+            if func_info.get('managed'):
+                return self._analyze_managed_function(func_info)
             func_name = func_info.get('name', 'unknown')
             func_addr = self._normalize_addr(func_info.get('addr', '0x0')) or '0x0'
             if func_name.startswith(('sym.imp.', 'reloc.', 'imp.', 'sym.reloc.')):
@@ -962,6 +1038,52 @@ class VulnerabilityMixin:
                 imports=[], exports=[], basic_blocks=0, calls=[],
                 decompiler_used="error",
             )
+    def _analyze_managed_function(self, func_info) -> FunctionAnalysis:
+        func_name = func_info.get('name', 'unknown')
+        func_addr = str(func_info.get('addr') or 'unknown')
+        code_lines = list(func_info.get('code_lines') or [])
+        instructions = func_info.get('cil_instructions') or []
+        branches = sum(
+            1 for insn in instructions
+            if insn.get('mnemonic', '').startswith(
+                ('br', 'beq', 'bge', 'bgt', 'ble', 'blt', 'bne', 'switch', 'leave'))
+        )
+        vulnerabilities = self._detect_vulnerabilities_in_code(
+            func_name, code_lines, layout={}, func_addr=func_addr) if code_lines else []
+        self._params_cache[func_addr] = []
+        analysis_error = func_info.get('parse_error')
+        if func_info.get('instruction_truncated'):
+            truncation_note = "CIL instruction output truncated at safety limit"
+            analysis_error = (
+                f"{analysis_error}; {truncation_note}"
+                if analysis_error else truncation_note
+            )
+        if not func_info.get('has_body'):
+            decompiler_used = 'metadata-only'
+        elif analysis_error:
+            decompiler_used = 'dncil-partial'
+        else:
+            decompiler_used = 'dncil'
+        return FunctionAnalysis(
+            name=func_name,
+            address=func_addr,
+            size=func_info.get('size', 0) or 0,
+            complexity=branches + 1 if instructions else 0,
+            vulnerabilities=vulnerabilities,
+            code_lines=code_lines,
+            imports=list(func_info.get('external_calls') or []),
+            exports=[],
+            basic_blocks=branches + 1 if instructions else 0,
+            calls=list(func_info.get('calls') or []),
+            decompiler_used=decompiler_used,
+            reachable=True,
+            params=[],
+            managed=True,
+            managed_rva=func_info.get('managed_rva'),
+            metadata_token=func_info.get('metadata_token'),
+            is_entrypoint=bool(func_info.get('entrypoint')),
+            analysis_error=analysis_error,
+        )
     def _propagate_taint_interprocedural(
             self,
             analyzed_functions: List[FunctionAnalysis],

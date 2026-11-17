@@ -765,6 +765,41 @@ int main(int argc, char **argv) {{
             if len(eps) > 15:
                 r.append(f"  ... (+{len(eps) - 15} more)")
             r.append("")
+        managed = analysis_results.get('managed_analysis') or {}
+        if managed:
+            r.append("MANAGED .NET ANALYSIS:")
+            if managed.get('error'):
+                r.append(f"  Metadata parser error: {managed['error']}")
+                r.append("  Native entry stub only; managed methods were not analyzed.")
+            else:
+                r.append(
+                    f"  CLR version : {managed.get('runtime_version', '?')}")
+                r.append(
+                    f"  Methods     : {managed.get('analyzed_method_count', 0)} "
+                    f"of {managed.get('method_count', 0)}")
+                r.append(
+                    f"  CIL bodies  : {managed.get('decoded_method_bodies', 0)} "
+                    f"decoded / {managed.get('methods_with_body', 0)} with body")
+                if managed.get('method_body_errors'):
+                    r.append(
+                        f"  Parse errors: {managed['method_body_errors']} method(s)")
+                if managed.get('instruction_output_truncations'):
+                    r.append(
+                        f"  CIL output  : truncated in "
+                        f"{managed['instruction_output_truncations']} method(s)")
+                if managed.get('truncated'):
+                    r.append("  Warning     : method enumeration was capped")
+                entry = managed.get('entrypoint') or {}
+                if entry:
+                    r.append(
+                        f"  CLR entry   : {entry.get('name', '?')} "
+                        f"@ {entry.get('addr', '?')} "
+                        f"(token {entry.get('metadata_token', '?')})")
+                elif managed.get('entrypoint_kind') == 'missing_or_invalid':
+                    r.append(
+                        "  CLR entry   : none (library or invalid entry token); "
+                        "all methods treated as roots")
+            r.append("")
         # ---- RESOURCES ----
         resources = re_ctx.get('resources') or []
         if resources:

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from .config import HAS_YAML, _yaml, logger
 from .constants import *
+from .dotnet import DotNetParseError, parse_dotnet_assembly
 from .models import *
 from .models import _normalize_to_dict
 class RadareMixin:
@@ -39,14 +40,38 @@ class RadareMixin:
                     ['-2', '-e', 'bin.relocs.apply=true',
                      '-e', 'scr.color=never',
                      '-e', 'scr.null=false'])
-                logger.info("Connected to Radare2 via r2pipe")
+                version = '?'
+                try:
+                    raw = self.r2.cmd('?V')
+                    if raw and raw.strip() and 'Cannot' not in raw:
+                        version = raw.strip().splitlines()[0]
+                except Exception:
+                    pass
+                logger.info(
+                    f"Connected to Radare2 via r2pipe (version {version})")
+                version_match = re.search(
+                    r'(?<!\d)(\d+)\.(\d+)(?:\.\d+)?', version)
+                if version_match:
+                    major_minor = tuple(
+                        int(part) for part in version_match.groups())
+                    if major_minor < (4, 5):
+                        logger.warning(
+                            f"r2 {version} is older than 4.5 — some features "
+                            f"(bin.relocs.apply, reliable call graph on PE) "
+                            f"may be missing. Installing r2 >= 5.0 from source "
+                            f"is strongly recommended. "
+                            f"See docs/INSTALL.md."
+                        )
             except ImportError:
                 logger.warning("r2pipe not installed; using internal r2mini")
                 import r2mini
                 self.r2 = r2mini.open(
                     self.binary_path,
                     ['-2', '-e', 'bin.relocs.apply=true'])
-                logger.info("Connected via r2mini (fallback)")
+                logger.warning(
+                    "Connected via r2mini (fallback). r2mini has limited "
+                    "function enumeration — if aflj returns 0 functions, "
+                    "install r2pipe + radare2 >= 5.0.")
         except Exception as e:
             logger.error(f"Failed to connect to Radare2: {e}")
             raise Exception("Failed to connect to Radare2")
@@ -375,9 +400,52 @@ class RadareMixin:
         ast = self._get_decompiled_ast(addr)
         code, decompiler_used = self._get_decompiled_code(addr)
         return code, ast, decompiler_used
+    def _normalize_aflj_function(self, f: Dict) -> Dict:
+        """Fill the function address from alternate fields used by older r2."""
+        if not isinstance(f, dict):
+            return f
+        if f.get('addr') is None:
+            for field in ('offset', 'vaddr', 'paddr', 'rva', 'minbound'):
+                value = f.get(field)
+                if value is not None:
+                    f['addr'] = value
+                    break
+        return f
     def _get_functions(self) -> List[Dict]:
         if self._functions_cache is not None:
             return self._functions_cache
+        if getattr(self, 'profile', {}).get('language') == 'dotnet':
+            try:
+                managed = parse_dotnet_assembly(self.binary_path)
+            except DotNetParseError as e:
+                self._managed_analysis = {'error': str(e)}
+                logger.warning(
+                    f".NET metadata parsing failed; falling back to native functions: {e}")
+            else:
+                if managed is not None:
+                    self._managed_analysis = managed
+                    functions = managed.get('functions') or []
+                    self._managed_methods_by_addr = {
+                        self._normalize_addr(fn.get('addr')): fn
+                        for fn in functions if fn.get('addr')
+                    }
+                    self._managed_entry_addr = (
+                        self._normalize_addr(
+                            (managed.get('entrypoint') or {}).get('addr'))
+                        if managed.get('entrypoint') else None
+                    )
+                    logger.info(
+                        ".NET metadata: "
+                        f"{managed.get('analyzed_method_count', 0)}/"
+                        f"{managed.get('method_count', 0)} methods, "
+                        f"{managed.get('decoded_method_bodies', 0)} CIL bodies, "
+                        f"entry={((managed.get('entrypoint') or {}).get('name') or 'none')}"
+                    )
+                    if functions:
+                        self._functions_cache = functions
+                        return functions
+                    logger.warning(
+                        ".NET metadata contained no methods; falling back to native functions")
         try:
             self._ensure_aaaa()
             functions_json = self._execute_radare2_command('aflj')
@@ -385,6 +453,19 @@ class RadareMixin:
                 try:
                     functions = json.loads(functions_json)
                     if isinstance(functions, list):
+                        functions = [
+                            self._normalize_aflj_function(function)
+                            for function in functions
+                        ]
+                        n_with_addr = sum(
+                            1 for function in functions
+                            if isinstance(function, dict)
+                            and function.get('addr') is not None
+                        )
+                        logger.info(
+                            f"aflj: {len(functions)} functions, "
+                            f"{n_with_addr} with addr "
+                            f"(normalized from offset/vaddr if needed)")
                         self._functions_cache = functions
                         return functions
                 except json.JSONDecodeError:
@@ -416,6 +497,20 @@ class RadareMixin:
         norm = self._normalize_addr(addr) or str(addr)
         if norm in cache:
             return cache[norm]
+        managed_func = getattr(self, '_managed_methods_by_addr', {}).get(norm)
+        if managed_func is not None:
+            ops = []
+            for instruction in managed_func.get('cil_instructions', []):
+                ops.append({
+                    'addr': f"IL_{instruction['offset']:04X}",
+                    'disasm': instruction.get('line', ''),
+                    'bytes': instruction.get('bytes', ''),
+                    'type': 'cil',
+                    'jump': None,
+                    'comment': '',
+                })
+            cache[norm] = ops
+            return ops
         try:
             self._execute_radare2_command(f's {norm}')
             raw = self._execute_radare2_command('pdfj', timeout=30)
@@ -482,6 +577,24 @@ class RadareMixin:
         except Exception as e:
             logger.debug(f"get_functions failed: {e}")
             return {'forward': {}, 'reverse': {}}
+        if (getattr(self, 'profile', {}).get('language') == 'dotnet'
+                and getattr(self, '_managed_analysis', None)
+                and not self._managed_analysis.get('error')):
+            for function in functions:
+                src = self._normalize_addr(function.get('addr'))
+                if not src:
+                    continue
+                for target in function.get('call_targets', []):
+                    dst = self._normalize_addr(target)
+                    if dst and dst != src:
+                        graph['forward'][src].add(dst)
+                        graph['reverse'][dst].add(src)
+            n_edges = sum(len(targets) for targets in graph['forward'].values())
+            logger.info(f"Managed CIL call graph: {n_edges} edges")
+            return {
+                'forward': dict(graph['forward']),
+                'reverse': dict(graph['reverse']),
+            }
         n_from_agcj = 0
         n_from_callrefs = 0
         n_from_pdf = 0
@@ -538,8 +651,13 @@ class RadareMixin:
                 for op in ops:
                     if not isinstance(op, dict):
                         continue
-                    op_type = (op.get('type') or '').lower()
-                    if op_type not in ('call', 'ucall', 'rcall', 'icall'):
+                    op_type = str(op.get('type') or '').lower()
+                    disasm_lower = str(op.get('disasm') or '').lower().lstrip()
+                    is_call = (
+                        op_type in ('call', 'ucall', 'rcall', 'icall')
+                        or disasm_lower.startswith(('call ', 'call\t'))
+                    )
+                    if not is_call:
                         continue
                     jump = op.get('jump')
                     if not jump:
@@ -554,9 +672,48 @@ class RadareMixin:
             f"Call graph: {n_edges} edges "
             f"(agCj={n_from_agcj}, callrefs={n_from_callrefs}, pdfj={n_from_pdf})"
         )
+        if n_edges == 0 and len(functions) > 5:
+            logger.warning(
+                f"Call graph empty with {len(functions)} functions. "
+                f"Possible causes:\n"
+                f"  • r2 older than 4.5 (check `r2 -v`; install >= 5.0)\n"
+                f"  • `aaaa` timed out (retry with more time)\n"
+                f"  • binary heavily obfuscated / unpacked at runtime\n"
+                f"  • all three fallbacks failed (agCj/callrefs/pdfj)"
+            )
         return {'forward': dict(graph['forward']),
                 'reverse': dict(graph['reverse'])}
     def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
+            if (getattr(self, 'profile', {}).get('language') == 'dotnet'
+                    and getattr(self, '_managed_analysis', None)
+                    and not self._managed_analysis.get('error')):
+                entry = getattr(self, '_managed_entry_addr', None)
+                if entry:
+                    self._analysis_entry_addr = entry
+                    reachable = {entry}
+                    queue = deque([entry])
+                    while queue:
+                        current = queue.popleft()
+                        for target in self._call_graph['forward'].get(current, set()):
+                            if target not in reachable:
+                                reachable.add(target)
+                                queue.append(target)
+                    self._entry_nodes = {entry}
+                    logger.info(
+                        f"Managed entry point: "
+                        f"{(self._managed_analysis.get('entrypoint') or {}).get('name')} "
+                        f"@ {entry}; {len(reachable)} method-body addresses reachable")
+                    return reachable
+                self._analysis_entry_addr = None
+                self._entry_nodes = set()
+                all_methods = {
+                    self._normalize_addr(function.get('addr'))
+                    for function in functions if function.get('addr')
+                }
+                logger.warning(
+                    ".NET assembly has no managed entry method; "
+                    "treating methods as library entry points")
+                return all_methods
             entries = set()
             pe_entry_addr: Optional[str] = None
             by_name: Dict[str, str] = {}
@@ -637,7 +794,8 @@ class RadareMixin:
         """
         if not self._call_graph:
             return {}
-        pe_entry = getattr(self, '_pe_entry_addr', None)
+        pe_entry = (getattr(self, '_analysis_entry_addr', None)
+                    or getattr(self, '_pe_entry_addr', None))
         if pe_entry:
             roots = {pe_entry}
         else:
