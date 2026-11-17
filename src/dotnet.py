@@ -3,12 +3,42 @@ import json
 import os
 from typing import Dict, List, Optional, Set, Tuple
 
-import dnfile
-from dnfile.enums import MetadataTables
-from dncil.cil.body import CilMethodBody
-from dncil.cil.body.reader import CilMethodBodyReaderBase
-from dncil.cil.error import MethodBodyFormatError
-from dncil.clr.token import InvalidToken, StringToken, Token
+try:
+    import dnfile
+    from dnfile.enums import MetadataTables
+    from dncil.cil.body import CilMethodBody
+    from dncil.cil.body.reader import CilMethodBodyReaderBase
+    from dncil.cil.error import MethodBodyFormatError
+    from dncil.clr.token import InvalidToken, StringToken, Token
+    _DOTNET_DEPS_OK = True
+    _DOTNET_DEPS_ERR = ""
+except ImportError as exc:
+    _DOTNET_DEPS_OK = False
+    _DOTNET_DEPS_ERR = str(exc)
+    dnfile = None
+    MetadataTables = ()
+
+    class Token:
+        pass
+
+    class StringToken(Token):
+        pass
+
+    class InvalidToken:
+        def __init__(self, value):
+            self.value = value
+
+        def __str__(self):
+            return f"invalid_{self.value}"
+
+    class CilMethodBody:
+        pass
+
+    class CilMethodBodyReaderBase:
+        pass
+
+    class MethodBodyFormatError(Exception):
+        pass
 
 
 _COMIMAGE_FLAGS_NATIVE_ENTRYPOINT = 0x10
@@ -18,7 +48,9 @@ _MAX_INSTRUCTIONS_PER_METHOD = 20000
 _CALL_OPCODES = frozenset({
     "call", "calli", "callvirt", "jmp", "newobj", "ldftn", "ldvirtftn",
 })
-_TABLE_NAMES = {table.value: table.name for table in MetadataTables}
+_TABLE_NAMES = {
+    table.value: table.name for table in MetadataTables
+}
 
 
 class DotNetParseError(Exception):
@@ -227,6 +259,11 @@ def _parse_dotnet_assembly(path: str, max_methods: int = _MAX_METHODS) -> Option
 
     Returns ``None`` for a non-CLR PE. It never loads or executes the sample.
     """
+    if not _DOTNET_DEPS_OK:
+        raise DotNetParseError(
+            f"dnfile/dncil not installed ({_DOTNET_DEPS_ERR}); "
+            "install with: pip install dnfile dncil to analyze .NET assemblies"
+        )
     try:
         pe = dnfile.dnPE(path)
     except Exception as exc:
