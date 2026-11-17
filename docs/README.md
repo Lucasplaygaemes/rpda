@@ -93,9 +93,9 @@ sudo apt install radare2            # Debian/Ubuntu
 # brew install radare2              # macOS
 # sudo pacman -S radare2            # Arch
 
-# Decompiler plugins (recommended — better output quality)
+# Base optional decompiler
 r2pm init
-r2pm -ci r2ghidra r2dec
+r2pm -ci r2dec
 
 # RPDA
 git clone https://github.com/lucasplaygaemes/rpda
@@ -105,6 +105,11 @@ pip install r2pipe pyyaml textual
 
 `textual` is optional — only needed for the interactive TUI (`--tui`).
 Without it, everything else works.
+
+For r2ghidra (Ghidra decompiler integration) plus the YAML/TUI extras, use
+`./install.sh --full`. RPDA invokes its `pdg` command on native functions when
+available; it does not require the Ghidra desktop application. .NET method
+enumeration and CIL decoding use RPDA's `dnfile`/`dncil` path instead.
 
 For full installation guide see [INSTALL.md](INSTALL.md).
 

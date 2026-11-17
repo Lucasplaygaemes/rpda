@@ -7,14 +7,50 @@ Requirements:
 
 | Component          | Version           | Required?                        |
 | ------------------ | ----------------- | -------------------------------- |
-| Radare2            | ≥ 5.0             | Yes                              |
-| Python             | ≥ 3.9             | Yes                              |
-| `r2pipe`           | ≥ 5.0             | Recommended                      |
-| `pyyaml`           | ≥ 6.0             | Optional (YAML rules and sigs)   |
-| `textual`          | ≥ 0.50            | Optional (TUI only)              |
-| r2ghidra           | latest            | Optional (better decompilation)  |
-| r2dec              | latest            | Optional (better decompilation)  |
-| Local LLM endpoint | OpenAI-compatible | Optional (`-L` mode)             |
+| Radare2            | ≥ 5.0             | Yes                                        |
+| Python             | ≥ 3.9             | Yes                                        |
+| `r2pipe`           | ≥ 1.5.0            | Recommended                                |
+| `dnfile`           | ≥ 0.18            | Required for .NET metadata                 |
+| `dncil`            | ≥ 1.0.2            | Required for .NET CIL analysis             |
+| `pyyaml`           | ≥ 6.0             | Optional (YAML rules and signatures)       |
+| `textual`          | ≥ 0.50            | Optional (TUI only)                         |
+| r2ghidra           | latest            | Optional; installed by `install.sh --full` |
+| r2dec              | latest            | Optional (installed by the base installer) |
+| Local LLM endpoint | OpenAI-compatible | Optional (`-L` mode)                        |
+
+---
+
+## Quick setup (Linux)
+
+After cloning the repository, run:
+
+```bash
+./install.sh
+```
+
+The script supports Debian/Ubuntu, Fedora, and Arch-based distributions. It
+asks before installing system packages, builds the current Radare2 from
+source into `/usr/local` (the distribution package is left installed), creates
+a project-local `.venv`, installs the Python requirements, and installs r2dec.
+Run it as a regular user, not with `sudo`; it requests elevation only when
+needed. To also install the optional YAML and TUI dependencies plus the
+r2ghidra plugin, run:
+
+```bash
+./install.sh --full
+```
+
+If the base installation is already complete, add the Python extras without
+rerunning system setup:
+
+```bash
+./.venv/bin/python -m pip install pyyaml textual
+```
+
+The local LLM endpoint is not installed by either mode; configure one
+separately if you want to use `-L`. Full mode installs r2ghidra for the
+Radare2 version built by the installer; it does not install the separate
+Ghidra desktop application.
 
 ---
 
@@ -51,35 +87,78 @@ r2 -v
 
 ---
 
-## 2. Decompiler plugins (recommended)
+## 2. Ghidra decompiler plugin (optional; full mode)
 
-RPDA uses a decompiler chain: **Ghidra → r2dec → pdc → pdf**. Without
-the plugins, it falls back to `pdc` and `pdf`.
+RPDA can use **[r2ghidra](https://github.com/radareorg/r2ghidra)**, Radare2's
+integration of the native Ghidra decompiler. This is a Radare2 plugin, not the
+Ghidra desktop application:
+the upstream implementation contains the decompiler component written in C++
+and does not require installing or launching the full Ghidra GUI. The plugin
+adds the `pdg` command (and related commands such as `pdgj`).
+
+At startup RPDA asks Radare2 for its available core plugins (`Lc`). If `pdg`
+is present, RPDA puts it first in its decompiler chain, followed by `pdd`
+(r2dec), then Radare2's built-in `pdc` and raw `pdf`. For a native function,
+RPDA seeks to its address and tries that chain until a decompiler returns
+usable output. The selected decompiler is recorded with the function analysis.
+For AST-assisted analysis it similarly tries `pdgj`, `pddj`, then `pdcj`.
+Thus, r2ghidra improves native pseudocode and can provide structured output;
+it does not replace Radare2's function discovery, call graph, or RPDA's
+vulnerability/risk scoring.
+
+The managed .NET path is separate: RPDA uses `dnfile` and `dncil` to enumerate
+CLR methods, decode CIL, and find the managed entry point. Installing
+r2ghidra is not required for that method enumeration or CIL decoding.
+
+The base installer installs r2dec only. To install r2ghidra together with the
+optional YAML/TUI features, use:
 
 ```bash
-r2pm init
-r2pm -ci r2ghidra r2dec
+./install.sh --full
 ```
 
-Verify:
+The installer builds Radare2 first, then uses its matching `r2pm` to build and
+install the plugin and its Sleigh language data. The build uses system
+development tools (C/C++ compiler, `pkg-config`, and a supported build tool),
+which the Linux installer provisions. To add the plugin manually to an
+existing matching Radare2 installation:
+
+```bash
+r2pm -U
+r2pm -ci r2ghidra
+```
+
+Verify plugin discovery and decompilation:
 
 ```bash
 r2 -q0 -c 'Lc~pdg' /bin/ls
-r2 -q0 -c 'Lc~pdd' /bin/ls
+r2 -q -c 'pdg?' /bin/ls
 ```
+
+Some distribution packages ship an older `r2pm` that cannot parse the current
+plugin database. If you see shell syntax errors or `R2PM_PLATFORMS: not found`,
+install the current Radare2 from source as described above, then retry.
 
 ---
 
 ## 3. Python dependencies
 
+After cloning RPDA (section 4), run these commands from the repository root:
+
 ```bash
-pip install r2pipe pyyaml
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+
+# Optional — for YAML rules/signatures:
+.venv/bin/python -m pip install pyyaml
 
 # Optional — for the interactive TUI:
-pip install textual
+.venv/bin/python -m pip install textual
 ```
 
 - `r2pipe` is recommended. If missing, RPDA uses bundled `r2mini.py`.
+- `r2ghidra` is optional and is installed only by `./install.sh --full`;
+  without it, RPDA falls back to r2dec, then built-in `pdc`/`pdf`.
 - `pyyaml` is only needed for `--rules DIR` with YAML files, or for
   YAML signature files. JSON always works.
 - `textual` is only needed for `--tui`. Without it, the CLI still works.
@@ -87,9 +166,9 @@ pip install textual
 ### Verify
 
 ```bash
-python -c "import r2pipe; print('r2pipe OK')"
-python -c "import yaml; print('pyyaml OK')"
-python -c "import textual; print('textual OK')"   # optional
+.venv/bin/python -c "import r2pipe; print('r2pipe OK')"
+.venv/bin/python -c "import yaml; print('pyyaml OK')"
+.venv/bin/python -c "import textual; print('textual OK')"   # optional
 ```
 
 ---
@@ -289,7 +368,8 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 https://github.com/radareorg/radare2 /opt/radare2 \
     && cd /opt/radare2 && sys/install.sh
-RUN r2pm init && r2pm -ci r2ghidra r2dec
+RUN r2pm init && r2pm -ci r2dec
+# Optional full decompiler: RUN r2pm -U && r2pm -ci r2ghidra
 COPY . /opt/rpda
 WORKDIR /opt/rpda
 RUN pip install r2pipe pyyaml textual
@@ -313,14 +393,15 @@ For LLM access from the container use `--network host` (Linux) or
 ```bash
 cd rpda
 git pull
-pip install --upgrade r2pipe pyyaml textual
+./.venv/bin/python -m pip install --upgrade -r requirements.txt pyyaml textual
 ```
 
 If you used the source install of Radare2:
 
 ```bash
 cd /path/to/radare2 && git pull && sys/install.sh
-r2pm -U r2ghidra r2dec
+r2pm -U r2dec
+# If r2ghidra was installed (full mode): r2pm -U r2ghidra
 ```
 
 ---
@@ -340,6 +421,6 @@ cd /path/to/radare2 && sys/uninstall.sh
 1. `r2 -v` returns a version ≥ 5.0
 2. `python rpda.py --help` prints without traceback
 3. `python rpda.py /bin/ls -o /tmp/test` produces a subdirectory
-4. `r2 -q0 -c 'Lc' /bin/ls | grep pdg` shows the Ghidra plugin (optional)
+4. In full mode, `r2 -q0 -c 'Lc' /bin/ls | grep pdg` shows r2ghidra.
 
 If all four pass, the install is healthy.
