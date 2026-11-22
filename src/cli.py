@@ -55,6 +55,15 @@ def main():
     parser.add_argument("binary_path", nargs='?',
                         help="Path to binary (or directory in --batch mode)")
     parser.add_argument("--output-dir", "-o", default="./analysis_output")
+    parser.add_argument(
+        '--mode',
+        choices=['auto', 'malware', 'explore', 'analytic'],
+        default='auto',
+        help=(
+            'auto (default): decide by threat verdict; '
+            'malware: attacker view (START HERE, attack chain); '
+            'explore: analyst view (entry chain, capabilities); '
+            'analytic: explore + deep origin classification'))
     parser.add_argument("--rules", default=None,
                         help="Directory with custom rules and playbooks "
                              "(*.yaml, *.yml, *.json)")
@@ -306,13 +315,35 @@ def main():
                 logger.info(f"Custom rules loaded: {analyzer.rules_loaded}")
                 logger.info(f"Playbooks available: {len(analyzer._playbooks)}")
             print(f"Starting analysis: {args.binary_path}")
-            results = analyzer.run_full_analysis()
+            # 7b. Resolução do modo efetivo
+            from .annotations import AnnotationStore
+            _anno = AnnotationStore()
+            def _resolve_mode(cli_mode, sha):
+                if cli_mode and cli_mode != 'auto':
+                    return cli_mode
+                override = _anno.get_mode_override(sha) if sha else None
+                if override in ('malware', 'explore', 'analytic'):
+                    return override
+                return 'auto'  # analyzer decides later based on verdict if 'auto'
+            # At this point sha may not be known — recompute after run_full_analysis
+            effective_mode = args.mode  # 'auto' for now
+            results = analyzer.run_full_analysis(mode=effective_mode)
             if 'error' in results:
                 print(f"Error: {results['error']}")
                 sys.exit(1)
+            sha = ((results.get('re_context') or {}).get('hashes') or {}).get('sha256')
+            if effective_mode == 'auto':
+                verdict = (results.get('threat_analysis') or {}).get('verdict', 'NORMAL')
+                resolved = _resolve_mode('auto', sha)
+                if resolved == 'auto':
+                    resolved = ('malware'
+                                if verdict in ('LIKELY_MALWARE', 'POSSIBLY_INFECTED',
+                                               'SUSPICIOUS')
+                                else 'explore')
+                results = analyzer.reanalyze_for_mode(results, mode=resolved)
+                effective_mode = resolved
             print("\n" + "=" * 80)
             print(analyzer.generate_detailed_report(results))
-
             # NEW: launch TUI early (before file saves clutter the screen)
             if args.tui:
                 print("\n" + "=" * 80)
@@ -331,8 +362,30 @@ def main():
                 except Exception as e:
                     logger.warning(f"TUI launch failed: {e}")
                     print(f"TUI failed: {e}; continuing with file saves.")
+            # 7c. Prompt pós-report
+            score = (results.get('threat_analysis') or {}).get('score', 0)
+            if score > 70 and effective_mode in ('auto', 'malware'):
+                try:
+                    answer = input(
+                        f"\nScore {score:.1f} suggests malware. "
+                        f"Re-run in 'explore' mode for analyst view "
+                        f"(entry chain + capabilities, no attack narrative)? [y/N] ")
+                except (EOFError, KeyboardInterrupt):
+                    answer = ''
+                if answer.strip().lower() in ('y', 'yes'):
+                    if sha:
+                        _anno.set_mode_override(sha, 'explore')
+                    results = analyzer.reanalyze_for_mode(results, mode='explore')
+                    print("\n" + "=" * 80)
+                    print(analyzer.generate_detailed_report(results))
+                    if args.tui:
+                        try:
+                            from .tui import run_tui, is_available
+                            if is_available():
+                                run_tui(results, analyzer, editor=args.editor)
+                        except Exception as e:
+                            logger.warning(f"TUI re-launch failed: {e}")
             # Versioned output: one folder per (binary, sha256), numbered runs inside
-            sha = ((results.get('re_context') or {}).get('hashes') or {}).get('sha256')
             binary_name = (results.get('binary_info') or {}).get('name', 'binary')
             if sha:
                 run_dir = analyzer._run_subdir(binary_name, sha)
@@ -502,3 +555,4 @@ def main():
         logger.error(f"Error: {e}")
         traceback.print_exc()
         sys.exit(1)
+

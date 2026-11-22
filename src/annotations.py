@@ -160,19 +160,36 @@ class AnnotationStore:
             return len(new_ac)
         return 0
     # ---- queries ----
+    def _addresses(self, sha256: str) -> Dict[str, Dict]:
+        """Return {addr: entry}, filtering out metadata keys (_meta, _mode)."""
+        data = self._data.get(sha256, {}) or {}
+        return {k: v for k, v in data.items() if not k.startswith('_')}
     def all_for(self, sha256: str) -> Dict:
-        return self._data.get(sha256, {})
+        return self._addresses(sha256)
     def rename_map(self, sha256: str) -> Dict[str, str]:
         out = {}
-        for addr, entry in self._data.get(sha256, {}).items():
+        for addr, entry in self._addresses(sha256).items():
             if entry.get('name'):
                 out[addr] = entry['name']
         return out
+    # ---- session meta + mode override (Onda 17 — timing/mode persistence) ----
+    def get_session_meta(self, sha256: str) -> Dict:
+        return self._data.get(sha256, {}).get('_meta', {}) or {}
+    def set_session_meta(self, sha256: str, meta: Dict):
+        bucket = self._data.setdefault(sha256, {})
+        bucket['_meta'] = dict(meta or {})
+        self._save()
+    def get_mode_override(self, sha256: str) -> Optional[str]:
+        return self._data.get(sha256, {}).get('_mode_override')
+    def set_mode_override(self, sha256: str, mode: str):
+        bucket = self._data.setdefault(sha256, {})
+        bucket['_mode_override'] = mode
+        self._save()
     # ==================================================================
     # Exports
     # ==================================================================
     def export_text(self, sha256: str, functions: List[Dict]) -> str:
-        data = self._data.get(sha256, {})
+        data = self._addresses(sha256)
         if not data:
             return f"# No annotations for {sha256}\n"
         out = ["# rpda annotated report", f"# SHA256: {sha256}", ""]
@@ -209,7 +226,7 @@ class AnnotationStore:
             out.append("")
         return "\n".join(out)
     def export_c(self, sha256: str, functions: List[Dict]) -> str:
-        data = self._data.get(sha256, {})
+        data = self._addresses(sha256)
         func_by_addr = {}
         for fn in functions:
             if isinstance(fn, dict):
@@ -486,7 +503,7 @@ class AnnotationStore:
             "# Usage: r2 binary  ->  . script.r2",
             "",
         ]
-        data = self._data.get(sha256, {})
+        data = self._addresses(sha256)
         for addr in sorted(data.keys(), key=_addr_key):
             entry = data[addr]
             if entry.get('comment'):
@@ -542,7 +559,7 @@ class AnnotationStore:
             "print('rpda: applying annotations...')",
             "",
         ]
-        data = self._data.get(sha256, {})
+        data = self._addresses(sha256)
         for addr in sorted(data.keys(), key=_addr_key):
             entry = data[addr]
             if entry.get('comment'):
@@ -569,4 +586,3 @@ def apply_var_renames(code_lines: List[str], renames: Dict[str, str]) -> List[st
             line = pat.sub(renames[old], line)
         out.append(line)
     return out
-

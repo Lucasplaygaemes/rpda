@@ -45,19 +45,17 @@ Fixes applied (T1-T14 + editor integration):
       B7: action_goto_address uses resolver + picker
       B8: HelpScreen mentions new G syntax
       B9: HexScreen and _format_hex skip IL_ pseudo-addresses (managed)
-
       This is a history comment section kept in the code for anyone
       who wants to see what changed with the last commits.
 """
-
 import json
 import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
-
 try:
     from textual.app import App, ComposeResult
     from textual.containers import Container, Horizontal, Vertical, VerticalScroll
@@ -69,14 +67,9 @@ try:
 except ImportError:
     _TEXTUAL_OK = False
     escape = lambda s: s
-
 from .annotations import AnnotationStore, apply_var_renames
-
-
 def is_available() -> bool:
     return _TEXTUAL_OK
-
-
 # ----------------------------------------------------------------------
 # Session prep
 # ----------------------------------------------------------------------
@@ -86,7 +79,6 @@ def _prepare_session(analysis_results: Dict, analyzer=None) -> Dict:
     profile = analysis_results.get('profile') or {}
     re_ctx = analysis_results.get('re_context') or {}
     raw_functions = analysis_results.get('functions') or []
-
     legacy_corrupt = bool(raw_functions
                           and isinstance(raw_functions[0], str))
     if legacy_corrupt:
@@ -99,10 +91,8 @@ def _prepare_session(analysis_results: Dict, analyzer=None) -> Dict:
             )
         except Exception:
             pass
-
     strings = analysis_results.get('interesting_strings') or []
     functions = _normalize_functions(raw_functions)
-
     ranked: List[Dict] = []
     if analyzer is not None:
         try:
@@ -112,7 +102,6 @@ def _prepare_session(analysis_results: Dict, analyzer=None) -> Dict:
             ranked = []
     if not ranked:
         ranked = _rank_from_json(analysis_results)
-
     # TUI: ensure EVERY function appears in the ranking. Functions not
     # scored by compute_interest_scores get score 0 and empty reasons,
     # but they are still visible and selectable in the tree.
@@ -127,11 +116,9 @@ def _prepare_session(analysis_results: Dict, analyzer=None) -> Dict:
                 'reasons': [],
             })
             ranking_addrs.add(addr)
-
     call_graph = {}
     if analyzer is not None:
         call_graph = getattr(analyzer, '_call_graph', {}) or {}
-
     return {
         'binary_name': (analysis_results.get('binary_info') or {}).get('name', '?'),
         'binary_path': (analysis_results.get('binary_info') or {}).get('path', '?'),
@@ -151,8 +138,6 @@ def _prepare_session(analysis_results: Dict, analyzer=None) -> Dict:
         'call_graph': call_graph,
         'legacy_corrupt': legacy_corrupt,
     }
-
-
 def _normalize_functions(functions: List) -> List[Dict]:
     out = []
     for fn in functions:
@@ -172,8 +157,6 @@ def _normalize_functions(functions: List) -> List[Dict]:
             'params': getattr(fn, 'params', []),
         })
     return out
-
-
 def _rank_from_json(analysis_results: Dict) -> List[Dict]:
     threat = analysis_results.get('threat_analysis') or {}
     artifacts: Dict[str, int] = {}
@@ -203,21 +186,16 @@ def _rank_from_json(analysis_results: Dict) -> List[Dict]:
                 })
     out.sort(key=lambda x: -x['score'])
     return out[:20]
-
-
 # ======================================================================
 # Widgets & Modals
 # ======================================================================
 if _TEXTUAL_OK:
-
     class FocusableMarkdown(Markdown):
         """Markdown that can receive focus."""
         can_focus = True
-
     class FocusableStatic(Static):
         """Static that can receive focus (for asm/hex panels)."""
         can_focus = True
-
     # ------------------------------------------------------------------
     # Modals
     # ------------------------------------------------------------------
@@ -247,7 +225,6 @@ if _TEXTUAL_OK:
             width: 100%;
         }
         """
-
         def compose(self) -> ComposeResult:
             yield Vertical(
                 Static("[b]rpda TUI — Keybindings[/b]", id="help-title"),
@@ -281,13 +258,10 @@ if _TEXTUAL_OK:
                 Static("Press Esc / q / F1 to close", classes="dim-hint"),
                 id="help-box",
             )
-
         def on_mount(self):
             self.focus()
-
         def action_close(self):
             self.dismiss()
-
     # ------------------------------------------------------------------
     class PromptScreen(ModalScreen):
         can_focus = True
@@ -311,14 +285,12 @@ if _TEXTUAL_OK:
             width: 100%;
         }
         """
-
         def __init__(self, title: str, placeholder: str = "",
                      current: str = ""):
             super().__init__()
             self._title = title
             self._placeholder = placeholder
             self._current = current
-
         def compose(self) -> ComposeResult:
             yield Vertical(
                 Static(f"[b]{escape(self._title)}[/b]", id="prompt-title"),
@@ -327,16 +299,12 @@ if _TEXTUAL_OK:
                 Static("Enter to save, Esc to cancel", classes="dim-hint"),
                 id="prompt-box",
             )
-
         def on_mount(self):
             self.query_one("#prompt-input", Input).focus()
-
         def action_cancel(self):
             self.dismiss(None)
-
         def on_input_submitted(self, event: Input.Submitted):
             self.dismiss(event.value)
-
     # ------------------------------------------------------------------
     class SearchScreen(ModalScreen):
         can_focus = True
@@ -365,11 +333,9 @@ if _TEXTUAL_OK:
             padding: 0 1;
         }
         """
-
         def __init__(self, session: Dict):
             super().__init__()
             self.session = session
-
         def compose(self) -> ComposeResult:
             yield Vertical(
                 Static("[b]Search[/b] (strings, functions, IOCs)",
@@ -382,13 +348,10 @@ if _TEXTUAL_OK:
                 ),
                 id="search-box",
             )
-
         def on_mount(self):
             self.query_one("#search-input", Input).focus()
-
         def action_close(self):
             self.dismiss()
-
         def on_input_submitted(self, event: Input.Submitted):
             q = (event.value or '').strip().lower()
             if not q:
@@ -415,7 +378,6 @@ if _TEXTUAL_OK:
                         results.append(f"[{kind:10s}] {v[:100]}")
             body = "\n".join(results[:200]) or "No matches"
             self.query_one("#search-results-content", Static).update(body)
-
     # ------------------------------------------------------------------
     class HexScreen(ModalScreen):
         can_focus = True
@@ -449,14 +411,12 @@ if _TEXTUAL_OK:
             padding: 0 1;
         }
         """
-
         def __init__(self, analyzer, addr: str, size: int = 512):
             super().__init__()
             # NOTE: do NOT use self._size — it conflicts with Widget._size
             self._hex_analyzer = analyzer
             self._hex_addr = addr
             self._hex_size = size
-
         def compose(self) -> ComposeResult:
             yield Vertical(
                 Static(
@@ -471,7 +431,6 @@ if _TEXTUAL_OK:
                 Static("Esc / q to close", classes="dim-hint"),
                 id="hex-box",
             )
-
         def on_mount(self):
             self.focus()
             target = self.query_one("#hex-content", Static)
@@ -519,10 +478,8 @@ if _TEXTUAL_OK:
                 )
                 lines.append(f"{addr_int + i:08x}  {hex_padded} |{ascii_part}|")
             target.update('\n'.join(lines))
-
         def action_close(self):
             self.dismiss()
-
     # ------------------------------------------------------------------
     class FunctionPickerScreen(ModalScreen):
         """Pick one function from a list of matches (rank/name/addr search)."""
@@ -550,13 +507,11 @@ if _TEXTUAL_OK:
             height: 1fr;
         }
         """
-
         def __init__(self, matches, display_name_fn, tag_prefix_fn):
             super().__init__()
             self._matches = matches
             self._display_name_fn = display_name_fn
             self._tag_prefix_fn = tag_prefix_fn
-
         def compose(self) -> ComposeResult:
             yield Vertical(
                 Static(
@@ -568,7 +523,6 @@ if _TEXTUAL_OK:
                 Static("Esc to cancel", classes="dim-hint"),
                 id="picker-box",
             )
-
         def on_mount(self):
             try:
                 tree = self.query_one("#picker-tree", Tree)
@@ -594,15 +548,12 @@ if _TEXTUAL_OK:
                 tree.focus()
             except Exception:
                 pass
-
         def on_tree_node_selected(self, event: Tree.NodeSelected):
             data = event.node.data
             if data:
                 self.dismiss(data)
-
         def action_cancel(self):
             self.dismiss(None)
-
     # ==================================================================
     # Main App
     # ==================================================================
@@ -712,7 +663,6 @@ if _TEXTUAL_OK:
             background: $panel;
         }
         """
-
         BINDINGS = [
             Binding('q', 'quit', 'Quit'),
             Binding('ctrl+q', 'quit_force', 'Quit', priority=True),
@@ -763,7 +713,6 @@ if _TEXTUAL_OK:
             Binding('o', 'open_in_editor', '', show=False),
             Binding('i', 'import_from_editor', '', show=False),
         ]
-
         _PANE_ORDER = ['#chain-tree', '#detail-md',
                        '#sidebar-asm-panel', '#sidebar-hex-panel',
                        '#stack-asm-panel', '#stack-hex-panel',
@@ -771,7 +720,6 @@ if _TEXTUAL_OK:
         _LAYOUTS = ['layout-3col', 'layout-2col',
                     'layout-focus-detail', 'layout-focus-chain']
         _TAG_CYCLE = [None, 'analyzed', 'safe', 'suspect', 'malicious']
-
         def __init__(self, session: Dict, raw_results: Dict, analyzer=None):
             super().__init__()
             self.session = session
@@ -811,7 +759,6 @@ if _TEXTUAL_OK:
             self._scroll_sync_on: bool = True
             self._editor_asm_last_path: Optional[Path] = None
             self._editor_asm_addr: Optional[str] = None
-
         # ----------------------------------------------------------
         # Global binding check — T9 + T10
         # ----------------------------------------------------------
@@ -841,7 +788,6 @@ if _TEXTUAL_OK:
                               'cycle_layout'):
                     return False
             return True
-
         # ----------------------------------------------------------
         # Compose
         # ----------------------------------------------------------
@@ -853,14 +799,14 @@ if _TEXTUAL_OK:
                 color = 'yellow'
             else:
                 color = 'green'
-            yield Static(
+            self._top_bar_base = (
                 f"[b]{escape(s['binary_name'])}[/b]  |  "
                 f"[{color}]{escape(s['verdict'])}[/] "
                 f"(score {s['score']:.1f}, evidence={s['evidence']})  |  "
                 f"lang={escape(s['language'])} fw={escape(s['framework'])}  |  "
-                f"sha256={s['sha256'][:16]}...",
-                id="top-bar",
+                f"sha256={s['sha256'][:16]}..."
             )
+            yield Static(self._top_bar_base, id="top-bar")
             with Container(id="main-grid"):
                 with Vertical(id="chain-pane"):
                     yield Static("[b]CHAIN / RANK[/b]", classes="pane-title")
@@ -884,9 +830,9 @@ if _TEXTUAL_OK:
                     yield Static("[b]IOCs / MITRE[/b]", classes="pane-title")
                     yield FocusableMarkdown("", id="ioc-md")
             yield Footer()
-
         def on_mount(self):
             self._main_screen = self.screen
+            self._tui_start = time.time()
             tree = self.query_one("#chain-tree", Tree)
             self._build_tree(tree)
             self._update_ioc_pane()
@@ -900,7 +846,9 @@ if _TEXTUAL_OK:
                 det.watch(det, "scroll_y", self._on_pt_scroll)
             except Exception:
                 pass
-
+            # Onda 17 — clock top-right (every second)
+            self._update_top_bar_clock()
+            self.set_interval(1.0, self._update_top_bar_clock)
         # ----------------------------------------------------------
         # P9 — _on_pt_scroll with display guard
         # ----------------------------------------------------------
@@ -927,7 +875,49 @@ if _TEXTUAL_OK:
                         pass
             except Exception:
                 pass
-
+        # ----------------------------------------------------------
+        # Onda 17 — clock (top-right) + TUI time tracking
+        # ----------------------------------------------------------
+        @staticmethod
+        def _strip_markup(text: str) -> str:
+            return re.sub(r'\[[^\]]*\]', '', text or '')
+        def _update_top_bar_clock(self):
+            try:
+                bar = self.query_one("#top-bar", Static)
+                base = getattr(self, '_top_bar_base', '')
+                clock = time.strftime('%H:%M:%S')
+                width = (bar.size.width if bar.size else 0) or 100
+                visible = len(self._strip_markup(base))
+                pad = max(1, width - visible - len(clock) - 2)
+                bar.update(f"{base}{' ' * pad}{clock}")
+            except Exception:
+                pass
+        def _record_tui_time(self):
+            if getattr(self, '_tui_time_recorded', False):
+                return
+            self._tui_time_recorded = True
+            elapsed = time.time() - getattr(self, '_tui_start', time.time())
+            if self.analyzer is not None:
+                try:
+                    self.analyzer.record_tui_time(elapsed)
+                except Exception:
+                    pass
+            # Persist session meta immediately so Ctrl+Q race doesn't lose it
+            if self._sha and self._sha != '?':
+                try:
+                    meta = {}
+                    if self.analyzer is not None:
+                        meta = self.analyzer.get_session_meta()
+                    else:
+                        meta = {'tui_seconds': round(elapsed, 2),
+                                'total_seconds': round(elapsed, 2)}
+                    prev = self._annotations.get_session_meta(self._sha) or {}
+                    meta['cumulative_seconds'] = (
+                        prev.get('cumulative_seconds', 0)
+                        + meta.get('total_seconds', 0))
+                    self._annotations.set_session_meta(self._sha, meta)
+                except Exception:
+                    pass
         # ----------------------------------------------------------
         # Tree
         # ----------------------------------------------------------
@@ -936,7 +926,6 @@ if _TEXTUAL_OK:
                 return default
             renamed = self._annotations.get_name(self._sha, addr)
             return renamed if renamed else default
-
         def _tag_prefix(self, addr: str) -> str:
             if self._sha == '?':
                 return ''
@@ -950,7 +939,6 @@ if _TEXTUAL_OK:
             if tag == 'analyzed':
                 return '[cyan]*[/] '
             return ''
-
         def _build_tree(self, tree: Tree):
             self._building_tree = True
             try:
@@ -972,7 +960,6 @@ if _TEXTUAL_OK:
                                       'detail': detail,
                                       'confidence': conf,
                                       'phase': phase['phase']})
-
                 ranking = self.session['ranking']
                 if ranking:
                     scored = [r for r in ranking if (r.get('score') or 0) > 0]
@@ -1028,12 +1015,10 @@ if _TEXTUAL_OK:
                         tree.root.add_leaf("No functions available")
             finally:
                 self._building_tree = False
-
         def _refresh_tree(self):
             tree = self.query_one("#chain-tree", Tree)
             self._build_tree(tree)
             tree.focus()
-
         def on_tree_node_selected(self, event: Tree.NodeSelected):
             data = event.node.data
             if not isinstance(data, dict):
@@ -1047,7 +1032,6 @@ if _TEXTUAL_OK:
                 self._show_ranking(data)
             elif node_type == 'chain_step':
                 self._show_chain_step(data)
-
         def on_tree_node_highlighted(self, event: Tree.NodeHighlighted):
             """Auto-load detail when cursor moves (arrows)."""
             if getattr(self, '_building_tree', False):
@@ -1063,7 +1047,6 @@ if _TEXTUAL_OK:
                 self._show_ranking(data)
             elif node_type == 'chain_step':
                 self._show_chain_step(data)
-
         # ----------------------------------------------------------
         # Rendering
         # ----------------------------------------------------------
@@ -1129,7 +1112,6 @@ if _TEXTUAL_OK:
                 self._render_disasm_for(addr)
             if self._panes_visible.get('hex'):
                 self._render_hex_sidebar(addr)
-
         def _show_chain_step(self, data: Dict):
             md = [
                 f"### Phase: {data.get('phase', '?')}",
@@ -1141,7 +1123,6 @@ if _TEXTUAL_OK:
                 self._render_disasm_for(None)
             if self._panes_visible.get('hex'):
                 self._render_hex_sidebar(None)
-
         def _update_detail_default(self):
             md = [f"### {self.session['binary_name']}"]
             md.append(f"**Path**: `{self.session['binary_path']}`")
@@ -1154,7 +1135,6 @@ if _TEXTUAL_OK:
                     md.append(f"- {r}")
             md.append("\n*Select an item from the tree.*")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
-
         # ----------------------------------------------------------
         # P5 + P7 — _update_ioc_pane (MITRE at the top + refresh)
         # ----------------------------------------------------------
@@ -1198,19 +1178,16 @@ if _TEXTUAL_OK:
                     pass
             except Exception:
                 pass
-
         def _find_function(self, addr: str) -> Optional[Dict]:
             for fn in self.session['functions']:
                 if fn.get('address') == addr:
                     return fn
             return None
-
         # ----------------------------------------------------------
         # Onda 17 — flexible function search (address / #rank / name)
         # ----------------------------------------------------------
         def _resolve_function_query(self, query: str) -> List[Dict]:
             """Resolve a user query to a list of matching ranking items.
-
             Accepted forms:
               - '#N' or bare digits  ->  ranking[N-1] (1-based; matches
                 the numbers shown in the tree labels — scored first,
@@ -1261,7 +1238,6 @@ if _TEXTUAL_OK:
                 elif any(ql in h for h in candidates):
                     contains.append(item)
             return exact + prefix + contains
-
         def _sync_tree_cursor(self, addr: str):
             """Best-effort: move the tree cursor to the leaf matching addr,
             so subsequent K/L/x/y/etc target the newly-selected function
@@ -1273,7 +1249,6 @@ if _TEXTUAL_OK:
             except Exception:
                 return
             target_node = None
-
             def _walk(node):
                 nonlocal target_node
                 if target_node is not None or node is None:
@@ -1289,14 +1264,12 @@ if _TEXTUAL_OK:
                     _walk(child)
                     if target_node is not None:
                         return
-
             _walk(tree.root)
             if target_node is not None:
                 try:
                     tree.move_cursor(target_node)
                 except Exception:
                     pass
-
         def _jump_to_function(self, item: Dict):
             if not item:
                 return
@@ -1314,7 +1287,6 @@ if _TEXTUAL_OK:
             self._sync_tree_cursor(addr)
             display = self._display_name(addr, data['function'])
             self.notify(f"Jumped: {display} @ {addr}")
-
         # ----------------------------------------------------------
         # Pane navigation — T12
         # ----------------------------------------------------------
@@ -1335,7 +1307,6 @@ if _TEXTUAL_OK:
                 except Exception:
                     pass
             return out
-
         def _current_pane_idx(self, panes: List) -> int:
             focused = self.focused
             while focused is not None:
@@ -1343,21 +1314,18 @@ if _TEXTUAL_OK:
                     return panes.index(focused)
                 focused = focused.parent
             return -1
-
         def action_pane_next(self):
             panes = self._pane_widgets()
             if not panes:
                 return
             idx = self._current_pane_idx(panes)
             panes[(idx + 1) % len(panes)].focus()
-
         def action_pane_prev(self):
             panes = self._pane_widgets()
             if not panes:
                 return
             idx = self._current_pane_idx(panes)
             panes[(idx - 1) % len(panes)].focus()
-
         # ----------------------------------------------------------
         # History
         # ----------------------------------------------------------
@@ -1369,21 +1337,18 @@ if _TEXTUAL_OK:
             self._history = self._history[:self._history_idx + 1]
             self._history.append(item)
             self._history_idx = len(self._history) - 1
-
         def action_history_back(self):
             if self._history_idx <= 0:
                 self.notify("No back history")
                 return
             self._history_idx -= 1
             self._apply_history_item(self._history[self._history_idx])
-
         def action_history_forward(self):
             if self._history_idx >= len(self._history) - 1:
                 self.notify("No forward history")
                 return
             self._history_idx += 1
             self._apply_history_item(self._history[self._history_idx])
-
         def _apply_history_item(self, item: Dict):
             self.selected = item
             if item.get('type') == 'ranking':
@@ -1395,19 +1360,19 @@ if _TEXTUAL_OK:
                 self._render_disasm_for(addr)
             if self._panes_visible.get('hex'):
                 self._render_hex_sidebar(addr)
-
         # ----------------------------------------------------------
         # Basic actions
         # ----------------------------------------------------------
-        def action_quit_force(self):
+        def action_quit(self):
+            self._record_tui_time()
             self.exit()
-
+        def action_quit_force(self):
+            self._record_tui_time()
+            self.exit()
         def action_help(self):
             self.push_screen(HelpScreen())
-
         def action_search(self):
             self.push_screen(SearchScreen(self.session))
-
         def action_ghidra_goto(self):
             addr = self.selected.get('address') or ''
             if not addr:
@@ -1419,7 +1384,6 @@ if _TEXTUAL_OK:
                 self.notify(f"Copied: {msg}")
             except Exception:
                 self.notify(f"Address: {addr}")
-
         def action_copy_details(self):
             if not self.selected:
                 self.notify("Nothing selected")
@@ -1430,7 +1394,6 @@ if _TEXTUAL_OK:
                 self.notify("Details copied")
             except Exception as e:
                 self.notify(f"Copy failed: {e}")
-
         def action_diff(self):
             sha = self.session.get('sha256')
             if not sha or sha == '?':
@@ -1468,7 +1431,6 @@ if _TEXTUAL_OK:
                 self.query_one("#detail-md", Markdown).update("\n".join(md))
             except Exception as e:
                 self.notify(f"Diff failed: {e}")
-
         # ----------------------------------------------------------
         # Selection helper — T3
         # ----------------------------------------------------------
@@ -1489,7 +1451,6 @@ if _TEXTUAL_OK:
                     return addr
             self.notify("No function selected — press Enter on a function")
             return None
-
         # ----------------------------------------------------------
         # Annotations — T1
         # ----------------------------------------------------------
@@ -1498,7 +1459,6 @@ if _TEXTUAL_OK:
             if not addr:
                 return
             current = self._annotations.get_comment(self._sha, addr) or ''
-
             def on_close(value):
                 if value is None:
                     return
@@ -1506,18 +1466,15 @@ if _TEXTUAL_OK:
                 self.notify(f"Comment saved for {addr}")
                 if self.selected.get('type') == 'ranking':
                     self._show_ranking(self.selected)
-
             self.push_screen(
                 PromptScreen(f"Comment for {addr}", "note...", current),
                 on_close,
             )
-
         def action_rename_function(self):
             addr = self._require_selection()
             if not addr:
                 return
             current = self._annotations.get_name(self._sha, addr) or ''
-
             def on_close(value):
                 if value is None:
                     return
@@ -1526,12 +1483,10 @@ if _TEXTUAL_OK:
                 self._refresh_tree()
                 if self.selected.get('type') == 'ranking':
                     self._show_ranking(self.selected)
-
             self.push_screen(
                 PromptScreen(f"Rename {addr}", "new_name", current),
                 on_close,
             )
-
         def action_cycle_tag(self):
             addr = self._require_selection()
             if not addr:
@@ -1547,12 +1502,10 @@ if _TEXTUAL_OK:
             self._refresh_tree()
             if self.selected.get('type') == 'ranking':
                 self._show_ranking(self.selected)
-
         def action_add_line_comment(self):
             addr = self._require_selection()
             if not addr:
                 return
-
             def on_close(value):
                 if value is None:
                     return
@@ -1570,18 +1523,15 @@ if _TEXTUAL_OK:
                 self.notify(f"Line {line_no} comment saved")
                 if self.selected.get('type') == 'ranking':
                     self._show_ranking(self.selected)
-
             self.push_screen(
                 PromptScreen(f"Line comment for {addr} - <line>: <text>",
                              "5: decrypt loop", ""),
                 on_close,
             )
-
         def action_rename_var(self):
             addr = self._require_selection()
             if not addr:
                 return
-
             def on_close(value):
                 if value is None:
                     return
@@ -1597,13 +1547,11 @@ if _TEXTUAL_OK:
                 self.notify(f"Renamed var {old} -> {new}")
                 if self.selected.get('type') == 'ranking':
                     self._show_ranking(self.selected)
-
             self.push_screen(
                 PromptScreen(f"Var rename for {addr} - <old> <new>",
                              "arg_0 buffer", ""),
                 on_close,
             )
-
         # ----------------------------------------------------------
         # Go to function — address / #rank / name (Onda 17)
         # ----------------------------------------------------------
@@ -1636,7 +1584,6 @@ if _TEXTUAL_OK:
                     "0x1800011a4 | #3 | PlayGame", ""),
                 on_close,
             )
-
         # ----------------------------------------------------------
         # Yank + xrefs
         # ----------------------------------------------------------
@@ -1661,7 +1608,6 @@ if _TEXTUAL_OK:
                 self.notify(f"Yanked {len(rendered)} lines")
             except Exception as e:
                 self.notify(f"Clipboard failed: {e}")
-
         def action_show_xrefs(self):
             if not self.selected:
                 self.notify("Nothing selected")
@@ -1695,16 +1641,13 @@ if _TEXTUAL_OK:
                 name = self._display_name(c, fn.get('name', c) if fn else c)
                 md.append(f"- `{c}`  {name}")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
-
         # ----------------------------------------------------------
         # Sidebar panels (ASM / HEX) — multi-container
         # ----------------------------------------------------------
         def _asm_panels(self) -> List[str]:
             return ['#sidebar-asm-panel', '#stack-asm-panel']
-
         def _hex_panels(self) -> List[str]:
             return ['#sidebar-hex-panel', '#stack-hex-panel']
-
         def _format_disasm(self, addr: Optional[str]) -> str:
             if not addr:
                 return "(no function selected)"
@@ -1743,7 +1686,6 @@ if _TEXTUAL_OK:
                     line += f"  ; {cmt}"
                 lines.append(line)
             return '\n'.join(lines)
-
         def _format_hex(self, addr: Optional[str], n: int = 512) -> str:
             if not addr:
                 return "(no function selected)"
@@ -1778,7 +1720,6 @@ if _TEXTUAL_OK:
                     for b in chunk)
                 lines.append(f"{addr_int + i:08x}  {hex_padded} |{ascii_part}|")
             return '\n'.join(lines)
-
         def _render_disasm_for(self, addr: Optional[str]):
             if not self._panes_visible.get('asm'):
                 return
@@ -1789,7 +1730,6 @@ if _TEXTUAL_OK:
                     w.update(text)
                 except Exception:
                     pass
-
         def _render_hex_sidebar(self, addr: Optional[str], n: int = 512):
             if not self._panes_visible.get('hex'):
                 return
@@ -1800,7 +1740,6 @@ if _TEXTUAL_OK:
                     w.update(text)
                 except Exception:
                     pass
-
         # ----------------------------------------------------------
         # Pane toggles + layout rebuild
         # ----------------------------------------------------------
@@ -1810,7 +1749,6 @@ if _TEXTUAL_OK:
                 w.display = on
             except Exception:
                 pass
-
         # ----------------------------------------------------------
         # P6 + P5 + P8 — _rebuild_layout: grid 4x1, hide via cols
         # ----------------------------------------------------------
@@ -1825,12 +1763,10 @@ if _TEXTUAL_OK:
                     grid.remove_class(c)
                 except Exception:
                     pass
-
             show_sidebar = mode == 'sidebar' and (panes['asm'] or panes['hex'])
             show_stack = mode in ('bottom-v', 'bottom-h') and (
                 panes['asm'] or panes['hex'])
             center_visible = panes['detail'] or show_stack
-
             # Focus mode: all 0 except center
             if mode == 'focus':
                 cols = ["0", "1fr", "0", "0"]
@@ -1848,17 +1784,14 @@ if _TEXTUAL_OK:
                         cols.append("1fr")
                     else:
                         cols.append(str(fixed_width))
-
             # CRITICAL: keep grid 4x1 always. Hidden panes get column=0,
             # but stay display=True so Textual doesn't reflow the grid and
             # shift ioc into column 1.
             grid.styles.grid_size = "4 1"
             grid.styles.grid_columns = " ".join(cols)
-
             for wid in ('#chain-pane', '#center-pane',
                         '#sidebar-pane', '#ioc-pane'):
                 self._set_display(wid, True)
-
             # Sub-panes still use display (they live inside the
             # center/sidebar containers, not directly in the grid)
             try:
@@ -1871,7 +1804,6 @@ if _TEXTUAL_OK:
                 self._set_display(sel, panes['asm'])
             for sel in self._hex_panels():
                 self._set_display(sel, panes['hex'])
-
             # Mode classes
             if show_sidebar:
                 grid.add_class('sidebar-on')
@@ -1879,14 +1811,12 @@ if _TEXTUAL_OK:
                 grid.add_class('layout-bottom-v')
             elif mode == 'bottom-h':
                 grid.add_class('layout-bottom-h')
-
             # Re-render aux panels
             addr = self._get_selected_addr()
             if panes['asm']:
                 self._render_disasm_for(addr)
             if panes['hex']:
                 self._render_hex_sidebar(addr)
-
             # Defer IOC update — layout must settle before Markdown renders
             try:
                 self.call_after_refresh(self._update_ioc_pane)
@@ -1897,17 +1827,14 @@ if _TEXTUAL_OK:
                     pass
             except Exception:
                 pass
-
             # Focus safety
             try:
                 if self.focused is None:
                     self.query_one("#chain-tree", Tree).focus()
             except Exception:
                 pass
-
         def _count_visible(self) -> int:
             return sum(1 for v in self._panes_visible.values() if v)
-
         # ----------------------------------------------------------
         # P3 — _toggle_pane with exit-focus
         # ----------------------------------------------------------
@@ -1926,29 +1853,22 @@ if _TEXTUAL_OK:
                 state = "on" if self._panes_visible[name] else "off"
                 self.notify(f"{name}: {state}")
             self._rebuild_layout()
-
         def action_toggle_chain(self):
             self._toggle_pane('chain')
-
         def action_toggle_detail(self):
             self._toggle_pane('detail')
-
         def action_toggle_asm(self):
             self._toggle_pane('asm')
-
         def action_toggle_hex(self):
             self._toggle_pane('hex')
-
         def action_toggle_ioc(self):
             self._toggle_pane('ioc')
-
         def action_close_focused_pane(self):
             name = self._focused_pane_name()
             if not name:
                 self.notify("No pane focused")
                 return
             self._toggle_pane(name)
-
         # ----------------------------------------------------------
         # P4 — _focused_pane_name via ID map
         # ----------------------------------------------------------
@@ -1982,7 +1902,6 @@ if _TEXTUAL_OK:
                 except Exception:
                     break
             return None
-
         def action_cycle_layout(self):
             modes = ['sidebar', 'bottom-v', 'bottom-h', 'focus']
             try:
@@ -1992,7 +1911,6 @@ if _TEXTUAL_OK:
             self._layout_mode = modes[(idx + 1) % len(modes)]
             self.notify(f"Layout: {self._layout_mode}")
             self._rebuild_layout()
-
         # ----------------------------------------------------------
         # Resize (uses _focused_pane_name)
         # ----------------------------------------------------------
@@ -2025,7 +1943,6 @@ if _TEXTUAL_OK:
                 self._main_cols['chain'] = max(15, min(60,
                     self._main_cols['chain'] - delta))
             self._rebuild_layout()
-
         def _apply_stack_ratio(self):
             try:
                 stack = self.query_one('#stack-area')
@@ -2036,13 +1953,10 @@ if _TEXTUAL_OK:
                 self.notify(f"detail:stack = {d}:{s}")
             except Exception:
                 pass
-
         def action_resize_shrink(self):
             self._resize_pane(-5 if self._layout_mode == 'sidebar' else -1)
-
         def action_resize_grow(self):
             self._resize_pane(+5 if self._layout_mode == 'sidebar' else +1)
-
         # ----------------------------------------------------------
         # Full hex modal (unchanged API)
         # ----------------------------------------------------------
@@ -2052,7 +1966,6 @@ if _TEXTUAL_OK:
                 self.notify("No function selected")
                 return
             self.push_screen(HexScreen(self.analyzer, addr, size=512))
-
         # ----------------------------------------------------------
         # Exports — T14
         # ----------------------------------------------------------
@@ -2073,11 +1986,9 @@ if _TEXTUAL_OK:
                 return sub
             base.mkdir(parents=True, exist_ok=True)
             return base
-
         def _safe_name(self) -> str:
             name = self.session.get('binary_name', 'binary')
             return re.sub(r'[^A-Za-z0-9_.-]', '_', name)
-
         def _has_annotations(self) -> bool:
             if self._sha == '?':
                 return False
@@ -2085,13 +1996,11 @@ if _TEXTUAL_OK:
                 return bool(self._annotations.all_for(self._sha))
             except Exception:
                 return False
-
         def _export_guard(self) -> bool:
             if not self._has_annotations():
                 self.notify("Nothing to export — no annotations yet")
                 return False
             return True
-
         def action_export_txt(self):
             if not self._export_guard():
                 return
@@ -2103,7 +2012,6 @@ if _TEXTUAL_OK:
                 self.notify(f"Saved {path.name}")
             except Exception as e:
                 self.notify(f"Export failed: {e}")
-
         def action_export_c(self):
             if not self._export_guard():
                 return
@@ -2115,7 +2023,6 @@ if _TEXTUAL_OK:
                 self.notify(f"Saved {path.name}")
             except Exception as e:
                 self.notify(f"Export failed: {e}")
-
         def action_export_r2(self):
             if not self._export_guard():
                 return
@@ -2126,7 +2033,6 @@ if _TEXTUAL_OK:
                 self.notify(f"Saved {path.name}")
             except Exception as e:
                 self.notify(f"Export failed: {e}")
-
         def action_export_ghidra(self):
             if not self._export_guard():
                 return
@@ -2138,7 +2044,6 @@ if _TEXTUAL_OK:
                 self.notify(f"Saved {path.name}")
             except Exception as e:
                 self.notify(f"Export failed: {e}")
-
         # ----------------------------------------------------------
         # Editor integration
         # ----------------------------------------------------------
@@ -2160,13 +2065,11 @@ if _TEXTUAL_OK:
                 if found:
                     return found
             return None
-
         def _resolve_editor_args(self) -> List[str]:
             raw = self._rpda_config.get('editor_args') or []
             if not isinstance(raw, list):
                 return []
             return [str(a) for a in raw]
-
         def _get_selected_addr(self) -> Optional[str]:
             try:
                 tree = self.query_one("#chain-tree", Tree)
@@ -2178,7 +2081,6 @@ if _TEXTUAL_OK:
             if self.selected and self.selected.get('type') == 'ranking':
                 return self.selected.get('address')
             return None
-
         def action_open_in_editor(self):
             addr = self._get_selected_addr()
             try:
@@ -2224,26 +2126,22 @@ if _TEXTUAL_OK:
                 self.notify(f"Editor not found: {editor}")
             except Exception as e:
                 self.notify(f"Editor failed: {e}")
-
         def action_import_from_editor(self):
             import datetime as _dt
             debug_path = Path.home() / '.rpda' / 'import_debug.log'
             debug_path.parent.mkdir(parents=True, exist_ok=True)
-
             def _log(msg):
                 try:
                     with debug_path.open('a', encoding='utf-8') as f:
                         f.write(f"[{_dt.datetime.now().isoformat()}] {msg}\n")
                 except Exception:
                     pass
-
             _log("=" * 60)
             _log("action_import_from_editor CALLED")
             _log(f"  _editor_last_path = {self._editor_last_path!r}")
             _log(f"  _editor_single_addr = {self._editor_single_addr!r}")
             _log(f"  _sha = {self._sha!r}")
             _log(f"  selected = {self.selected!r}")
-
             path = None
             # Route to .asm importer if we just exported an asm/hex file
             if (self._editor_asm_last_path
@@ -2267,7 +2165,6 @@ if _TEXTUAL_OK:
                         return
                 # .hex has no import path (bytes are read-only) — fallthrough
                 # to the normal .c path if any exists, otherwise notify
-
             source = None
             try:
                 if (self._editor_last_path
@@ -2276,7 +2173,6 @@ if _TEXTUAL_OK:
                     source = "editor_last_path"
             except Exception as e:
                 _log(f"  check editor_last_path failed: {e}")
-
             if not path:
                 try:
                     full = (self._export_dir()
@@ -2287,7 +2183,6 @@ if _TEXTUAL_OK:
                         source = "full_export"
                 except Exception as e:
                     _log(f"  fallback1 failed: {e}")
-
             if not path:
                 try:
                     export_dir = self._export_dir()
@@ -2311,13 +2206,11 @@ if _TEXTUAL_OK:
                                     self._editor_single_addr = cand
                 except Exception as e:
                     _log(f"  fallback2 failed: {e}")
-
             _log(f"  chosen path = {path!r} (source={source})")
             if not path:
                 _log("  ABORT: no .c file found")
                 self.notify("No .c file to import — press O first")
                 return
-
             target_addr = self._editor_single_addr
             if not target_addr and self.selected \
                     and self.selected.get('type') == 'ranking':
@@ -2328,7 +2221,6 @@ if _TEXTUAL_OK:
                 _log(f"  first 200 chars: {path.read_text(encoding='utf-8', errors='ignore')[:200]!r}")
             except Exception as e:
                 _log(f"  preview failed: {e}")
-
             try:
                 _log("  calling import_c...")
                 n = self._annotations.import_c(
@@ -2340,11 +2232,9 @@ if _TEXTUAL_OK:
                 _log(traceback.format_exc())
                 self.notify(f"Import failed: {e}")
                 return
-
             self.notify(f"Reimported {n} function(s) from {path.name}")
             _log(f"  notify: Reimported {n} from {path.name}")
             self._refresh_tree()
-
             if target_addr:
                 for item in self.session['ranking']:
                     if item.get('address') == target_addr:
@@ -2369,7 +2259,6 @@ if _TEXTUAL_OK:
                 }
                 self._show_ranking(self.selected)
                 _log(f"  jumped to first ranking item {item['address']}")
-
         def action_open_sidebar_in_editor(self):
             addr = self._get_selected_addr()
             if not addr:
@@ -2481,7 +2370,6 @@ if _TEXTUAL_OK:
                 self.notify(f"Editor not found: {editor}")
             except Exception as e:
                 self.notify(f"Editor failed: {e}")
-
         def action_open_scratch_editor(self):
             """Open an empty scratch file in the external editor."""
             scratch = self._export_dir() / f"{self._safe_name()}_scratch.txt"
@@ -2511,13 +2399,12 @@ if _TEXTUAL_OK:
                 self.notify(f"Editor not found: {editor}")
             except Exception as e:
                 self.notify(f"Editor failed: {e}")
-
-
 # ----------------------------------------------------------------------
 # Public entrypoint
 # ----------------------------------------------------------------------
 def run_tui(analysis_results: Dict, analyzer=None,
-            editor: Optional[str] = None) -> int:
+            editor: Optional[str] = None,
+            mode: str = 'auto') -> int:
     """Run the TUI. Returns 0 on success, 1 on failure."""
     if not _TEXTUAL_OK:
         print("Error: textual not installed.")
@@ -2525,6 +2412,7 @@ def run_tui(analysis_results: Dict, analyzer=None,
         return 1
     try:
         session = _prepare_session(analysis_results, analyzer)
+        session['mode'] = mode
         app = RpdaApp(session, analysis_results, analyzer)
         if editor:
             app._cli_editor = editor

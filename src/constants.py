@@ -294,3 +294,180 @@ DEFAULT_PLAYBOOKS: Dict = {
     ]
 }
 
+# ======================================================================
+# Onda 17 — Delivery 1: entry chain (Eixo A) + origin classification (Eixo F)
+# ======================================================================
+# Symbol names → role in the startup chain (lowercased keys, matched on
+# the short name after stripping module prefixes like sym./dbg./fcn.).
+ENTRY_CHAIN_SYMBOLS = {
+    # CRT startup (usually 1-3 hops from PE entry)
+    '__scrt_common_main_seh': 'crt_startup',
+    '__scrt_common_main':     'crt_startup',
+    'maincrtstartup':         'crt_startup',
+    'wmaincrtstartup':        'crt_startup',
+    'winmaincrtstartup':      'crt_startup',
+    'wwinmaincrtstartup':     'crt_startup',
+    '__libc_start_main':      'crt_startup',
+    '__libc_csu_init':        'crt_startup',
+    'invoke_main':            'crt_main_thunk',
+    '__scrt_invoke_main':     'crt_main_thunk',
+    # Application entry (last hop)
+    'main':     'app_entry',
+    'wmain':    'app_entry',
+    'winmain':  'app_entry',
+    'wwinmain': 'app_entry',
+    # DLL entry
+    'dllmain':           'dll_entry',
+    '_dllmain':          'dll_entry',
+    'dllentrypoint':     'dll_entry',
+    '_dllmaincrtstartup': 'crt_startup',
+}
+ENTRY_CHAIN_MAX_DEPTH = 12
+# Origin: CRT name patterns (Eixo F). Ordered from strongest to weakest;
+# first match wins in fast mode.
+CRT_NAME_PATTERNS = [
+    r'^__scrt_', r'^__crt_', r'^__security_', r'^_security_init',
+    r'^_initterm', r'^_initterm_e',
+    r'^__libc_', r'^_start$', r'^__start$',
+    r'^(?:w?maincrtstartup|w?winmaincrtstartup)$',
+    r'^__mingw_', r'^__gcc_',
+    r'^entry0?$',                    # PE entry stub
+    r'^_(?:init|fini|initterm)$',
+    r'^_(?:malloc|free|heap|mem|str|wcs|sprintf|snprintf|printf|scanf'
+    r'|fopen|fclose|fread|fwrite)',
+]
+# Origin: third-party library name patterns (Eixo F).
+LIBRARY_PATTERNS = {
+    'openssl':  [r'^SSL_', r'^EVP_', r'^BIO_', r'^X509_', r'^CRYPTO_',
+                 r'^RSA_', r'^EC_', r'^BN_', r'^HMAC_', r'^SHA1_', r'^SHA256_',
+                 r'^AES_', r'^RAND_', r'^ERR_'],
+    'zlib':     [r'^inflate', r'^deflate', r'^compress', r'^uncompress',
+                 r'^zlib', r'^crc32', r'^adler32'],
+    'libpng':   [r'^png_'],
+    'libjpeg':  [r'^jpeg_', r'^jinit_', r'^jdiv_round_up'],
+    'sqlite':   [r'^sqlite3_'],
+    'curl':     [r'^curl_'],
+    'pcre':     [r'^pcre_', r'^pcre2_'],
+    'lzma':     [r'^lzma_', r'^Lzma'],
+    'bzip2':    [r'^BZ2_', r'^BZ_'],
+    'libssh':   [r'^ssh_', r'^SSH_'],
+    'libxml':   [r'^xml[A-Z]', r'^xmlParse', r'^xmlRead'],
+    'libxslt':  [r'^xslt'],
+    'protobuf': [r'^google::protobuf', r'^_ZN6google8protobuf'],
+}
+# Origin: high-level framework name patterns (Eixo F).
+FRAMEWORK_PATTERNS = {
+    'qt':         [r'^qt_', r'^_ZN.*?6Q[A-Z]', r'^_ZNK.*?6Q[A-Z]',
+                   r'QtCore', r'QtGui', r'QtWidgets', r'QtNetwork'],
+    'mfc':        [r'^_?Afx', r'^CWnd::', r'^CMFC', r'^CDialog'],
+    'atl':        [r'^_?Atl', r'^CAtl'],
+    'cef':        [r'^cef_', r'^Cef[A-Z]', r'Chromium', r'CefBrowser'],
+    'chromium':   [r'^_ZN7content', r'^base::', r'^_ZN4base'],
+    'v8':         [r'^v8::', r'^_ZN2v8'],
+    'skia':       [r'^sk_', r'^Sk[A-Z]'],
+    'cocos':      [r'^cocos2d'],
+    'boost':      [r'^boost::', r'^_ZN5boost'],
+    'wxwidgets':  [r'^wx[A-Z]', r'^wxWidgets'],
+    'electron':   [r'^_ZN8electron', r'^electron::'],
+    'dotnet':     [r'^System\.', r'^Microsoft\.', r'^mscorlib'],
+    'go_runtime': [r'^runtime\.', r'^internal/', r'^syscall\.'],
+    'rust_std':   [r'^std::', r'^core::', r'^alloc::', r'^_ZN3std'],
+}
+# Order used by fast mode (first match wins).
+ORIGIN_PRIORITY_FAST = ('crt', 'framework', 'library', 'app', 'unknown')
+# Capability families (Eixo C — used in Delivery 2 but defined here so both
+# deliveries share the source of truth).
+CAPABILITY_FAMILIES = {
+    'NETWORK': [
+        'socket', 'connect', 'send', 'recv', 'sendto', 'recvfrom',
+        'WinHttpOpen', 'WinHttpConnect', 'WinHttpSendRequest',
+        'InternetOpenW', 'InternetOpenA', 'InternetOpenUrlW', 'InternetOpenUrlA',
+        'InternetConnectW', 'InternetConnectA', 'HttpOpenRequest',
+        'URLDownloadToFile', 'URLDownloadToCacheFile',
+        'getaddrinfo', 'gethostbyname',
+        'WSAStartup', 'WSASocket',
+        'inet_addr', 'inet_ntoa', 'htons', 'ntohs',
+    ],
+    'FILE_IO': [
+        'CreateFileW', 'CreateFileA', 'CreateFile2',
+        'ReadFile', 'WriteFile', 'ReadFileEx', 'WriteFileEx',
+        'DeleteFileW', 'DeleteFileA', 'CopyFileW', 'CopyFileA',
+        'MoveFileW', 'MoveFileA', 'MoveFileExW',
+        'FindFirstFileW', 'FindNextFileW',
+        'SetFileAttributesW', 'GetFileAttributesW',
+        'fopen', 'fread', 'fwrite', 'fclose', 'open', 'read', 'write',
+    ],
+    'CRYPTO': [
+        'CryptEncrypt', 'CryptDecrypt', 'CryptHashData', 'CryptAcquireContext',
+        'BCryptEncrypt', 'BCryptDecrypt', 'BCryptGenerateSymmetricKey',
+        'BCryptHashData', 'BCryptOpenAlgorithmProvider',
+        'EVP_EncryptInit', 'EVP_DecryptInit', 'EVP_DigestInit',
+        'AES_encrypt', 'AES_decrypt', 'RSA_public_encrypt', 'RSA_private_decrypt',
+        'SHA256_Init', 'SHA256_Update', 'SHA256_Final',
+        'MD5_Init', 'MD5_Update', 'MD5_Final',
+    ],
+    'REGISTRY': [
+        'RegOpenKeyExW', 'RegOpenKeyExA', 'RegCreateKeyExW', 'RegCreateKeyExA',
+        'RegSetValueExW', 'RegSetValueExA', 'RegQueryValueExW', 'RegQueryValueExA',
+        'RegDeleteKeyW', 'RegDeleteValueW',
+        'RegEnumKeyExW', 'RegEnumValueW',
+    ],
+    'PROCESS': [
+        'CreateProcessW', 'CreateProcessA', 'CreateProcessAsUserW',
+        'ShellExecuteW', 'ShellExecuteA', 'ShellExecuteExW',
+        'WinExec',
+        'OpenProcess', 'TerminateProcess', 'ExitProcess',
+        'GetCurrentProcess', 'GetCurrentProcessId',
+        'CreateThread', 'CreateRemoteThread', 'ResumeThread',
+    ],
+    'LOADER': [
+        'LoadLibraryW', 'LoadLibraryA', 'LoadLibraryExW', 'LoadLibraryExA',
+        'GetProcAddress', 'FreeLibrary',
+        'LdrLoadDll', 'LdrGetProcedureAddress',
+        'dlopen', 'dlsym', 'dlclose',
+    ],
+    'GUI': [
+        'CreateWindowExW', 'CreateWindowExA', 'RegisterClassExW', 'RegisterClassExA',
+        'ShowWindow', 'UpdateWindow', 'SetWindowTextW', 'GetWindowTextW',
+        'MessageBoxW', 'MessageBoxA', 'DialogBoxParamW', 'CreateDialogParamW',
+        'GetMessageW', 'DispatchMessageW', 'TranslateMessage',
+        'PostMessageW', 'SendMessageW',
+    ],
+    'IPC': [
+        'CreateMutexW', 'CreateMutexA', 'OpenMutexW', 'OpenMutexA',
+        'CreateEventW', 'CreateEventA', 'OpenEventW', 'OpenEventA',
+        'CreateSemaphoreW', 'CreateSemaphoreA',
+        'CreatePipe', 'CreateNamedPipeW', 'CreateNamedPipeA',
+        'ConnectNamedPipe', 'WaitNamedPipe',
+        'MapViewOfFile', 'CreateFileMappingW', 'CreateFileMappingA',
+    ],
+    'DEBUG': [
+        'IsDebuggerPresent', 'CheckRemoteDebuggerPresent',
+        'NtQueryInformationProcess', 'OutputDebugStringW', 'OutputDebugStringA',
+        'DebugActiveProcess', 'WaitForDebugEvent',
+        'ptrace',
+    ],
+    'ANTI_ANALYSIS': [
+        'GetTickCount', 'QueryPerformanceCounter',
+        'GetSystemTime', 'GetLocalTime',
+        'GetComputerNameW', 'GetUserNameW',
+        'GetVolumeInformationW',
+        'IsProcessorFeaturePresent',
+    ],
+    'INJECTION': [
+        'OpenProcess', 'VirtualAllocEx', 'WriteProcessMemory',
+        'CreateRemoteThread', 'NtCreateThreadEx', 'QueueUserAPC',
+        'SetThreadContext', 'NtUnmapViewOfSection', 'process_vm_writev',
+    ],
+    'PERSISTENCE': [
+        'RegSetValueExW', 'RegCreateKeyExW', 'RegSetValueExA', 'RegCreateKeyExA',
+        'CreateServiceW', 'CreateServiceA', 'ChangeServiceConfigW',
+        'StartServiceW', 'StartServiceA',
+    ],
+    'CREDENTIALS': [
+        'CryptUnprotectData', 'CryptProtectData',
+        'LsaOpenPolicy', 'LsaEnumerateLogonSessions',
+        'SamQueryInformationUser',
+    ],
+}
+

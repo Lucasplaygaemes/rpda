@@ -55,6 +55,11 @@ class FunctionAnalysis:
     metadata_token: Optional[str] = None
     is_entrypoint: bool = False
     analysis_error: Optional[str] = None
+    # Onda 17 — Delivery 1 (Eixo F)
+    origin: str = 'unknown'          # 'crt' | 'framework' | 'library' | 'app' | 'unknown'
+    origin_confidence: float = 0.0   # 0.0-1.0
+    origin_evidence: List[str] = field(default_factory=list)
+    framework_name: Optional[str] = None
 @dataclass
 class PlaybookMatch:
     name: str

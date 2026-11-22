@@ -684,107 +684,112 @@ class RadareMixin:
         return {'forward': dict(graph['forward']),
                 'reverse': dict(graph['reverse'])}
     def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
-            if (getattr(self, 'profile', {}).get('language') == 'dotnet'
-                    and getattr(self, '_managed_analysis', None)
-                    and not self._managed_analysis.get('error')):
-                entry = getattr(self, '_managed_entry_addr', None)
-                if entry:
-                    self._analysis_entry_addr = entry
-                    reachable = {entry}
-                    queue = deque([entry])
-                    while queue:
-                        current = queue.popleft()
-                        for target in self._call_graph['forward'].get(current, set()):
-                            if target not in reachable:
-                                reachable.add(target)
-                                queue.append(target)
-                    self._entry_nodes = {entry}
-                    logger.info(
-                        f"Managed entry point: "
-                        f"{(self._managed_analysis.get('entrypoint') or {}).get('name')} "
-                        f"@ {entry}; {len(reachable)} method-body addresses reachable")
-                    return reachable
-                self._analysis_entry_addr = None
-                self._entry_nodes = set()
-                all_methods = {
-                    self._normalize_addr(function.get('addr'))
-                    for function in functions if function.get('addr')
-                }
-                logger.warning(
-                    ".NET assembly has no managed entry method; "
-                    "treating methods as library entry points")
-                return all_methods
-            entries = set()
-            pe_entry_addr: Optional[str] = None
-            by_name: Dict[str, str] = {}
-            for f in functions:
-                n = f.get('name')
-                a = self._normalize_addr(f.get('addr'))
-                if n and a:
-                    by_name[n] = a
-            entry_re = re.compile(
-                r'^(?:sym\.|dbg\.|imp\.|fcn\.|reloc\.)?'
-                r'(main|_start|start|WinMain|wmain|entry0?|entry|init)$',
-                re.IGNORECASE)
-            for fname, faddr in by_name.items():
-                if entry_re.match(fname):
-                    entries.add(faddr)
-            # Entry points via iej — first one is the real PE entry
-            try:
-                raw = self._execute_radare2_command('iej')
-                if raw:
-                    entries_json = json.loads(raw)
-                    if isinstance(entries_json, list):
-                        for e in entries_json:
-                            if isinstance(e, dict):
-                                v = e.get('vaddr') or e.get('paddr')
-                                norm = self._normalize_addr(v)
-                                if norm:
-                                    entries.add(norm)
-                                    if pe_entry_addr is None:
-                                        pe_entry_addr = norm
-            except Exception:
-                pass
-            try:
-                raw = self._execute_radare2_command('iEj')
-                if raw:
-                    exps = json.loads(raw)
-                    if isinstance(exps, list):
-                        for e in exps:
-                            if isinstance(e, dict):
-                                v = e.get('vaddr') or e.get('addr')
-                                norm = self._normalize_addr(v)
-                                if norm:
-                                    entries.add(norm)
-            except Exception:
-                pass
-            # Store PE entry (may be None for exotic binaries)
-            if pe_entry_addr:
-                self._pe_entry_addr = pe_entry_addr
-            edges_count = sum(len(v) for v in self._call_graph['forward'].values())
-            n_funcs = len([f for f in functions if f.get('addr')])
-            if not entries:
-                logger.warning("No entry point recognized; assuming all reachable")
-                self._entry_nodes = set()
-                return {self._normalize_addr(f.get('addr')) for f in functions
-                        if f.get('addr')}
-            if edges_count == 0 and n_funcs > 5:
-                logger.warning(
-                    f"Empty call graph ({n_funcs} functions, 0 edges); "
-                    f"assuming all reachable")
-                self._entry_nodes = set()
-                return {self._normalize_addr(f.get('addr')) for f in functions
-                        if f.get('addr')}
-            reachable = set(entries)
-            queue = deque(entries)
-            while queue:
-                cur = queue.popleft()
-                for nxt in self._call_graph['forward'].get(cur, set()):
-                    if nxt not in reachable:
-                        reachable.add(nxt)
-                        queue.append(nxt)
-            self._entry_nodes = entries
-            return reachable
+        if (getattr(self, 'profile', {}).get('language') == 'dotnet'
+                and getattr(self, '_managed_analysis', None)
+                and not self._managed_analysis.get('error')):
+            entry = getattr(self, '_managed_entry_addr', None)
+            if entry:
+                self._analysis_entry_addr = entry
+                reachable = {entry}
+                queue = deque([entry])
+                while queue:
+                    current = queue.popleft()
+                    for target in self._call_graph['forward'].get(current, set()):
+                        if target not in reachable:
+                            reachable.add(target)
+                            queue.append(target)
+                self._entry_nodes = {entry}
+                logger.info(
+                    f"Managed entry point: "
+                    f"{(self._managed_analysis.get('entrypoint') or {}).get('name')} "
+                    f"@ {entry}; {len(reachable)} method-body addresses reachable")
+                return reachable
+            self._analysis_entry_addr = None
+            self._entry_nodes = set()
+            all_methods = {
+                self._normalize_addr(function.get('addr'))
+                for function in functions if function.get('addr')
+            }
+            logger.warning(
+                ".NET assembly has no managed entry method; "
+                "treating methods as library entry points")
+            return all_methods
+        entries = set()
+        pe_entry_addr: Optional[str] = None
+        by_name: Dict[str, str] = {}
+        for f in functions:
+            n = f.get('name')
+            a = self._normalize_addr(f.get('addr'))
+            if n and a:
+                by_name[n] = a
+        entry_re = re.compile(
+            r'^(?:sym\.|dbg\.|imp\.|fcn\.|reloc\.)?'
+            r'(main|_start|start|WinMain|wmain|entry0?|entry|init)$',
+            re.IGNORECASE)
+        for fname, faddr in by_name.items():
+            if entry_re.match(fname):
+                entries.add(faddr)
+        # Entry points via iej — first one is the real PE entry
+        try:
+            raw = self._execute_radare2_command('iej')
+            if raw:
+                entries_json = json.loads(raw)
+                if isinstance(entries_json, list):
+                    for e in entries_json:
+                        if isinstance(e, dict):
+                            v = e.get('vaddr') or e.get('paddr')
+                            norm = self._normalize_addr(v)
+                            if norm:
+                                entries.add(norm)
+                                if pe_entry_addr is None:
+                                    pe_entry_addr = norm
+        except Exception:
+            pass
+        try:
+            raw = self._execute_radare2_command('iEj')
+            if raw:
+                exps = json.loads(raw)
+                if isinstance(exps, list):
+                    for e in exps:
+                        if isinstance(e, dict):
+                            v = e.get('vaddr') or e.get('addr')
+                            norm = self._normalize_addr(v)
+                            if norm:
+                                entries.add(norm)
+        except Exception:
+            pass
+        # Store PE entry (may be None for exotic binaries)
+        if pe_entry_addr:
+            self._pe_entry_addr = pe_entry_addr
+        # Eixo A: if _resolve_winmain already set an analysis entry
+        # (WinMain/DllMain), add it as an additional BFS root.
+        analysis_root = getattr(self, '_analysis_entry_addr', None)
+        if analysis_root:
+            entries.add(analysis_root)
+        edges_count = sum(len(v) for v in self._call_graph['forward'].values())
+        n_funcs = len([f for f in functions if f.get('addr')])
+        if not entries:
+            logger.warning("No entry point recognized; assuming all reachable")
+            self._entry_nodes = set()
+            return {self._normalize_addr(f.get('addr')) for f in functions
+                    if f.get('addr')}
+        if edges_count == 0 and n_funcs > 5:
+            logger.warning(
+                f"Empty call graph ({n_funcs} functions, 0 edges); "
+                f"assuming all reachable")
+            self._entry_nodes = set()
+            return {self._normalize_addr(f.get('addr')) for f in functions
+                    if f.get('addr')}
+        reachable = set(entries)
+        queue = deque(entries)
+        while queue:
+            cur = queue.popleft()
+            for nxt in self._call_graph['forward'].get(cur, set()):
+                if nxt not in reachable:
+                    reachable.add(nxt)
+                    queue.append(nxt)
+        self._entry_nodes = entries
+        return reachable
     def _compute_paths_to_entry(self, max_depth: int = 15
                                 ) -> Dict[str, Tuple[int, List[str]]]:
         """BFS from the PE entry point -> (distance, shortest_path) per function.
@@ -824,6 +829,276 @@ class RadareMixin:
                 result[nxt] = (depth + 1, new_path)
                 queue.append((nxt, depth + 1, new_path))
         return result
+    # ------------------------------------------------------------------
+    # Onda 17 — Delivery 1: Eixo A (entry chain) + Eixo F (origin)
+    # ------------------------------------------------------------------
+    def _get_entrypoint_hex(self) -> Optional[str]:
+        """Return the PE entry point as a normalized hex string."""
+        try:
+            ep = self._get_entrypoint()
+            if ep is not None:
+                return hex(ep) if isinstance(ep, int) else str(ep)
+        except Exception:
+            pass
+        return None
+    def _get_function_name(self, addr) -> Optional[str]:
+        """Look up a function name from _functions_cache by address."""
+        if not self._functions_cache:
+            return None
+        target = self._normalize_addr(addr)
+        if not target:
+            return None
+        for f in self._functions_cache:
+            if self._normalize_addr(f.get('addr')) == target:
+                return f.get('name')
+        return None
+    def _shortest_path(self, src, dst, max_depth: int = 12) -> List[str]:
+        """BFS shortest path in the call graph. Returns [] if unreachable."""
+        if not self._call_graph:
+            return []
+        src_n = self._normalize_addr(src)
+        dst_n = self._normalize_addr(dst)
+        if not src_n or not dst_n:
+            return []
+        if src_n == dst_n:
+            return [src_n]
+        forward = self._call_graph.get('forward', {})
+        queue: deque = deque([(src_n, [src_n])])
+        visited = {src_n}
+        while queue:
+            cur, path = queue.popleft()
+            if len(path) > max_depth:
+                continue
+            for nxt in forward.get(cur, set()):
+                if nxt == dst_n:
+                    return path + [nxt]
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append((nxt, path + [nxt]))
+        return []
+    def _heuristic_winmain(self, pe_entry, max_depth: int = 5) -> Optional[str]:
+        """Stripped-binary fallback: follow the lowest-caller-count call at each
+        hop from the PE entry. The path CRT -> main_thunk -> WinMain typically
+        has each hop called by exactly one function until WinMain itself.
+        """
+        if not self._call_graph or not pe_entry:
+            return None
+        forward = self._call_graph.get('forward', {})
+        reverse = self._call_graph.get('reverse', {})
+        cur = self._normalize_addr(pe_entry)
+        for _ in range(max_depth):
+            nexts = forward.get(cur, set())
+            if not nexts:
+                return None
+            scored = sorted((len(reverse.get(nxt, [])), nxt) for nxt in nexts)
+            cur = scored[0][1]
+            try:
+                metrics = self._get_function_metrics(cur)
+            except Exception:
+                metrics = {}
+            cc = metrics.get('cc', 0) or 0
+            nargs = metrics.get('nargs', 0) or 0
+            if (cc > 3 and nargs >= 3) or cc > 8:
+                return cur
+        return cur if cur != self._normalize_addr(pe_entry) else None
+    def _resolve_winmain(self) -> Dict:
+        """Resolve the real application entry point via the startup chain.
+        Returns:
+          chain: [{addr, name, role, hop}, ...]
+          winmain_addr: str | None
+          kind: 'msvc'|'mingw'|'elf'|'dll'|'heuristic'|'unknown'
+        """
+        result = {'chain': [], 'winmain_addr': None, 'kind': 'unknown'}
+        funcs = self._get_functions() or []
+        by_short: Dict[str, str] = {}
+        for f in funcs:
+            n = f.get('name') or ''
+            short = n.split('.')[-1].lower()
+            addr = self._normalize_addr(f.get('addr'))
+            if short and addr and short not in by_short:
+                by_short[short] = addr
+        app_entry = None
+        kind = 'unknown'
+        # 1. PE EXE startup
+        for cand in ('winmain', 'wwinmain', 'main', 'wmain'):
+            if cand in by_short:
+                app_entry = by_short[cand]
+                kind = 'msvc'
+                if '__mingw' in ' '.join(by_short.keys()):
+                    kind = 'mingw'
+                break
+        # 2. PE DLL
+        if not app_entry:
+            for cand in ('dllmain', '_dllmain', 'dllentrypoint'):
+                if cand in by_short:
+                    app_entry = by_short[cand]
+                    kind = 'dll'
+                    break
+        # 3. Heuristic fallback (only for PE EXE, not DLL)
+        if not app_entry:
+            is_dll = False
+            try:
+                info_raw = self._execute_radare2_command('iIj')
+                info = json.loads(info_raw) if info_raw else {}
+                inner = info.get('info') if isinstance(info.get('info'), dict) else info
+                bintype = str(inner.get('bintype') or '').lower()
+                is_dll = 'dll' in bintype
+            except Exception:
+                pass
+            if not is_dll:
+                pe_entry = self._pe_entry_addr or self._get_entrypoint_hex()
+                if pe_entry:
+                    h = self._heuristic_winmain(pe_entry)
+                    if h:
+                        app_entry = h
+                        kind = 'heuristic'
+        # Build chain via BFS from PE entry to app entry
+        pe_entry = self._pe_entry_addr or self._get_entrypoint_hex()
+        chain: List[Dict] = []
+        if pe_entry and app_entry:
+            path = self._shortest_path(pe_entry, app_entry)
+            for i, a in enumerate(path):
+                nm = self._get_function_name(a) or a
+                if i == 0:
+                    role = 'entry'
+                elif i == len(path) - 1:
+                    role = 'dll_entry' if kind == 'dll' else 'app_entry'
+                else:
+                    short = (nm.split('.')[-1] or '').lower()
+                    role = ENTRY_CHAIN_SYMBOLS.get(short, 'intermediate')
+                chain.append({'addr': a, 'name': nm, 'role': role, 'hop': i})
+        if chain:
+            logger.info(
+                f"Entry chain: {len(chain)} hops ({kind}); "
+                f"app_entry={self._get_function_name(app_entry) if app_entry else 'none'}")
+        result['chain'] = chain
+        result['winmain_addr'] = app_entry
+        result['kind'] = kind
+        return result
+    def _classify_function_origin(self, func_name: str, func_addr: str,
+                                  complexity: int = 0,
+                                  is_entry_chain: bool = False,
+                                  hop_from_entry: Optional[int] = None,
+                                  call_count: int = 0,
+                                  mode: str = 'fast') -> Dict:
+        """Return {origin, confidence, evidence, framework_name, all_scores}."""
+        name = (func_name or '').split('.')[-1]
+        name_lower = name.lower()
+        cc = complexity or 0
+        # FAST: first match wins (crt > framework > library > app > unknown)
+        if mode == 'fast':
+            for pat in CRT_NAME_PATTERNS:
+                if re.search(pat, name_lower, re.IGNORECASE):
+                    return {'origin': 'crt', 'confidence': 0.85,
+                            'evidence': [f"CRT name: {pat}"],
+                            'framework_name': None, 'all_scores': None}
+            for fw, pats in FRAMEWORK_PATTERNS.items():
+                for pat in pats:
+                    if re.search(pat, name, re.IGNORECASE):
+                        return {'origin': 'framework', 'confidence': 0.85,
+                                'evidence': [f"{fw}: {pat}"],
+                                'framework_name': fw, 'all_scores': None}
+            if call_count > 100:
+                return {'origin': 'framework', 'confidence': 0.55,
+                        'evidence': [f"hub function ({call_count} callers)"],
+                        'framework_name': 'generic_hub', 'all_scores': None}
+            for lib, pats in LIBRARY_PATTERNS.items():
+                for pat in pats:
+                    if re.search(pat, name, re.IGNORECASE):
+                        return {'origin': 'library', 'confidence': 0.75,
+                                'evidence': [f"{lib}: {pat}"],
+                                'framework_name': None, 'all_scores': None}
+            if is_entry_chain:
+                return {'origin': 'app', 'confidence': 0.9,
+                        'evidence': ["in entry chain"],
+                        'framework_name': None, 'all_scores': None}
+            if hop_from_entry is not None and hop_from_entry <= 3:
+                return {'origin': 'app', 'confidence': 0.65,
+                        'evidence': [f"{hop_from_entry} hops from entry"],
+                        'framework_name': None, 'all_scores': None}
+            if call_count <= 2 and cc >= 5:
+                return {'origin': 'app', 'confidence': 0.55,
+                        'evidence': [f"leaf (callers={call_count}, cc={cc})"],
+                        'framework_name': None, 'all_scores': None}
+            return {'origin': 'unknown', 'confidence': 0.3,
+                    'evidence': ["no strong pattern"],
+                    'framework_name': None, 'all_scores': None}
+        # DEEP: evaluate all scores and rank
+        scores = {'crt': 0.0, 'framework': 0.0, 'library': 0.0,
+                  'app': 0.0, 'unknown': 0.1}
+        evid = {k: [] for k in scores}
+        fw_name = None
+        for pat in CRT_NAME_PATTERNS:
+            if re.search(pat, name_lower, re.IGNORECASE):
+                scores['crt'] += 0.8
+                evid['crt'].append(f"CRT name: {pat}")
+                break
+        for fw, pats in FRAMEWORK_PATTERNS.items():
+            for pat in pats:
+                if re.search(pat, name, re.IGNORECASE):
+                    scores['framework'] += 0.7
+                    evid['framework'].append(f"{fw}: {pat}")
+                    if fw_name is None:
+                        fw_name = fw
+                    break
+        for lib, pats in LIBRARY_PATTERNS.items():
+            for pat in pats:
+                if re.search(pat, name, re.IGNORECASE):
+                    scores['library'] += 0.65
+                    evid['library'].append(f"{lib}: {pat}")
+                    break
+        if call_count > 100:
+            scores['framework'] += 0.5
+            evid['framework'].append(f"hub ({call_count} callers)")
+        elif call_count > 50:
+            scores['framework'] += 0.3
+            evid['framework'].append(f"reused ({call_count} callers)")
+        if is_entry_chain:
+            scores['app'] += 0.9
+            evid['app'].append("in entry chain")
+        if hop_from_entry is not None and 0 < hop_from_entry <= 3:
+            scores['app'] += 0.3
+            evid['app'].append(f"{hop_from_entry} hops")
+        if call_count <= 2 and cc >= 5:
+            scores['app'] += 0.35
+            evid['app'].append(f"leaf (cc={cc})")
+        if cc > 15:
+            scores['app'] += 0.1
+            evid['app'].append(f"high cc={cc}")
+        ranked = sorted(
+            [(o, s) for o, s in scores.items() if o != 'unknown'],
+            key=lambda x: (-x[1], ORIGIN_PRIORITY_FAST.index(x[0])))
+        if ranked and ranked[0][1] > 0:
+            best_o, best_s = ranked[0]
+            return {
+                'origin': best_o,
+                'confidence': round(min(1.0, best_s), 2),
+                'evidence': evid[best_o][:3],
+                'framework_name': fw_name if best_o == 'framework' else None,
+                'all_scores': {o: round(s, 2) for o, s in ranked},
+            }
+        return {'origin': 'unknown', 'confidence': 0.1,
+                'evidence': evid['unknown'][:3],
+                'framework_name': None,
+                'all_scores': {o: round(s, 2) for o, s in scores.items() if s > 0}}
+    def _build_framework_summary(self, analyzed_functions) -> Dict:
+        """Aggregate origin counts into a summary."""
+        counts = {'crt': 0, 'framework': 0, 'library': 0, 'app': 0, 'unknown': 0}
+        frameworks: Dict[str, int] = defaultdict(int)
+        for fa in analyzed_functions or []:
+            origin = getattr(fa, 'origin', 'unknown') or 'unknown'
+            counts[origin] = counts.get(origin, 0) + 1
+            if origin == 'framework':
+                fw = getattr(fa, 'framework_name', None)
+                if fw:
+                    frameworks[fw] += 1
+        top = sorted(frameworks.items(), key=lambda x: -x[1])[:5]
+        return {
+            'counts': counts,
+            'total': sum(counts.values()),
+            'top_frameworks': [{'name': n, 'count': c} for n, c in top],
+            'app_function_count': counts.get('app', 0),
+        }
     def _get_sections(self) -> List[Dict]:
         if getattr(self, '_sections_cache', None) is not None:
             return self._sections_cache
