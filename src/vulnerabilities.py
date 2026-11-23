@@ -18,6 +18,54 @@ from .constants import *
 from .models import *
 from .models import _normalize_to_dict
 class VulnerabilityMixin:
+    @staticmethod
+    def _strip_decompiler_comments(code_lines: List[str]) -> List[str]:
+        """Mask C-style comments while preserving line positions and strings."""
+        cleaned = []
+        in_block_comment = False
+        for line in code_lines:
+            output = []
+            quote = None
+            escaped = False
+            i = 0
+            while i < len(line):
+                if in_block_comment:
+                    if line.startswith('*/', i):
+                        output.extend('  ')
+                        in_block_comment = False
+                        i += 2
+                    else:
+                        output.append(' ')
+                        i += 1
+                    continue
+                char = line[i]
+                if quote:
+                    output.append(char)
+                    if escaped:
+                        escaped = False
+                    elif char == '\\':
+                        escaped = True
+                    elif char == quote:
+                        quote = None
+                    i += 1
+                    continue
+                if char in ('"', "'"):
+                    quote = char
+                    output.append(char)
+                    i += 1
+                elif line.startswith('//', i):
+                    output.extend(' ' * (len(line) - i))
+                    break
+                elif line.startswith('/*', i):
+                    output.extend('  ')
+                    in_block_comment = True
+                    i += 2
+                else:
+                    output.append(char)
+                    i += 1
+            cleaned.append(''.join(output))
+        return cleaned
+
     def _classify_call(self, call_name: str, full_line: str) -> Tuple[Optional[str], float]:
         """Classify a call semantically. Returns (category, confidence_delta)."""
         if not call_name:
@@ -74,7 +122,9 @@ class VulnerabilityMixin:
                     or 'fs::remove' in line_l):
                 return 'FILE_IO', -0.4
             return None, 0.0
-        if c in ('system', 'popen', 'execve', 'execl', 'execv', 'execvp', 'execlp'):
+        if c in (
+                'system', 'popen', 'exec', 'execve', 'execl', 'execv',
+                'execvp', 'execlp'):
             return 'SHELL_EXEC', +0.10
         if c in ('strcpy', 'strcat', 'gets', 'sprintf', 'vsprintf', 'memcpy',
                  'scanf', 'sscanf', 'alloca'):
@@ -849,10 +899,11 @@ class VulnerabilityMixin:
         if layout is None:
             layout = {}
         vulnerabilities = []
-        taint_info = self._taint_analysis(code_lines, ast)
+        scan_lines = self._strip_decompiler_comments(code_lines)
+        taint_info = self._taint_analysis(scan_lines, ast)
         if func_addr:
             self._taint_map[func_addr] = taint_info
-        normalized_lines = [self._normalize_line(l) for l in code_lines]
+        normalized_lines = [self._normalize_line(l) for l in scan_lines]
         for pname, pinfo in self.vulnerability_patterns.items():
             pattern = pinfo['pattern']
             vtype = pinfo['type']
@@ -863,22 +914,24 @@ class VulnerabilityMixin:
                     continue
                 pattern_clean = re.sub(r'\\[bBAZ]', ' ', pattern)
                 found_sink = None
-                for call_name, args in self._extract_calls_from_line(code_lines[i]):
+                for call_name, args in self._extract_calls_from_line(scan_lines[i]):
                     if re.search(
                             r'(?<![A-Za-z_])' + re.escape(call_name) + r'(?![A-Za-z_])',
                             pattern_clean, re.IGNORECASE):
                         found_sink = (call_name, args)
                         break
+                if pname.lower() == 'memcpy' and not found_sink:
+                    continue
                 if not found_sink and pname.lower() in LEGACY_DANGEROUS_CALLS:
                     found_sink = (pname, [])
                 if found_sink:
                     category, _delta = self._classify_call(
-                        found_sink[0], code_lines[i])
+                        found_sink[0], scan_lines[i])
                     if self._is_benign_category(category):
                         self._note_suppression(
-                            category, function_name, i + 1, code_lines[i])
+                            category, function_name, i + 1, scan_lines[i])
                         continue
-                context = self._get_context_window(code_lines, i)
+                context = self._get_context_window(scan_lines, i)
                 confidence, notes = self._calculate_confidence(pattern, line, context)
                 flow = None
                 sink_call = found_sink
@@ -889,13 +942,24 @@ class VulnerabilityMixin:
                         notes.append(f"data flow: {flow}")
                 if sink_call and sink_call[0].lower() in SINK_SEMANTICS:
                     delta, sem_notes = self._analyze_sink_semantics(
-                        sink_call[0], sink_call[1], code_lines, i, layout, taint_info)
+                        sink_call[0], sink_call[1], scan_lines, i, layout, taint_info)
                     if delta:
                         confidence = round(max(0.05, min(1.0, confidence + delta)), 2)
                     notes.extend(sem_notes)
+                if sink_call and sink_call[0].lower() == 'memcpy':
+                    if any(
+                            arg.strip() in ('?', '-1', '...', 'unknown', 'invalid')
+                            for arg in sink_call[1]):
+                        confidence = min(confidence, 0.2)
+                        notes.append(
+                            "decompiler operands are unresolved; overflow cannot be verified")
+                    elif not any('direct overflow' in note for note in notes):
+                        confidence = min(confidence, 0.35)
+                        notes.append(
+                            "memcpy call observed, but no destination-bound comparison proves an overflow")
                 v = Vulnerability(
                     type=vtype, function_name=function_name,
-                    line_number=i + 1, line_content=code_lines[i],
+                    line_number=i + 1, line_content=scan_lines[i].strip(),
                     confidence=confidence, description=description,
                     remediation=remediation, context_notes=notes,
                     taint_flow=flow,
@@ -915,31 +979,35 @@ class VulnerabilityMixin:
                         v = Vulnerability(
                             type=pinfo['type'], function_name=function_name,
                             line_number=0, line_content=f"(via AST) call: {call_name}",
-                            confidence=0.85,
+                            confidence=0.3 if call_name.lower() == 'memcpy' else 0.85,
                             description=f"{pinfo['description']} (via AST)",
                             remediation=pinfo['remediation'],
-                            context_notes=["call extracted from AST"],
+                            context_notes=(
+                                ["call extracted from AST",
+                                 "AST call presence alone does not establish an overflow"]
+                                if call_name.lower() == 'memcpy'
+                                else ["call extracted from AST"]),
                         )
                         v.severity = self._compute_severity(v.type, v.confidence, None)
                         vulnerabilities.append(v)
                         matched = True
                         break
-                if not matched and call_name.lower() in [
-                        c.lower() for c in self.security_rules['dangerous_calls']]:
+                if not matched and category in ('SHELL_EXEC', 'PROCESS_EXEC'):
                     v = Vulnerability(
                         type=VulnerabilityType.CODE_EXECUTION,
                         function_name=function_name, line_number=0,
                         line_content=f"(via AST) dangerous call: {call_name}",
-                        confidence=0.7,
+                        confidence=0.3,
                         description=f"Dangerous call to {call_name} (via AST)",
                         remediation=f"Review usage of {call_name}",
-                        context_notes=["dangerous call extracted from AST"],
+                        context_notes=[
+                            "execution API found; no exploitable input flow was established"],
                     )
                     v.severity = self._compute_severity(v.type, v.confidence, None)
                     vulnerabilities.append(v)
         self._check_complexity_and_security_issues(
-            function_name, code_lines, vulnerabilities, taint_info, layout)
-        mem_vulns = self._detect_memory_safety(function_name, code_lines, layout)
+            function_name, scan_lines, vulnerabilities, taint_info, layout)
+        mem_vulns = self._detect_memory_safety(function_name, scan_lines, layout)
         vulnerabilities.extend(mem_vulns)
         return self._deduplicate_vulnerabilities(vulnerabilities)
     def _deduplicate_vulnerabilities(self, vulns):
@@ -965,6 +1033,8 @@ class VulnerabilityMixin:
                     self._note_suppression(
                         category, function_name, i + 1, line)
                     continue
+                if category not in ('SHELL_EXEC', 'PROCESS_EXEC'):
+                    continue
                 context = self._get_context_window(code_lines, i)
                 confidence, notes = self._calculate_confidence(call, line, context)
                 base = 0.7 if call in ['system', 'exec'] else 0.6
@@ -985,6 +1055,10 @@ class VulnerabilityMixin:
                     if delta:
                         confidence = round(max(0.05, min(1.0, confidence + delta)), 2)
                     notes.extend(sem_notes)
+                if not flow:
+                    confidence = min(confidence, 0.3)
+                    notes.append(
+                        "execution API present, but no tainted command flow was established")
                 v = Vulnerability(
                     type=VulnerabilityType.CODE_EXECUTION,
                     function_name=function_name, line_number=i + 1,
