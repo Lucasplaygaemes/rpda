@@ -72,7 +72,9 @@ class ReverseEngineerAnalyzer(
         self._taint_map: Dict[str, Dict] = {}
         self._params_cache: Dict[str, List[str]] = {}
         self._decompiler_calls_cache: Dict[str, Dict[str, Set[str]]] = {}
-        self._call_graph: Dict[str, Dict[str, Set[str]]] = {'forward': {}, 'reverse': {}}
+        self._call_graph: Dict[str, Any] = {
+            'forward': {}, 'reverse': {}, 'edge_evidence': [],
+        }
         self._reachable: Set[str] = set()
         self._entry_nodes: Set[str] = set()
         self._pe_entry_addr: Optional[str] = None
@@ -81,6 +83,9 @@ class ReverseEngineerAnalyzer(
         self._managed_analysis: Dict = {}
         self._managed_methods_by_addr: Dict[str, Dict] = {}
         self._path_to_entry: Dict[str, Tuple[int, List[str]]] = {}
+        self._reachability_method = 'unknown'
+        self._reachability_fallback: Optional[str] = None
+        self._secondary_call_edges: List[Dict] = []
         logger.info(f"Initializing analysis for: {binary_path}")
         self.resume_min_confidence = 0.70
         self.resume_max_findings = 30
@@ -95,6 +100,7 @@ class ReverseEngineerAnalyzer(
         # Onda 17 — Delivery 1: entry chain (Eixo A) + timing + mode
         self._entry_chain: List[Dict] = []
         self._entry_chain_kind: str = 'unknown'
+        self._entry_chain_resolution: Dict = {}
         self._session_start = time.time()
         self._analysis_start: Optional[float] = None
         self._analysis_end: Optional[float] = None
@@ -164,6 +170,11 @@ class ReverseEngineerAnalyzer(
             self._normalize_addr(c.get('addr'))
             for c in self._entry_chain if c.get('addr')
         }
+        combined_reverse = self._call_graph.get('reverse', {}) or {}
+        hub_addrs = {
+            addr for addr, callers in combined_reverse.items()
+            if len(callers) >= ORIGIN_HUB_CALLERS
+        }
         for fa in analysis_results.get('functions', []):
             try:
                 addr = self._normalize_addr(
@@ -172,9 +183,7 @@ class ReverseEngineerAnalyzer(
                 hop = None
                 if addr and self._path_to_entry.get(addr):
                     hop = self._path_to_entry[addr][0]
-                call_count = (
-                    len(self._call_graph.get('reverse', {}).get(addr, []))
-                    if addr else 0)
+                call_count = len(combined_reverse.get(addr, set())) if addr else 0
                 cls = self._classify_function_origin(
                     getattr(fa, 'name', '') or '',
                     getattr(fa, 'address', '') or '',
@@ -182,6 +191,7 @@ class ReverseEngineerAnalyzer(
                     is_entry_chain=bool(addr and addr in chain_addrs),
                     hop_from_entry=hop,
                     call_count=call_count,
+                    is_hub=(addr in hub_addrs) if addr else False,
                     mode=origin_mode)
                 fa.origin = cls['origin']
                 fa.origin_confidence = cls['confidence']
@@ -203,6 +213,170 @@ class ReverseEngineerAnalyzer(
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.quit()
         return False
+    def _build_analysis_quality(self, discovered_count: int,
+                                selected_count: int,
+                                analyzed_functions: List[FunctionAnalysis],
+                                attempted_count: int,
+                                failed_count: int) -> Dict:
+        """Summarize analysis coverage and evidence without implying certainty."""
+        selected_addrs = {
+            self._normalize_addr(getattr(function, 'address', None))
+            for function in analyzed_functions
+        }
+        selected_addrs.discard(None)
+        edge_evidence = self._call_graph.get('edge_evidence') or []
+        primary_edge_pairs = {
+            (caller, callee)
+            for caller, callees in (
+                self._call_graph.get('forward') or {}).items()
+            for callee in callees
+        }
+        secondary_edge_pairs = {
+            (edge.get('caller'), edge.get('callee'))
+            for edge in getattr(self, '_secondary_call_edges', [])
+            if edge.get('caller') and edge.get('callee')
+        }
+        secondary_edge_pairs.discard((None, None))
+        combined_edge_pairs = primary_edge_pairs | secondary_edge_pairs
+        graph_nodes: Set[str] = set()
+        source_counts: Dict[str, int] = defaultdict(int)
+        for edge in edge_evidence:
+            caller = edge.get('caller')
+            callee = edge.get('callee')
+            if caller:
+                graph_nodes.add(caller)
+            if callee:
+                graph_nodes.add(callee)
+            for source in edge.get('sources') or []:
+                source_counts[source.get('name', 'unknown')] += 1
+        reachable = set(getattr(self, '_reachable', set()) or set())
+        completed_count = len(analyzed_functions)
+        analyzed_count = max(0, attempted_count - failed_count)
+        decompiled_count = sum(
+            1 for function in analyzed_functions
+            if getattr(function, 'decompiler_used', None)
+            not in ('error', 'metadata-only', 'n/a', None)
+        )
+        partial_count = sum(
+            1 for function in analyzed_functions
+            if getattr(function, 'analysis_error', None)
+            or getattr(function, 'decompiler_used', None)
+            in ('dncil-partial', 'metadata-only')
+        )
+        roots = sorted(getattr(self, '_entry_nodes', set()) or set())
+        evidence_limit = 1000
+        return {
+            'functions': {
+                'discovered': discovered_count,
+                'selected': selected_count,
+                'attempted': attempted_count,
+                'analyzed': analyzed_count,
+                'completed': completed_count,
+                'failed': failed_count,
+                'omitted_by_limit': max(0, discovered_count - selected_count),
+                'limit': self.max_functions,
+                'truncated': discovered_count > selected_count,
+                'decompiled': decompiled_count,
+                'partial_or_metadata_only': partial_count,
+                'analyzed_ratio': round(
+                    analyzed_count / selected_count, 4)
+                    if selected_count else 0.0,
+            },
+            'call_graph': {
+                'build_info': self._call_graph.get('build_info', {}),
+                'edge_count': len(combined_edge_pairs),
+                'primary_edge_count': len(primary_edge_pairs),
+                'decompiled_edge_count': len(secondary_edge_pairs),
+                'decompiled_only_edge_count': len(
+                    secondary_edge_pairs - primary_edge_pairs),
+                'edge_sources': dict(sorted(source_counts.items())),
+                'function_endpoints': len(graph_nodes),
+                'selected_function_endpoint_coverage': round(
+                    len(graph_nodes & selected_addrs) / selected_count, 4)
+                    if selected_count else 0.0,
+                'edge_evidence': edge_evidence[:evidence_limit],
+                'edge_evidence_omitted': max(
+                    0, len(edge_evidence) - evidence_limit),
+            },
+            'reachability': {
+                'method': getattr(
+                    self, '_reachability_method', 'unknown'),
+                'fallback_reason': getattr(
+                    self, '_reachability_fallback', None),
+                'entry_roots': roots,
+                'reachable_functions': len(reachable),
+                'selected_reachable_functions': len(
+                    selected_addrs & reachable),
+                'selected_reachable_ratio': round(
+                    len(selected_addrs & reachable) / selected_count, 4)
+                    if selected_count else 0.0,
+            },
+            'entrypoint_resolution': getattr(
+                self, '_entry_chain_resolution', {}),
+        }
+    def _reconcile_architecture_profile(self, toolchain: Dict) -> None:
+        """Prefer the PE COFF machine over a conflicting r2 profile hint."""
+        pe_arch = str(toolchain.get('arch') or '').strip()
+        if not pe_arch or pe_arch.startswith('unknown'):
+            return
+        profile = getattr(self, 'profile', None)
+        if not isinstance(profile, dict):
+            return
+
+        indicators = profile.get('indicators')
+        if not isinstance(indicators, list):
+            indicators = []
+            profile['indicators'] = indicators
+        r2_arch = profile.get('radare2_architecture')
+        if not isinstance(r2_arch, str) or not r2_arch:
+            for indicator in indicators:
+                if isinstance(indicator, str) and indicator.startswith('arch='):
+                    r2_arch = indicator.split('=', 1)[1].strip()
+                    break
+        if isinstance(r2_arch, str) and r2_arch:
+            profile['radare2_architecture'] = r2_arch
+        else:
+            r2_arch = None
+
+        normalize = {
+            'amd64': 'x64',
+            'x86_64': 'x64',
+            'i386': 'x86',
+            'i486': 'x86',
+            'i586': 'x86',
+            'i686': 'x86',
+            'aarch64': 'arm64',
+        }
+        selected_normalized = normalize.get(pe_arch.lower(), pe_arch.lower())
+        r2_normalized = (
+            normalize.get(r2_arch.lower(), r2_arch.lower())
+            if r2_arch else None
+        )
+        indicators[:] = [
+            item for item in indicators
+            if not isinstance(item, str)
+            or not item.startswith(('arch=', 'architecture conflict:'))
+        ]
+        indicators.append(f'arch={pe_arch} (PE COFF machine)')
+        profile['architecture'] = pe_arch
+        profile['architecture_source'] = 'PE COFF machine'
+        profile['architecture_confidence'] = 'high'
+        if r2_normalized and r2_normalized != selected_normalized:
+            profile['architecture_conflict'] = {
+                'radare2': r2_arch,
+                'pe': pe_arch,
+                'selected': pe_arch,
+                'reason': 'PE COFF machine is the selected architecture source',
+            }
+            indicators.append(
+                f'architecture conflict: Radare2={r2_arch}, PE={pe_arch}; '
+                'using PE')
+            logger.warning(
+                "Architecture conflict: Radare2 reports %s, PE reports %s; "
+                "using PE COFF machine", r2_arch, pe_arch)
+        else:
+            profile.pop('architecture_conflict', None)
+
     def run_full_analysis(self, mode: str = 'auto') -> Dict:
         logger.info("Starting full analysis...")
         start_time = time.time()
@@ -226,17 +400,52 @@ class ReverseEngineerAnalyzer(
                     f"entrypoints={len(re_context.get('entrypoints', []))}, "
                     f"resources={len(re_context.get('resources', []))}"
                 )
+                self._reconcile_architecture_profile(tc)
             except Exception as e:
                 logger.warning(f"RE context gathering failed: {e}")
                 re_context = {}
+                tc = {}
+            try:
+                compiler_str = str(tc.get('compiler') or '').lower()
+                pdb_path = str(tc.get('pdb_path') or '').lower()
+                is_msvc = (
+                    'msvc' in compiler_str
+                    or bool(pdb_path and pdb_path.endswith('.pdb'))
+                )
+                if is_msvc:
+                    corrected = False
+                    if self.profile.get('language') in ('pascal', 'nsis'):
+                        logger.info(
+                            f"Profile corrected: {self.profile['language']} -> c "
+                            "(PDB says MSVC)")
+                        self.profile['language'] = 'c'
+                        self.profile['confidence'] = 'high'
+                        indicators = self.profile.setdefault('indicators', [])
+                        indicators.append('PDB: MSVC (overrides string-based FP)')
+                        corrected = True
+                    if self.profile.get('framework') in ('nsis', 'inno_setup'):
+                        logger.info(
+                            f"Framework corrected: {self.profile['framework']} -> None "
+                            "(PDB says MSVC)")
+                        self.profile['framework'] = None
+                        indicators = self.profile.setdefault('indicators', [])
+                        indicators.append('PDB: MSVC framework override')
+                        corrected = True
+                    if corrected:
+                        self._apply_profile_to_security_rules()
+            except Exception as e:
+                logger.debug(f"Profile PDB correction failed: {e}")
             self._call_graph = self._build_call_graph()
             n_edges = sum(len(v) for v in self._call_graph['forward'].values())
             logger.info(f"Call graph: {n_edges} edges")
             # Onda 17 — Eixo A: resolve WinMain / main / DllMain via CRT chain
             try:
-                winmain = self._resolve_winmain()
+                is_dll = bool(tc.get('is_dll', False))
+                winmain = self._resolve_winmain(is_dll=is_dll)
                 self._entry_chain = winmain.get('chain', []) or []
                 self._entry_chain_kind = winmain.get('kind', 'unknown')
+                self._entry_chain_resolution = (
+                    winmain.get('resolution') or {})
                 if winmain.get('winmain_addr'):
                     self._analysis_entry_addr = winmain['winmain_addr']
                     logger.info(
@@ -257,10 +466,24 @@ class ReverseEngineerAnalyzer(
             logger.info(
                 f"Path map: {len(self._path_to_entry)} function addresses reachable "
                 f"from analysis entry ({analysis_entry})")
+            discovered_function_count = len(functions)
             functions = functions[:self.max_functions]
+            selected_function_count = len(functions)
+            primary_reverse = self._call_graph.get('reverse', {}) or {}
+            hub_addrs = {
+                addr for addr, callers in primary_reverse.items()
+                if len(callers) >= ORIGIN_HUB_CALLERS
+            }
+            logger.info(
+                f"Origin hub set: {len(hub_addrs)} functions with "
+                f">= {ORIGIN_HUB_CALLERS} callers")
             logger.info(f"Analyzing {len(functions)} functions...")
             analyzed_functions = []
+            analysis_exception_count = 0
+            analysis_exception_samples = []
+            analysis_attempted_count = 0
             for i, func in enumerate(functions):
+                analysis_attempted_count += 1
                 try:
                     if i % 10 == 0:
                         logger.info(f"[pass1] {i+1}/{len(functions)}: {func.get('name', '?')}")
@@ -286,6 +509,7 @@ class ReverseEngineerAnalyzer(
                             is_entry_chain=is_chain,
                             hop_from_entry=hop,
                             call_count=call_count,
+                            is_hub=(addr in hub_addrs) if addr else False,
                             mode=origin_mode)
                         fa.origin = cls['origin']
                         fa.origin_confidence = cls['confidence']
@@ -295,8 +519,91 @@ class ReverseEngineerAnalyzer(
                         logger.debug(f"Origin classification failed: {e}")
                     analyzed_functions.append(fa)
                 except Exception as e:
+                    analysis_exception_count += 1
+                    if len(analysis_exception_samples) < 20:
+                        analysis_exception_samples.append({
+                            'name': func.get('name', '?'),
+                            'addr': func.get('addr'),
+                            'error': f"{type(e).__name__}: {e}"[:240],
+                        })
                     logger.error(f"Error analyzing {i}: {e}")
                     continue
+            secondary_reverse = self._build_secondary_reverse_map(
+                analyzed_functions)
+            primary_reverse = self._call_graph.get('reverse', {}) or {}
+            combined_reverse = defaultdict(set)
+            for addr, callers in primary_reverse.items():
+                combined_reverse[addr].update(callers)
+            for addr, callers in secondary_reverse.items():
+                combined_reverse[addr].update(callers)
+            self._call_graph['reverse'] = dict(combined_reverse)
+            evidence_by_edge = {}
+            for edge in self._call_graph.get('edge_evidence') or []:
+                key = (edge.get('caller'), edge.get('callee'))
+                if key[0] and key[1]:
+                    evidence_by_edge[key] = {
+                        item.get('name'): item
+                        for item in edge.get('sources') or []
+                    }
+            for edge in self._secondary_call_edges:
+                key = (edge.get('caller'), edge.get('callee'))
+                if not key[0] or not key[1]:
+                    continue
+                sources = evidence_by_edge.setdefault(key, {})
+                sources['decompiled_name_match'] = {
+                    'name': 'decompiled_name_match',
+                    'confidence': 0.45,
+                }
+            self._call_graph['edge_evidence'] = [
+                {
+                    'caller': caller,
+                    'callee': callee,
+                    'sources': [
+                        source_map[name]
+                        for name in sorted(source_map)
+                    ],
+                }
+                for (caller, callee), source_map
+                in sorted(evidence_by_edge.items())
+            ]
+            n_secondary = sum(
+                len(callers) for callers in secondary_reverse.values())
+            logger.info(
+                f"Secondary call graph: {n_secondary} caller edges "
+                f"from decompiled code")
+
+            chain_addrs = {
+                self._normalize_addr(c.get('addr'))
+                for c in self._entry_chain if c.get('addr')
+            }
+            origin_mode = 'deep' if mode == 'analytic' else 'fast'
+            hub_addrs = {
+                addr for addr, callers in combined_reverse.items()
+                if len(callers) >= ORIGIN_HUB_CALLERS
+            }
+            for fa in analyzed_functions:
+                addr = self._normalize_addr(
+                    getattr(fa, 'address', None))
+                hop = None
+                if addr and self._path_to_entry.get(addr):
+                    hop = self._path_to_entry[addr][0]
+                call_count = len(combined_reverse.get(addr, set())) if addr else 0
+                try:
+                    cls = self._classify_function_origin(
+                        fa.name, fa.address,
+                        complexity=fa.complexity,
+                        is_entry_chain=bool(addr and addr in chain_addrs),
+                        hop_from_entry=hop,
+                        call_count=call_count,
+                        is_hub=(addr in hub_addrs) if addr else False,
+                        mode=origin_mode)
+                    fa.origin = cls['origin']
+                    fa.origin_confidence = cls['confidence']
+                    fa.origin_evidence = cls['evidence']
+                    fa.framework_name = cls.get('framework_name')
+                except Exception as e:
+                    logger.debug(f"Origin reclassification failed: {e}")
+
             logger.info("[pass2] propagating interprocedural taint (1 level)...")
             inter_taint = self._propagate_taint_interprocedural(analyzed_functions)
             logger.info(f"[pass2] {len(inter_taint)} functions with tainted params")
@@ -338,6 +645,19 @@ class ReverseEngineerAnalyzer(
                 for v in f.vulnerabilities if not v.suppressed_by
             )
             framework_summary = self._build_framework_summary(analyzed_functions)
+            internal_analysis_failures = sum(
+                1 for function in analyzed_functions
+                if getattr(function, 'decompiler_used', None) == 'error'
+            )
+            analysis_quality = self._build_analysis_quality(
+                discovered_function_count,
+                selected_function_count,
+                analyzed_functions,
+                analysis_attempted_count,
+                analysis_exception_count + internal_analysis_failures,
+            )
+            analysis_quality['function_error_samples'] = (
+                analysis_exception_samples)
             try:
                 logger.info(
                     f"Framework summary: crt={framework_summary['counts'].get('crt', 0)}, "
@@ -354,7 +674,9 @@ class ReverseEngineerAnalyzer(
                 'mode': mode,
                 'entry_chain': self._entry_chain,
                 'entry_chain_kind': self._entry_chain_kind,
+                'entry_chain_resolution': self._entry_chain_resolution,
                 'framework_summary': framework_summary,
+                'analysis_quality': analysis_quality,
                 'managed_analysis': {
                     key: value for key, value in
                     (getattr(self, '_managed_analysis', {}) or {}).items()
