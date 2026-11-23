@@ -37,7 +37,7 @@ class RadareMixin:
                 import r2pipe
                 self.r2 = r2pipe.open(
                     self.binary_path,
-                    ['-2', '-e', 'bin.relocs.apply=true',
+                    ['-2', '-e', 'bin.cache=true',
                      '-e', 'scr.color=never',
                      '-e', 'scr.null=false'])
                 version = '?'
@@ -57,7 +57,7 @@ class RadareMixin:
                     if major_minor < (4, 5):
                         logger.warning(
                             f"r2 {version} is older than 4.5 — some features "
-                            f"(bin.relocs.apply, reliable call graph on PE) "
+                            f"(relocation-aware disassembly, reliable call graph on PE) "
                             f"may be missing. Installing r2 >= 5.0 from source "
                             f"is strongly recommended. "
                             f"See docs/INSTALL.md."
@@ -67,7 +67,7 @@ class RadareMixin:
                 import r2mini
                 self.r2 = r2mini.open(
                     self.binary_path,
-                    ['-2', '-e', 'bin.relocs.apply=true'])
+                    ['-2', '-e', 'bin.cache=true'])
                 logger.warning(
                     "Connected via r2mini (fallback). r2mini has limited "
                     "function enumeration — if aflj returns 0 functions, "
@@ -255,16 +255,22 @@ class RadareMixin:
             return profile
         return profile
     def _detect_available_decompilers(self) -> List[str]:
-        chain = []
         try:
-            core_plugins = self._execute_radare2_command('Lc')
+            available = self._execute_radare2_command('LD')
         except Exception:
-            core_plugins = ""
-        if re.search(r'\bpdg\b', core_plugins):
-            chain.append('pdg')
-        if re.search(r'\bpdd\b', core_plugins):
-            chain.append('pdd')
-        chain.append('pdc')
+            available = ""
+        names = {
+            line.strip()
+            for line in available.splitlines()
+            if line.strip() in {'pdg', 'pdd', 'pdc'}
+        }
+        chain = [name for name in ('pdg', 'pdd', 'pdc') if name in names]
+        if 'pdg' not in names:
+            logger.warning(
+                "r2ghidra (pdg) is not available; install it with "
+                "'r2pm -ci r2ghidra' to enable Ghidra decompilation.")
+        if 'pdc' not in chain:
+            chain.append('pdc')
         chain.append('pdf')
         return chain
     def _get_mitigations(self) -> Dict:
@@ -570,16 +576,53 @@ class RadareMixin:
         sink_lower = sink_name.lower()
         matching = [d for d, calls in dec_calls.items() if sink_lower in calls]
         return len(matching), matching
-    def _build_call_graph(self) -> Dict[str, Dict[str, Set[str]]]:
+    def _build_call_graph(self) -> Dict[str, Any]:
         graph = {'forward': defaultdict(set), 'reverse': defaultdict(set)}
+        edge_sources: Dict[Tuple[str, str], Dict[str, float]] = defaultdict(dict)
+        build_info = {
+            'strategy': 'radare2',
+            'strategies_attempted': ['agCj'],
+            'callrefs_functions_examined': 0,
+            'pdfj_functions_examined': 0,
+            'fallback_limits': {'callrefs': 500, 'pdfj': 200},
+        }
+
+        def add_edge(src: str, dst: str, source: str,
+                     confidence: float) -> bool:
+            if not src or not dst or src == dst:
+                return False
+            graph['forward'][src].add(dst)
+            graph['reverse'][dst].add(src)
+            is_new_source = source not in edge_sources[(src, dst)]
+            edge_sources[(src, dst)][source] = confidence
+            return is_new_source
+
+        def edge_evidence() -> List[Dict]:
+            return [
+                {
+                    'caller': src,
+                    'callee': dst,
+                    'sources': [
+                        {'name': source, 'confidence': confidence}
+                        for source, confidence in sorted(sources.items())
+                    ],
+                }
+                for (src, dst), sources in sorted(edge_sources.items())
+            ]
+
         try:
             functions = self._get_functions() or []
         except Exception as e:
             logger.debug(f"get_functions failed: {e}")
-            return {'forward': {}, 'reverse': {}}
+            return {
+                'forward': {}, 'reverse': {}, 'edge_evidence': [],
+                'build_info': build_info,
+            }
         if (getattr(self, 'profile', {}).get('language') == 'dotnet'
                 and getattr(self, '_managed_analysis', None)
                 and not self._managed_analysis.get('error')):
+            build_info['strategy'] = 'managed_cil'
+            build_info['strategies_attempted'] = ['cil_call_targets']
             for function in functions:
                 src = self._normalize_addr(function.get('addr'))
                 if not src:
@@ -587,13 +630,14 @@ class RadareMixin:
                 for target in function.get('call_targets', []):
                     dst = self._normalize_addr(target)
                     if dst and dst != src:
-                        graph['forward'][src].add(dst)
-                        graph['reverse'][dst].add(src)
+                        add_edge(src, dst, 'cil_call_token', 0.99)
             n_edges = sum(len(targets) for targets in graph['forward'].values())
             logger.info(f"Managed CIL call graph: {n_edges} edges")
             return {
                 'forward': dict(graph['forward']),
                 'reverse': dict(graph['reverse']),
+                'edge_evidence': edge_evidence(),
+                'build_info': build_info,
             }
         n_from_agcj = 0
         n_from_callrefs = 0
@@ -611,13 +655,15 @@ class RadareMixin:
                     frm = self._normalize_addr(edge.get('from') or edge.get('src'))
                     to = self._normalize_addr(edge.get('to') or edge.get('dst'))
                     if frm and to and frm != to:
-                        graph['forward'][frm].add(to)
-                        graph['reverse'][to].add(frm)
-                        n_from_agcj += 1
+                        n_from_agcj += add_edge(
+                            frm, to, 'radare2_agCj', 0.90)
         except Exception as e:
             logger.debug(f"agCj failed: {e}")
         if not graph['forward']:
-            for f in functions[:500]:
+            build_info['strategies_attempted'].append('aflj_callrefs')
+            callref_functions = functions[:500]
+            build_info['callrefs_functions_examined'] = len(callref_functions)
+            for f in callref_functions:
                 if not isinstance(f, dict):
                     continue
                 src = self._normalize_addr(f.get('addr'))
@@ -629,11 +675,13 @@ class RadareMixin:
                         continue
                     dst = self._normalize_addr(ref.get('addr'))
                     if dst and dst != src:
-                        graph['forward'][src].add(dst)
-                        graph['reverse'][dst].add(src)
-                        n_from_callrefs += 1
+                        n_from_callrefs += add_edge(
+                            src, dst, 'aflj_callrefs', 0.85)
         if not graph['forward']:
-            for f in functions[:200]:
+            build_info['strategies_attempted'].append('radare2_pdfj')
+            pdf_functions = functions[:200]
+            build_info['pdfj_functions_examined'] = len(pdf_functions)
+            for f in pdf_functions:
                 if not isinstance(f, dict):
                     continue
                 src = self._normalize_addr(f.get('addr'))
@@ -664,9 +712,8 @@ class RadareMixin:
                         continue
                     dst = self._normalize_addr(jump)
                     if dst and dst != src:
-                        graph['forward'][src].add(dst)
-                        graph['reverse'][dst].add(src)
-                        n_from_pdf += 1
+                        n_from_pdf += add_edge(
+                            src, dst, 'radare2_pdfj_call', 0.80)
         n_edges = sum(len(v) for v in graph['forward'].values())
         logger.info(
             f"Call graph: {n_edges} edges "
@@ -681,8 +728,12 @@ class RadareMixin:
                 f"  • binary heavily obfuscated / unpacked at runtime\n"
                 f"  • all three fallbacks failed (agCj/callrefs/pdfj)"
             )
-        return {'forward': dict(graph['forward']),
-                'reverse': dict(graph['reverse'])}
+        return {
+            'forward': dict(graph['forward']),
+            'reverse': dict(graph['reverse']),
+            'edge_evidence': edge_evidence(),
+            'build_info': build_info,
+        }
     def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
         if (getattr(self, 'profile', {}).get('language') == 'dotnet'
                 and getattr(self, '_managed_analysis', None)
@@ -699,6 +750,8 @@ class RadareMixin:
                             reachable.add(target)
                             queue.append(target)
                 self._entry_nodes = {entry}
+                self._reachability_method = 'managed_call_graph'
+                self._reachability_fallback = None
                 logger.info(
                     f"Managed entry point: "
                     f"{(self._managed_analysis.get('entrypoint') or {}).get('name')} "
@@ -713,6 +766,8 @@ class RadareMixin:
             logger.warning(
                 ".NET assembly has no managed entry method; "
                 "treating methods as library entry points")
+            self._reachability_method = 'all_managed_methods'
+            self._reachability_fallback = 'no_managed_entrypoint'
             return all_methods
         entries = set()
         pe_entry_addr: Optional[str] = None
@@ -771,6 +826,8 @@ class RadareMixin:
         if not entries:
             logger.warning("No entry point recognized; assuming all reachable")
             self._entry_nodes = set()
+            self._reachability_method = 'all_functions_fallback'
+            self._reachability_fallback = 'no_entrypoint_detected'
             return {self._normalize_addr(f.get('addr')) for f in functions
                     if f.get('addr')}
         if edges_count == 0 and n_funcs > 5:
@@ -778,6 +835,8 @@ class RadareMixin:
                 f"Empty call graph ({n_funcs} functions, 0 edges); "
                 f"assuming all reachable")
             self._entry_nodes = set()
+            self._reachability_method = 'all_functions_fallback'
+            self._reachability_fallback = 'empty_call_graph'
             return {self._normalize_addr(f.get('addr')) for f in functions
                     if f.get('addr')}
         reachable = set(entries)
@@ -789,6 +848,8 @@ class RadareMixin:
                     reachable.add(nxt)
                     queue.append(nxt)
         self._entry_nodes = entries
+        self._reachability_method = 'call_graph_bfs'
+        self._reachability_fallback = None
         return reachable
     def _compute_paths_to_entry(self, max_depth: int = 15
                                 ) -> Dict[str, Tuple[int, List[str]]]:
@@ -876,39 +937,108 @@ class RadareMixin:
                     visited.add(nxt)
                     queue.append((nxt, path + [nxt]))
         return []
-    def _heuristic_winmain(self, pe_entry, max_depth: int = 5) -> Optional[str]:
-        """Stripped-binary fallback: follow the lowest-caller-count call at each
-        hop from the PE entry. The path CRT -> main_thunk -> WinMain typically
-        has each hop called by exactly one function until WinMain itself.
-        """
+    def _heuristic_winmain(self, pe_entry, max_depth: int = 8) -> Optional[str]:
+        """Follow CRT/main_thunk/WinMain startup chain for stripped binaries."""
         if not self._call_graph or not pe_entry:
             return None
         forward = self._call_graph.get('forward', {})
         reverse = self._call_graph.get('reverse', {})
-        cur = self._normalize_addr(pe_entry)
-        for _ in range(max_depth):
+        pe_norm = self._normalize_addr(pe_entry)
+        if not pe_norm:
+            return None
+        cur = pe_norm
+
+        crt_skip_re = re.compile(
+            r'^(?:__scrt_|__crt_|__security_|_initterm|invoke_main|'
+            r'__scrt_invoke_main|__mingw_|__gcc_|_start$|'
+            r'maincrtstartup|wmaincrtstartup|'
+            r'winmaincrtstartup|wwinmaincrtstartup)',
+            re.IGNORECASE)
+        winmain_names = frozenset({'winmain', 'wwinmain', 'main', 'wmain'})
+        winmain_hint_apis = (
+            'registerclassexw', 'registerclassexa',
+            'registerclassw', 'registerclassa',
+            'createwindowexw', 'createwindowexa',
+            'getcommandlinew', 'getcommandlinea',
+            'commandlinetoargvw', 'commandlinetoargva',
+            'getmessagew', 'getmessagea',
+        )
+
+        def _has_winmain_hints(addr: str) -> bool:
+            try:
+                ops = self._get_disasm_ops(addr)
+            except Exception:
+                return False
+            for op in ops or []:
+                disasm = (op.get('disasm') or '').lower()
+                if any(hint in disasm for hint in winmain_hint_apis):
+                    return True
+            return False
+
+        visited = {cur}
+        last_non_crt: Optional[str] = None
+
+        for hop in range(1, max_depth + 1):
             nexts = forward.get(cur, set())
             if not nexts:
-                return None
-            scored = sorted((len(reverse.get(nxt, [])), nxt) for nxt in nexts)
-            cur = scored[0][1]
-            try:
-                metrics = self._get_function_metrics(cur)
-            except Exception:
-                metrics = {}
-            cc = metrics.get('cc', 0) or 0
-            nargs = metrics.get('nargs', 0) or 0
-            if (cc > 3 and nargs >= 3) or cc > 8:
+                break
+            candidates = []
+            for nxt in nexts:
+                n_norm = self._normalize_addr(nxt)
+                if not n_norm or n_norm in visited:
+                    continue
+                candidates.append((len(reverse.get(n_norm, set())), n_norm))
+            if not candidates:
+                break
+            candidates.sort(key=lambda item: item[0])
+            cur = candidates[0][1]
+            visited.add(cur)
+
+            cur_name = (self._get_function_name(cur) or '')
+            cur_short = cur_name.split('.')[-1].lower() if cur_name else ''
+            is_synthesized = (
+                not cur_short
+                or cur_short[0].isdigit()
+                or cur_short.startswith(('fcn.', 'loc.', 'sym.fcn')))
+
+            if cur_short in winmain_names:
+                logger.info(
+                    f"Heuristic walk: matched '{cur_short}' at hop {hop}")
                 return cur
-        return cur if cur != self._normalize_addr(pe_entry) else None
-    def _resolve_winmain(self) -> Dict:
-        """Resolve the real application entry point via the startup chain.
-        Returns:
-          chain: [{addr, name, role, hop}, ...]
-          winmain_addr: str | None
-          kind: 'msvc'|'mingw'|'elf'|'dll'|'heuristic'|'unknown'
-        """
-        result = {'chain': [], 'winmain_addr': None, 'kind': 'unknown'}
+
+            if not crt_skip_re.match(cur_short):
+                last_non_crt = cur
+                if _has_winmain_hints(cur) and hop >= 2:
+                    return cur
+                if not is_synthesized:
+                    return cur
+                if hop >= 3:
+                    try:
+                        metrics = self._get_function_metrics(cur)
+                    except Exception:
+                        metrics = {}
+                    cc = metrics.get('cc', 0) or 0
+                    nargs = metrics.get('nargs', 0) or 0
+                    if cc >= 3 and nargs >= 2:
+                        return cur
+                    if hop >= 4:
+                        return cur
+
+        if last_non_crt:
+            logger.info("Heuristic walk: fallback to last non-CRT")
+        return last_non_crt
+    def _resolve_winmain(self, is_dll: bool = False) -> Dict:
+        """Resolve the application or DLL entry point via the startup chain."""
+        result = {
+            'chain': [],
+            'winmain_addr': None,
+            'kind': 'unknown',
+            'resolution': {
+                'method': 'unresolved',
+                'confidence': 0.0,
+                'evidence': [],
+            },
+        }
         funcs = self._get_functions() or []
         by_short: Dict[str, str] = {}
         for f in funcs:
@@ -917,44 +1047,64 @@ class RadareMixin:
             addr = self._normalize_addr(f.get('addr'))
             if short and addr and short not in by_short:
                 by_short[short] = addr
+
+        if not is_dll:
+            try:
+                info_raw = self._execute_radare2_command('iIj')
+                info = json.loads(info_raw) if info_raw else {}
+                inner = info.get('info') if isinstance(info, dict) and isinstance(info.get('info'), dict) else info
+                bintype = str(inner.get('bintype') or '').lower()
+                binclass = str(inner.get('class') or '').lower()
+                if 'dll' in bintype or 'dll' in binclass:
+                    is_dll = True
+            except Exception:
+                pass
+
         app_entry = None
         kind = 'unknown'
-        # 1. PE EXE startup
-        for cand in ('winmain', 'wwinmain', 'main', 'wmain'):
-            if cand in by_short:
-                app_entry = by_short[cand]
-                kind = 'msvc'
-                if '__mingw' in ' '.join(by_short.keys()):
-                    kind = 'mingw'
-                break
-        # 2. PE DLL
-        if not app_entry:
+        if is_dll:
             for cand in ('dllmain', '_dllmain', 'dllentrypoint'):
                 if cand in by_short:
                     app_entry = by_short[cand]
                     kind = 'dll'
                     break
-        # 3. Heuristic fallback (only for PE EXE, not DLL)
-        if not app_entry:
-            is_dll = False
-            try:
-                info_raw = self._execute_radare2_command('iIj')
-                info = json.loads(info_raw) if info_raw else {}
-                inner = info.get('info') if isinstance(info.get('info'), dict) else info
-                bintype = str(inner.get('bintype') or '').lower()
-                is_dll = 'dll' in bintype
-            except Exception:
-                pass
-            if not is_dll:
+            if not app_entry:
+                kind = 'dll_unknown'
+        else:
+            for cand in ('winmain', 'wwinmain', 'main', 'wmain'):
+                if cand in by_short:
+                    app_entry = by_short[cand]
+                    kind = 'msvc'
+                    if '__mingw' in ' '.join(by_short.keys()):
+                        kind = 'mingw'
+                    break
+            if not app_entry:
                 pe_entry = self._pe_entry_addr or self._get_entrypoint_hex()
                 if pe_entry:
-                    h = self._heuristic_winmain(pe_entry)
-                    if h:
-                        app_entry = h
+                    app_entry = self._heuristic_winmain(pe_entry)
+                    if app_entry:
                         kind = 'heuristic'
-        # Build chain via BFS from PE entry to app entry
+
         pe_entry = self._pe_entry_addr or self._get_entrypoint_hex()
         chain: List[Dict] = []
+        resolution_confidence = {
+            'msvc': 0.90,
+            'mingw': 0.90,
+            'dll': 0.85,
+            'heuristic': 0.45,
+            'dll_unknown': 0.0,
+            'unknown': 0.0,
+        }.get(kind, 0.0)
+        resolution_evidence = (
+            ['recognized application entry symbol']
+            if kind in ('msvc', 'mingw', 'dll')
+            else ['entry selected by startup-chain heuristic']
+            if kind == 'heuristic' else []
+        )
+        edge_evidence = {
+            (edge.get('caller'), edge.get('callee')): edge.get('sources', [])
+            for edge in self._call_graph.get('edge_evidence', [])
+        }
         if pe_entry and app_entry:
             path = self._shortest_path(pe_entry, app_entry)
             for i, a in enumerate(path):
@@ -966,20 +1116,39 @@ class RadareMixin:
                 else:
                     short = (nm.split('.')[-1] or '').lower()
                     role = ENTRY_CHAIN_SYMBOLS.get(short, 'intermediate')
-                chain.append({'addr': a, 'name': nm, 'role': role, 'hop': i})
+                incoming_evidence = []
+                if i > 0:
+                    incoming_evidence = edge_evidence.get(
+                        (path[i - 1], a), [])
+                chain.append({
+                    'addr': a,
+                    'name': nm,
+                    'role': role,
+                    'hop': i,
+                    'incoming_call_evidence': incoming_evidence,
+                })
         if chain:
             logger.info(
                 f"Entry chain: {len(chain)} hops ({kind}); "
-                f"app_entry={self._get_function_name(app_entry) if app_entry else 'none'}")
+                f"app_entry="
+                f"{(self._get_function_name(app_entry) or app_entry) if app_entry else 'none'}")
         result['chain'] = chain
         result['winmain_addr'] = app_entry
         result['kind'] = kind
+        result['resolution'] = {
+            'method': kind,
+            'confidence': resolution_confidence,
+            'evidence': resolution_evidence,
+            'chain_complete': bool(chain and chain[-1].get('addr') == app_entry),
+            'target_identified': kind in ('msvc', 'mingw', 'dll'),
+        }
         return result
     def _classify_function_origin(self, func_name: str, func_addr: str,
                                   complexity: int = 0,
                                   is_entry_chain: bool = False,
                                   hop_from_entry: Optional[int] = None,
                                   call_count: int = 0,
+                                  is_hub: bool = False,
                                   mode: str = 'fast') -> Dict:
         """Return {origin, confidence, evidence, framework_name, all_scores}."""
         name = (func_name or '').split('.')[-1]
@@ -998,9 +1167,15 @@ class RadareMixin:
                         return {'origin': 'framework', 'confidence': 0.85,
                                 'evidence': [f"{fw}: {pat}"],
                                 'framework_name': fw, 'all_scores': None}
-            if call_count > 100:
-                return {'origin': 'framework', 'confidence': 0.55,
+            if is_hub or call_count >= ORIGIN_HUB_CALLERS_STRONG:
+                conf = (0.65 if call_count >= ORIGIN_HUB_CALLERS_STRONG
+                        else 0.55)
+                return {'origin': 'framework', 'confidence': conf,
                         'evidence': [f"hub function ({call_count} callers)"],
+                        'framework_name': 'generic_hub', 'all_scores': None}
+            if call_count >= ORIGIN_HUB_CALLERS:
+                return {'origin': 'framework', 'confidence': 0.45,
+                        'evidence': [f"high reuse ({call_count} callers)"],
                         'framework_name': 'generic_hub', 'all_scores': None}
             for lib, pats in LIBRARY_PATTERNS.items():
                 for pat in pats:
@@ -1047,11 +1222,11 @@ class RadareMixin:
                     scores['library'] += 0.65
                     evid['library'].append(f"{lib}: {pat}")
                     break
-        if call_count > 100:
-            scores['framework'] += 0.5
+        if is_hub or call_count >= ORIGIN_HUB_CALLERS_STRONG:
+            scores['framework'] += 0.55
             evid['framework'].append(f"hub ({call_count} callers)")
-        elif call_count > 50:
-            scores['framework'] += 0.3
+        elif call_count >= ORIGIN_HUB_CALLERS:
+            scores['framework'] += 0.35
             evid['framework'].append(f"reused ({call_count} callers)")
         if is_entry_chain:
             scores['app'] += 0.9
@@ -1099,6 +1274,48 @@ class RadareMixin:
             'top_frameworks': [{'name': n, 'count': c} for n, c in top],
             'app_function_count': counts.get('app', 0),
         }
+    def _build_secondary_reverse_map(
+            self, analyzed_functions) -> Dict[str, Set[str]]:
+        """Build reverse callers from decompiled code_lines."""
+        self._secondary_call_edges = []
+        name_to_addr: Dict[str, str] = {}
+        for fa in analyzed_functions or []:
+            addr = self._normalize_addr(getattr(fa, 'address', None))
+            if not addr:
+                continue
+            name = getattr(fa, 'name', '') or ''
+            if name:
+                name_to_addr[name] = addr
+                short = name.split('.')[-1]
+                if short and short not in name_to_addr:
+                    name_to_addr[short] = addr
+
+        call_re = re.compile(r'\b([A-Za-z_][\w.]*)\s*\(')
+        ignore_names = frozenset({
+            'if', 'while', 'for', 'switch', 'return', 'sizeof', 'do',
+            'else', 'case', 'goto', 'break', 'continue',
+        })
+        reverse: Dict[str, Set[str]] = defaultdict(set)
+        for fa in analyzed_functions or []:
+            src = self._normalize_addr(getattr(fa, 'address', None))
+            if not src:
+                continue
+            for line in (getattr(fa, 'code_lines', None) or []):
+                for match in call_re.finditer(line):
+                    callee_name = match.group(1)
+                    if callee_name.lower() in ignore_names:
+                        continue
+                    callee = (
+                        name_to_addr.get(callee_name)
+                        or name_to_addr.get(callee_name.split('.')[-1])
+                    )
+                    if callee and callee != src:
+                        reverse[callee].add(src)
+                        self._secondary_call_edges.append({
+                            'caller': src,
+                            'callee': callee,
+                        })
+        return dict(reverse)
     def _get_sections(self) -> List[Dict]:
         if getattr(self, '_sections_cache', None) is not None:
             return self._sections_cache
