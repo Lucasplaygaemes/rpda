@@ -725,6 +725,17 @@ int main(int argc, char **argv) {{
         r.append(f"  Path        : {bi.get('path', '?')}")
         r.append(f"  Language    : {profile.get('language', '?')} "
                  f"({profile.get('confidence', '?')} confidence)")
+        if profile.get('architecture'):
+            r.append(
+                f"  Architecture: {profile['architecture']} "
+                f"({profile.get('architecture_source', 'unknown source')}; "
+                f"{profile.get('architecture_confidence', 'unknown')} confidence)")
+        architecture_conflict = profile.get('architecture_conflict')
+        if architecture_conflict:
+            r.append(
+                f"  ⚠ Arch conflict: Radare2={architecture_conflict.get('radare2', '?')}, "
+                f"PE={architecture_conflict.get('pe', '?')}; "
+                f"using {architecture_conflict.get('selected', '?')}")
         r.append(f"  Framework   : {profile.get('framework') or '—'}")
         if profile.get('indicators'):
             r.append(f"  Indicators  : {', '.join(profile['indicators'])}")
@@ -756,14 +767,109 @@ int main(int argc, char **argv) {{
                 r.append(f"  PDB path     : {tc['pdb_path']}")
             r.append(f"  Imports/Exports : {tc.get('imports_count', 0)} / {tc.get('exports_count', 0)}")
             r.append("")
+        identity = re_ctx.get('program_identity') or {}
+        if identity:
+            r.append("PROGRAM IDENTITY (static evidence):")
+            r.append(
+                f"  Kind         : {identity.get('kind', '?')} "
+                f"({identity.get('kind_confidence', 'unknown')} confidence)")
+            if identity.get('kind_evidence'):
+                r.append(
+                    f"  Type evidence: "
+                    f"{'; '.join(identity['kind_evidence'][:3])}")
+            if identity.get('role_hints'):
+                r.append("  Behavior hints (not proof of execution):")
+                for hint in identity['role_hints'][:8]:
+                    r.append(
+                        f"    - {hint.get('name', '?')}: "
+                        f"{', '.join(hint.get('evidence') or [])}")
+            if identity.get('capability_evidence'):
+                r.append("  Imported capability evidence:")
+                for family, apis in sorted(
+                        identity['capability_evidence'].items()):
+                    r.append(
+                        f"    - {family}: {', '.join(apis[:8])}"
+                        + (f" (+{len(apis) - 8})" if len(apis) > 8 else ""))
+            if identity.get('embedded_payloads'):
+                r.append(
+                    f"  Embedded PE/ELF/ZIP resources: "
+                    f"{len(identity['embedded_payloads'])}")
+            r.append("")
         # ---- ENTRY POINTS ----
         eps = re_ctx.get('entrypoints') or []
         if eps:
             r.append("ENTRY POINTS:")
             for ep in eps[:15]:
-                r.append(f"  [{ep.get('kind', '?'):10s}] {ep.get('addr', '?'):>12s}  {ep.get('name', '?')}")
+                r.append(
+                    f"  [{ep.get('kind', '?'):10s}] "
+                    f"{ep.get('addr', '?'):>12s}  {ep.get('name', '?')} "
+                    f"(confidence {ep.get('confidence', 0):.2f}; "
+                    f"{', '.join(item.get('source', '?') for item in ep.get('evidence', [])[:2])})")
             if len(eps) > 15:
                 r.append(f"  ... (+{len(eps) - 15} more)")
+            r.append("")
+        quality = analysis_results.get('analysis_quality') or {}
+        if quality:
+            f_quality = quality.get('functions') or {}
+            graph_quality = quality.get('call_graph') or {}
+            reachability = quality.get('reachability') or {}
+            r.append("ANALYSIS COVERAGE (not a completeness guarantee):")
+            r.append(
+                f"  Functions    : {f_quality.get('analyzed', 0)}/"
+                f"{f_quality.get('discovered', 0)} analyzed; "
+                f"{f_quality.get('omitted_by_limit', 0)} omitted by cap "
+                f"({f_quality.get('limit', '?')})")
+            r.append(
+                f"  Call graph   : {graph_quality.get('edge_count', 0)} "
+                f"unique edges "
+                f"({graph_quality.get('primary_edge_count', 0)} primary + "
+                f"{graph_quality.get('decompiled_only_edge_count', 0)} "
+                "decompiled-only); "
+                f"endpoint coverage "
+                f"{graph_quality.get('selected_function_endpoint_coverage', 0):.1%}")
+            for source, count in (graph_quality.get('edge_sources') or {}).items():
+                r.append(f"    - {source}: {count} edges")
+            build_info = graph_quality.get('build_info') or {}
+            if build_info.get('strategies_attempted'):
+                r.append(
+                    f"  Graph method : "
+                    f"{', '.join(build_info['strategies_attempted'])}")
+            fallback_limits = build_info.get('fallback_limits') or {}
+            if fallback_limits:
+                r.append(
+                    "  Graph limits : "
+                    + ", ".join(
+                        f"{name} examined "
+                        f"{build_info.get(name + '_functions_examined', 0)}/"
+                        f"{limit}"
+                        for name, limit in fallback_limits.items()
+                    ))
+            r.append(
+                f"  Reachability : {reachability.get('method', 'unknown')}"
+                + (f" (fallback: {reachability['fallback_reason']})"
+                   if reachability.get('fallback_reason') else ""))
+            resolution = quality.get('entrypoint_resolution') or {}
+            if resolution:
+                target_status = (
+                    'recognized symbol'
+                    if resolution.get('target_identified')
+                    else 'heuristic, unconfirmed'
+                )
+                confidence = resolution.get('confidence', 0)
+                confidence_label = (
+                    'LOW' if confidence < 0.5
+                    else 'moderate' if confidence < 0.75
+                    else 'high'
+                )
+                r.append(
+                    f"  App entry    : method={resolution.get('method', 'unknown')}; "
+                    f"confidence={confidence:.2f} ({confidence_label}); "
+                    f"target={target_status}; graph path="
+                    f"{'found' if resolution.get('chain_complete') else 'not found'}")
+            if graph_quality.get('edge_evidence_omitted'):
+                r.append(
+                    f"  Edge details : {graph_quality['edge_evidence_omitted']} "
+                    "additional edge evidence entries omitted from report data")
             r.append("")
         managed = analysis_results.get('managed_analysis') or {}
         if managed:
