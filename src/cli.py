@@ -364,7 +364,21 @@ def main():
                     print(f"TUI failed: {e}; continuing with file saves.")
             # 7c. Prompt pós-report
             score = (results.get('threat_analysis') or {}).get('score', 0)
-            if score > 70 and effective_mode in ('auto', 'malware'):
+            framework_count = (
+                (results.get('framework_summary') or {})
+                .get('counts', {})
+                .get('framework', 0)
+            )
+            verdict = (results.get('threat_analysis') or {}).get(
+                'verdict', 'NORMAL')
+            prompt_for_malware = (
+                score > 70 and effective_mode in ('auto', 'malware'))
+            prompt_for_framework = (
+                score < 20
+                and verdict == 'NORMAL'
+                and framework_count > 50
+                and effective_mode in ('auto', 'explore'))
+            if prompt_for_malware or prompt_for_framework:
                 try:
                     answer = input(
                         f"\nScore {score:.1f} suggests malware. "

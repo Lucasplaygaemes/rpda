@@ -56,6 +56,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
+from .constants import CAPABILITY_FAMILIES
 try:
     from textual.app import App, ComposeResult
     from textual.containers import Container, Horizontal, Vertical, VerticalScroll
@@ -78,6 +79,10 @@ def _prepare_session(analysis_results: Dict, analyzer=None) -> Dict:
     chain = analysis_results.get('attack_chain') or {}
     profile = analysis_results.get('profile') or {}
     re_ctx = analysis_results.get('re_context') or {}
+    framework_summary = analysis_results.get('framework_summary') or {}
+    entry_chain = analysis_results.get('entry_chain') or []
+    import_export = analysis_results.get('import_export') or {}
+    mode = analysis_results.get('mode') or 'auto'
     raw_functions = analysis_results.get('functions') or []
     legacy_corrupt = bool(raw_functions
                           and isinstance(raw_functions[0], str))
@@ -129,6 +134,12 @@ def _prepare_session(analysis_results: Dict, analyzer=None) -> Dict:
         'language': profile.get('language', '?'),
         'framework': profile.get('framework') or '-',
         'chain': chain,
+        'mode': mode,
+        'entry_chain': entry_chain,
+        'framework_summary': framework_summary,
+        'analysis_quality': analysis_results.get('analysis_quality') or {},
+        'program_identity': re_ctx.get('program_identity') or {},
+        'import_export': import_export,
         'ranking': ranked,
         'strings': strings,
         'functions': functions,
@@ -155,6 +166,13 @@ def _normalize_functions(functions: List) -> List[Dict]:
             'reachable': getattr(fn, 'reachable', True),
             'basic_blocks': getattr(fn, 'basic_blocks', 0),
             'params': getattr(fn, 'params', []),
+            'origin': getattr(fn, 'origin', 'unknown'),
+            'origin_confidence': getattr(fn, 'origin_confidence', 0.0),
+            'origin_evidence': getattr(fn, 'origin_evidence', []),
+            'framework_name': getattr(fn, 'framework_name', None),
+            'imports': getattr(fn, 'imports', []) or [],
+            'external_calls': getattr(fn, 'external_calls', []) or [],
+            'calls': getattr(fn, 'calls', []) or [],
         })
     return out
 def _rank_from_json(analysis_results: Dict) -> List[Dict]:
@@ -240,6 +258,8 @@ if _TEXTUAL_OK:
                         "**Navigation**\n"
                         "- `H` / `J` back/forward in history\n"
                         "- `G` go to: `0xADDR` | `#N` (rank) | name substring\n"
+                        "- `f` hide/show CRT/framework/library functions\n"
+                        "- `i` find and jump to an imported API\n"
                         "- `Enter` open selected\n\n"
                         "**Annotations** (saved to `~/.rpda/annotations.json`)\n"
                         "- `K` comment | `L` line | `N` rename fn | `V` rename var | `t` tag\n\n"
@@ -378,6 +398,74 @@ if _TEXTUAL_OK:
                         results.append(f"[{kind:10s}] {v[:100]}")
             body = "\n".join(results[:200]) or "No matches"
             self.query_one("#search-results-content", Static).update(body)
+    # ------------------------------------------------------------------
+    class ImportPickerScreen(ModalScreen):
+        can_focus = True
+        BINDINGS = [Binding('escape', 'close', 'Close')]
+        CSS = """
+        ImportPickerScreen {
+            align: center middle;
+            background: $surface;
+        }
+        #import-picker-box {
+            background: $surface;
+            border: thick $primary;
+            padding: 1 2;
+            width: 85%;
+            height: 75%;
+        }
+        #import-picker-title {
+            background: $primary;
+            color: $text;
+            padding: 0 1;
+        }
+        #import-picker-tree {
+            height: 1fr;
+            border: round $primary;
+        }
+        """
+        def __init__(self, imports: List[str], called_by: Dict[str, List[Dict]],
+                     display_name_fn):
+            super().__init__()
+            self._imports = imports
+            self._called_by = called_by
+            self._display_name_fn = display_name_fn
+        def compose(self) -> ComposeResult:
+            yield Vertical(
+                Static("[b]Find import[/b]", id="import-picker-title"),
+                Tree("Imports", id="import-picker-tree"),
+                Static("Enter: select functions  |  Esc: close",
+                       classes="dim-hint"),
+                id="import-picker-box",
+            )
+        def on_mount(self):
+            tree = self.query_one("#import-picker-tree", Tree)
+            tree.show_root = False
+            for api in self._imports:
+                called = self._called_by.get(api.lower()) or []
+                node = tree.root.add(
+                    f"{escape(api)} ({len(called)})",
+                    data={'type': 'import_api', 'api': api},
+                    expand=False)
+                for item in called:
+                    name = self._display_name_fn(
+                        item.get('addr', ''), item.get('name', '?'))
+                    node.add_leaf(
+                        escape(name),
+                        data={'type': 'import_call',
+                              'address': item.get('addr', ''),
+                              'function': name,
+                              'api': api})
+            tree.focus()
+        def action_close(self):
+            self.dismiss(None)
+        def on_tree_node_selected(self, event: Tree.NodeSelected):
+            data = event.node.data
+            if isinstance(data, dict) and data.get('type') == 'import_call':
+                self.dismiss({
+                    'address': data.get('address'),
+                    'function': data.get('function'),
+                })
     # ------------------------------------------------------------------
     class HexScreen(ModalScreen):
         can_focus = True
@@ -693,6 +781,8 @@ if _TEXTUAL_OK:
             Binding('t', 'cycle_tag', 'Tag'),
             # Navigation
             Binding('G', 'goto_address', 'GoTo'),
+            Binding('f', 'toggle_library_filter', 'Lib filter'),
+            Binding('i', 'find_import', 'Find import'),
             Binding('H', 'history_back', '< Back'),
             Binding('J', 'history_forward', 'Fwd >'),
             # Actions
@@ -759,6 +849,8 @@ if _TEXTUAL_OK:
             self._scroll_sync_on: bool = True
             self._editor_asm_last_path: Optional[Path] = None
             self._editor_asm_addr: Optional[str] = None
+            mode = session.get('mode') or 'auto'
+            self._hide_libraries = mode in ('explore', 'analytic', 'auto')
         # ----------------------------------------------------------
         # Global binding check — T9 + T10
         # ----------------------------------------------------------
@@ -945,7 +1037,44 @@ if _TEXTUAL_OK:
                 tree.clear()
                 tree.show_root = False
                 chain = self.session['chain'] or {}
-                if chain.get('phases'):
+                mode = self.session.get('mode') or 'auto'
+                entry_chain = self.session.get('entry_chain') or []
+
+                if mode in ('explore', 'analytic') and entry_chain:
+                    flow_node = tree.root.add("EXECUTION FLOW", expand=True)
+                    for i, hop in enumerate(entry_chain):
+                        role = hop.get('role', 'intermediate')
+                        name = hop.get('name') or hop.get('addr') or '?'
+                        marker = '  ◄ start here' if role in (
+                            'app_entry', 'dll_entry') else ''
+                        flow_node.add_leaf(
+                            f"{i}. {escape(name)} [{escape(role)}]{marker}",
+                            data={'type': 'ranking',
+                                  'function': name,
+                                  'address': hop.get('addr', ''),
+                                  'score': 0,
+                                  'reasons': [f"Entry-chain hop {i}: {role}"]})
+
+                capabilities = self._build_capabilities()
+                if capabilities:
+                    caps_node = tree.root.add(
+                        f"CAPABILITIES ({len(capabilities)})", expand=False)
+                    for family, items in capabilities:
+                        family_node = caps_node.add(
+                            f"{family} ({len(items)})", expand=False)
+                        for fn in items:
+                            addr = fn.get('address', '')
+                            name = self._display_name(
+                                addr, fn.get('name', '?'))
+                            family_node.add_leaf(
+                                escape(name[:60]),
+                                data={'type': 'ranking',
+                                      'function': fn.get('name', '?'),
+                                      'address': addr,
+                                      'score': fn.get('score', 0),
+                                      'reasons': fn.get('reasons', [])})
+
+                if chain.get('phases') and mode in ('malware', 'auto', 'analytic'):
                     chain_node = tree.root.add("ATTACK CHAIN", expand=True)
                     for phase in chain['phases']:
                         label = (f"{escape(phase['label'])} "
@@ -1019,6 +1148,46 @@ if _TEXTUAL_OK:
             tree = self.query_one("#chain-tree", Tree)
             self._build_tree(tree)
             tree.focus()
+        def _build_capabilities(self) -> List:
+            out = []
+            function_rows = self.session.get('functions') or []
+            for family, apis in CAPABILITY_FAMILIES.items():
+                api_set = {api.lower() for api in apis}
+                matched = []
+                for fn in function_rows:
+                    if self._origin_hidden(fn):
+                        continue
+                    calls = set(
+                        str(call).lower()
+                        for call in (
+                            (fn.get('external_calls') or [])
+                            + (fn.get('imports') or [])
+                            + (fn.get('calls') or [])
+                        )
+                    )
+                    if calls & api_set:
+                        matched.append({
+                            'name': fn.get('name', '?'),
+                            'address': fn.get('address', '?'),
+                            'score': 0,
+                            'reasons': [
+                                call for call in sorted(calls & api_set)
+                            ],
+                        })
+                if matched:
+                    out.append((family, matched))
+            return out
+        def _origin_hidden(self, fn: Dict) -> bool:
+            if not getattr(self, '_hide_libraries', False):
+                return False
+            return (fn.get('origin') or 'unknown') in (
+                'crt', 'framework', 'library')
+        def action_toggle_library_filter(self):
+            self._hide_libraries = not getattr(
+                self, '_hide_libraries', False)
+            state = 'hidden' if self._hide_libraries else 'shown'
+            self.notify(f"CRT/framework/library functions {state}")
+            self._refresh_tree()
         def on_tree_node_selected(self, event: Tree.NodeSelected):
             data = event.node.data
             if not isinstance(data, dict):
@@ -1058,6 +1227,23 @@ if _TEXTUAL_OK:
             if display != data['function']:
                 md.append(f"*({data['function']})*")
             md.append(f"**Address**: `{addr}`")
+            fn = self._find_function(addr)
+            if fn:
+                origin = fn.get('origin') or 'unknown'
+                confidence = fn.get('origin_confidence') or 0.0
+                framework_name = fn.get('framework_name')
+                origin_label = (
+                    f"{origin} ({framework_name})"
+                    if framework_name else origin
+                )
+                md.append(
+                    f"**Origin**: {origin_label} "
+                    f"(confidence {float(confidence):.2f})")
+                evidence = fn.get('origin_evidence') or []
+                if evidence:
+                    md.append("**Origin evidence**:")
+                    for item in evidence[:5]:
+                        md.append(f"- {item}")
             if (data.get('score') or 0) > 0:
                 md.append(f"**Score**: {data['score']}")
             else:
@@ -1129,6 +1315,53 @@ if _TEXTUAL_OK:
             md.append(f"**SHA256**: `{self.session['sha256']}`")
             md.append(f"\n**Verdict**: {self.session['verdict']} "
                       f"(score {self.session['score']:.1f})")
+            re_ctx = self.raw.get('re_context') or {}
+            toolchain = re_ctx.get('toolchain') or {}
+            identity = re_ctx.get('program_identity') or {}
+            md.append("\n**BINARY OVERVIEW**")
+            md.append(f"- **Type**: {identity.get('kind') or '?'}")
+            md.append(
+                f"- **Toolchain**: {toolchain.get('compiler') or 'unknown'}")
+            md.append(
+                f"- **Architecture**: {toolchain.get('arch') or 'unknown'}")
+            role_hints = identity.get('role_hints') or []
+            if role_hints:
+                md.append(
+                    "- **Behavior hints**: "
+                    + ", ".join(item.get('name', '?') for item in role_hints))
+            capability_evidence = identity.get('capability_evidence') or {}
+            if capability_evidence:
+                md.append(
+                    "- **Imported capabilities**: "
+                    + ", ".join(
+                        f"{family} ({len(apis)})"
+                        for family, apis in sorted(
+                            capability_evidence.items())))
+            summary = self.session.get('framework_summary') or {}
+            counts = summary.get('counts') or {}
+            md.append(
+                "- **Origin**: "
+                f"app={counts.get('app', 0)}, "
+                f"framework={counts.get('framework', 0)}, "
+                f"library={counts.get('library', 0)}, "
+                f"crt={counts.get('crt', 0)}, "
+                f"unknown={counts.get('unknown', 0)}")
+            quality = self.session.get('analysis_quality') or {}
+            function_quality = quality.get('functions') or {}
+            graph_quality = quality.get('call_graph') or {}
+            if function_quality:
+                md.append(
+                    "- **Coverage**: "
+                    f"{function_quality.get('analyzed', 0)}/"
+                    f"{function_quality.get('discovered', 0)} functions "
+                    f"analyzed; {graph_quality.get('edge_count', 0)} "
+                    "call-graph edges")
+            if self.session.get('entry_chain'):
+                first = self.session['entry_chain'][-1]
+                md.append(
+                    f"- **Suggested first look**: "
+                    f"`{first.get('name') or first.get('addr') or '?'} "
+                    f"@ {first.get('addr') or '?'}`")
             if self.session.get('reasons'):
                 md.append("\n**Top signals**:")
                 for r in self.session['reasons'][:5]:
@@ -1373,6 +1606,65 @@ if _TEXTUAL_OK:
             self.push_screen(HelpScreen())
         def action_search(self):
             self.push_screen(SearchScreen(self.session))
+        def action_find_import(self):
+            imports = []
+            import_export = self.session.get('import_export') or {}
+            for line in import_export.get('imports') or []:
+                if not isinstance(line, str):
+                    continue
+                match = re.search(r'\b([A-Za-z_][A-Za-z0-9_]*)\b', line)
+                if match:
+                    symbol = match.group(1)
+                    if symbol not in imports:
+                        imports.append(symbol)
+            for family, apis in CAPABILITY_FAMILIES.items():
+                for api in apis:
+                    if api not in imports:
+                        imports.append(api)
+            if not imports:
+                self.notify("No imports available")
+                return
+
+            called_by: Dict[str, List[Dict]] = {}
+            for fn in self.session.get('functions') or []:
+                calls = set(
+                    str(call).lower()
+                    for call in (
+                        (fn.get('external_calls') or [])
+                        + (fn.get('imports') or [])
+                        + (fn.get('calls') or [])
+                    )
+                )
+                for call in calls:
+                    called_by.setdefault(call, []).append({
+                        'addr': fn.get('address', ''),
+                        'name': fn.get('name', '?'),
+                    })
+
+            def on_close(value):
+                if not value:
+                    return
+                addr = value.get('address')
+                data = {
+                    'type': 'ranking',
+                    'function': value.get('function') or '?',
+                    'address': addr,
+                    'score': 0,
+                    'reasons': [],
+                }
+                self._push_history(data)
+                self.selected = data
+                self._show_ranking(data)
+                self._sync_tree_cursor(addr)
+
+            self.push_screen(
+                ImportPickerScreen(
+                    sorted(set(imports),
+                           key=lambda value: value.lower()),
+                    called_by,
+                    self._display_name),
+                on_close,
+            )
         def action_ghidra_goto(self):
             addr = self.selected.get('address') or ''
             if not addr:

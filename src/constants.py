@@ -373,6 +373,19 @@ FRAMEWORK_PATTERNS = {
     'go_runtime': [r'^runtime\.', r'^internal/', r'^syscall\.'],
     'rust_std':   [r'^std::', r'^core::', r'^alloc::', r'^_ZN3std'],
 }
+
+# C++ runtime patterns for stripped release binaries.
+FRAMEWORK_PATTERNS['cpp_runtime'] = [
+    r'^_ZN',
+    r'^_ZSt', r'^_ZNS', r'^_ZNK',
+    r'^_ZTI', r'^_ZTV', r'^_ZThn',
+    r'^__cxa_', r'^_Unwind_',
+    r'^\?__', r'^\?_', r'^\?0',
+    r'^\.\?AV', r'^\.\?AU',
+]
+
+ORIGIN_HUB_CALLERS = 30
+ORIGIN_HUB_CALLERS_STRONG = 100
 # Order used by fast mode (first match wins).
 ORIGIN_PRIORITY_FAST = ('crt', 'framework', 'library', 'app', 'unknown')
 # Capability families (Eixo C — used in Delivery 2 but defined here so both
