@@ -172,18 +172,11 @@ class ThreatMixin:
     def _detect_crypto_constants(self) -> List[Dict]:
         found: List[Dict] = []
         seen = set()
-        sha256_hits = 0
-        sha256_first_addr = None
+        # Só padrões longos de tabelas (ver constants.CRYPTO_HEX_PATTERNS):
+        # constantes de 4 bytes casavam por acaso em binários grandes.
         for label, hexpat in CRYPTO_HEX_PATTERNS:
             addrs = self._search_hex_pattern(hexpat, max_hits=1)
             if not addrs:
-                continue
-            if 'RSA Public Exponent' in label:
-                continue
-            if 'SHA256' in label and 'IV' in label:
-                sha256_hits += 1
-                if sha256_first_addr is None:
-                    sha256_first_addr = hex(addrs[0])
                 continue
             algo = label.split()[0]
             if algo in seen:
@@ -193,13 +186,6 @@ class ThreatMixin:
                 'algo': label,
                 'addr': hex(addrs[0]),
                 'pattern': hexpat,
-            })
-        if sha256_hits >= 4 and 'SHA256' not in seen:
-            seen.add('SHA256')
-            found.append({
-                'algo': 'SHA256 (full implementation)',
-                'addr': sha256_first_addr or '?',
-                'pattern': '4 IVs',
             })
         try:
             raw = self._execute_radare2_command('izzj')
@@ -268,6 +254,13 @@ class ThreatMixin:
         if len(base) < 3:
             return False
         domain_lower = domain.lower()
+        tld = domain_lower.rsplit('.', 1)[-1]
+        # arena.cc, strutil.h, ... são nomes de arquivos-fonte, não domínios
+        if tld in SOURCE_FILE_TLDS:
+            return False
+        # Nomes com '_' ou só um rótulo curto raramente são domínios reais
+        if '_' in domain_lower:
+            return False
         if (domain_lower in SIGNATURE_DOMAIN_WHITELIST
                 or any(domain_lower.endswith('.' + trusted)
                        for trusted in SIGNATURE_DOMAIN_WHITELIST)):
@@ -308,7 +301,7 @@ class ThreatMixin:
         url_re = re.compile(r'https?://[A-Za-z0-9\-._~:/?#\[\]@!$&\'()*+,;=%]+')
         domain_re = re.compile(
             r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+'
-            r'(?:com|net|org|io|ru|cn|info|top|xyz|online|tech|site|club|gov|edu|mil|int|co|me|tv|cc|tk|ml|ga|cf|gq)\b',
+            r'(?:com|net|org|io|ru|cn|info|top|xyz|online|tech|site|club|gov|edu|mil|int|co|me|tv|tk|ml|ga|cf|gq)\b',
             re.IGNORECASE)
         email_re = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
         md5_re = re.compile(r'\b[0-9a-fA-F]{32}\b')
@@ -742,22 +735,33 @@ class ThreatMixin:
         if packing.get('entrypoint_anomaly') and not is_installer:
             score += 20
             reasons.append("entry point in anomalous section")
+        crypto_pts = 0
+        embedded_lib = False
         if crypto:
-            crypto_pts = 0 if is_installer else min(10, len(crypto) * 5)
+            # >= 3 algoritmos distintos = biblioteca de crypto/TLS linkada
+            # estaticamente (OpenSSL, BoringSSL, Chromium...), nao malware.
+            embedded_lib = len(crypto) >= 3
+            if not (is_installer or embedded_lib):
+                crypto_pts = min(10, len(crypto) * 3)
             if crypto_pts > 0:
                 score += crypto_pts
                 reasons.append(f"crypto: {', '.join(c['algo'] for c in crypto)}")
+            elif embedded_lib:
+                reasons.append(
+                    f"crypto: {len(crypto)} algorithms (embedded crypto "
+                    f"library, 0 pts)")
         n_urls = len(iocs.get('urls', []))
         n_ips = len(iocs.get('ips', []))
         n_domains = len(iocs.get('domains', []))
         n_network = n_urls + n_ips + n_domains
         if n_network > 0:
+            # Dominios sem xref valem pouco (sao strings de bibliotecas);
+            # URLs e IPs literais valem mais. Teto baixo.
+            ioc_pts = min(10, n_urls * 2 + n_ips * 3 + n_domains * 0.5)
             if is_installer:
-                ioc_pts = min(5, n_network)
-            elif self.profile.get('language') == 'dotnet':
-                ioc_pts = min(15, n_network * 2)
-            else:
-                ioc_pts = min(25, n_network * 3)
+                ioc_pts = min(5, ioc_pts)
+            elif (self.profile or {}).get('language') == 'dotnet':
+                ioc_pts = min(8, ioc_pts)
             score += ioc_pts
             reasons.append(f"IOCs: {n_urls} URLs, {n_ips} IPs, {n_domains} domains")
         if iocs.get('mutexes'):
@@ -858,14 +862,14 @@ class ThreatMixin:
             'socket', 'connect', 'send', 'recv', 'recvfrom', 'sendto',
             'winhttpopen', 'winhttpconnect',
             'internetopen', 'internetopenurla', 'internetopenurlw',
-            'wsastartup')
+            'wsastartup', 'getaddrinfo', 'gethostbyname', 'curl_easy_perform')
         if file_io_present:
             score += 3
         if net_present:
             score += 5
             if n_network > 0:
                 score += 5
-        if crypto and not is_installer and (n_urls > 0 or n_ips > 0):
+        if crypto_pts > 0 and (n_urls > 0 or n_ips > 0):
             score += 15
             reasons.append("crypto + network: possible C2")
         re_ctx = analysis_results.get('re_context') or {}
@@ -910,6 +914,34 @@ class ThreatMixin:
         has_anomaly = (overlay_kind == 'executable'
                        or bool(anomalies)
                        or packing.get('entrypoint_anomaly', False))
+        # ---- teto para evidencia fraca ---------------------------------
+        # Soma de sinais contextuais (imports, strings, dominios, mutex)
+        # nunca deve, sozinha, levar a um veredito alto.
+        _kinds = {s.get('kind') for s in suspicious_strings}
+        hard_evidence = bool(
+            known_hits
+            or any(p.get('confidence') in ('high', 'medium') for p in persistence)
+            or any(i.get('confidence') in ('high', 'medium') for i in injection)
+            or any(c.get('confidence') == 'high' for c in credential_access)
+            or any(s.get('confidence') == 'high' for s in shellcode)
+            or (exec_resources and not is_installer)
+            or overlay_kind == 'executable'
+            or ({'antirecovery', 'lateral'} & _kinds)
+            or (packing.get('is_packed') and not is_installer)
+            or (packing.get('entrypoint_anomaly') and not is_installer)
+        )
+        structural_flags = bool(
+            crypto_pts > 0
+            or (anomalies and not is_installer)
+            or (overlay_size > 0 and overlay_kind == 'unknown' and not is_installer)
+        )
+        if not hard_evidence:
+            ceiling = 39 if structural_flags else 20
+            if score > ceiling:
+                reasons.append(
+                    f"score capped {score:.0f}->{ceiling}: only contextual "
+                    f"signals, no hard evidence")
+                score = float(ceiling)
         if score >= 70:
             verdict = 'LIKELY_MALWARE'
         elif score >= 41:
@@ -937,7 +969,7 @@ class ThreatMixin:
             evidence_support += 1
         if exec_resources and not is_installer:
             evidence_support += 1
-        if n_network >= 3:
+        if (n_urls + n_ips) >= 2 or n_network >= 5:
             evidence_support += 1
         # Behavioral strings — antirecovery/lateral/cmdline are strong signals
         behavior_kinds = {s.get('kind') for s in suspicious_strings}
