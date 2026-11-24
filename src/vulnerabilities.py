@@ -1009,7 +1009,257 @@ class VulnerabilityMixin:
             function_name, scan_lines, vulnerabilities, taint_info, layout)
         mem_vulns = self._detect_memory_safety(function_name, scan_lines, layout)
         vulnerabilities.extend(mem_vulns)
+        leak_vulns = self._detect_memory_leaks(function_name, scan_lines)
+        vulnerabilities.extend(leak_vulns)
+        loop_vulns = self._detect_copy_loop_overflow(
+            function_name, scan_lines, layout, taint_info)
+        vulnerabilities.extend(loop_vulns)
         return self._deduplicate_vulnerabilities(vulnerabilities)
+
+    def _detect_memory_leaks(self, function_name, code_lines):
+        """Pair each heap allocation with a reachable free() on every path.
+
+        Previous behavior only flagged `alloca` (a stack allocation, which
+        cannot leak) as MEMORY_LEAK and never looked at malloc/calloc/
+        strdup/new at all, so leaks were effectively never detected. This
+        walks the function's linear statement flow (decompiled pseudocode,
+        not a real CFG — radare2 does not expose one cheaply per-call) and
+        flags an allocation that is: (a) never freed anywhere in the
+        function, (b) overwritten by a second allocation into the same
+        variable before any free of the first, or (c) followed by a
+        `return`/`goto` at the same or lower brace-depth with no free in
+        between. This is necessarily a heuristic (the pointer may be
+        freed by a callee it is passed to, or stored into a struct/global
+        the function does not free itself), so confidence is kept
+        moderate and every finding says exactly why it was flagged.
+        """
+        alloc_funcs = ('malloc', 'calloc', 'realloc', 'strdup', 'wcsdup',
+                       '_strdup', 'operator new', 'g_malloc', 'g_strdup')
+        free_funcs = ('free', 'cfree', 'kfree', 'g_free', 'operator delete')
+        escape_funcs = (  # passing the pointer out/away isn't a leak here
+            'free', 'realloc', 'return', 'g_free',
+        )
+        vulns = []
+        # var -> {'line': int, 'depth': int, 'call': str, 'freed': bool,
+        #         'escaped': bool}
+        allocs: Dict[str, Dict] = {}
+        depth = 0
+        for i, line in enumerate(code_lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(('//', '/*', '*')):
+                depth += line.count('{') - line.count('}')
+                continue
+            for cname, args in self._extract_calls_from_line(line):
+                lc = cname.lower()
+                if lc in free_funcs:
+                    for arg in args:
+                        m = re.match(
+                            r'^\s*&?\s*\(?\s*(?:[A-Za-z_]\w*\s*\*+\s*)?'
+                            r'([A-Za-z_]\w*)', arg)
+                        if m and m.group(1) in allocs:
+                            allocs[m.group(1)]['freed'] = True
+                    continue
+                if lc not in alloc_funcs:
+                    continue
+                m = re.match(
+                    r'^\s*(?:[A-Za-z_][\w\s\*]*?)\s*\*?\s*([A-Za-z_]\w*)\s*=\s*'
+                    + re.escape(cname), line)
+                if not m:
+                    # also matches `var = (type*)malloc(...)`
+                    m = re.match(
+                        r'^\s*([A-Za-z_]\w*)\s*=\s*(?:\([^)]*\)\s*)?'
+                        + re.escape(cname), line)
+                if not m:
+                    continue
+                var = m.group(1)
+                prior = allocs.get(var)
+                if prior and not prior['freed'] and not prior['escaped']:
+                    v = Vulnerability(
+                        type=VulnerabilityType.MEMORY_LEAK,
+                        function_name=function_name,
+                        line_number=i + 1,
+                        line_content=line.strip(),
+                        confidence=0.55,
+                        description=(
+                            f"'{var}' reassigned to a new {cname}() result "
+                            f"before the allocation from line "
+                            f"{prior['line']} was freed"),
+                        remediation=(
+                            f"free('{var}') (or realloc into a temporary) "
+                            "before overwriting the pointer"),
+                        context_notes=[
+                            f"first allocation on line {prior['line']} "
+                            f"via {prior['call']}()"],
+                    )
+                    v.severity = self._compute_severity(v.type, v.confidence, None)
+                    vulns.append(v)
+                allocs[var] = {
+                    'line': i + 1, 'depth': depth, 'call': cname,
+                    'freed': False, 'escaped': False,
+                }
+            if re.search(r'^\s*return\b', stripped):
+                for var, info in allocs.items():
+                    if info['freed'] or info['escaped']:
+                        continue
+                    # depth is a running brace counter, not a real block
+                    # stack, so it can't tell a nested scope from a sibling
+                    # one. The common real-world bug is exactly an alloc in
+                    # an outer scope with an unfreed return in a nested
+                    # `if`, i.e. depth > info['depth'] here — that case
+                    # must NOT be skipped. Only hold back when the return
+                    # is at a *shallower* depth than the alloc, which means
+                    # the alloc's own block already closed (by brace count)
+                    # before this point without the var being reachable —
+                    # ambiguous, so flag at reduced confidence below.
+                    ret_m = re.match(r'^\s*return\s+([A-Za-z_]\w*)', stripped)
+                    if ret_m and ret_m.group(1) == var:
+                        info['escaped'] = True  # ownership transferred out
+                        continue
+                    same_scope = depth >= info['depth']
+                    v = Vulnerability(
+                        type=VulnerabilityType.MEMORY_LEAK,
+                        function_name=function_name,
+                        line_number=i + 1,
+                        line_content=line.strip(),
+                        confidence=0.45 if same_scope else 0.3,
+                        description=(
+                            f"function returns on line {i+1} without "
+                            f"freeing '{var}', allocated on line "
+                            f"{info['line']} via {info['call']}()"),
+                        remediation=(
+                            f"free('{var}') on this path, or return it "
+                            "to transfer ownership to the caller"),
+                        context_notes=[
+                            "heuristic: no real CFG available, assumes "
+                            "this return is reachable from the allocation "
+                            "without an intervening free"
+                        ] + ([] if same_scope else [
+                            "return is at a shallower brace depth than "
+                            "the allocation; verify this path is actually "
+                            "reachable from it"]),
+                    )
+                    v.severity = self._compute_severity(v.type, v.confidence, None)
+                    vulns.append(v)
+                    info['escaped'] = True  # don't re-flag same var/path
+            depth += line.count('{') - line.count('}')
+        for var, info in allocs.items():
+            if info['freed'] or info['escaped']:
+                continue
+            v = Vulnerability(
+                type=VulnerabilityType.MEMORY_LEAK,
+                function_name=function_name,
+                line_number=info['line'],
+                line_content=code_lines[info['line'] - 1].strip()
+                if 0 < info['line'] <= len(code_lines) else '',
+                confidence=0.4,
+                description=(
+                    f"'{var}' allocated via {info['call']}() on line "
+                    f"{info['line']} and never freed in this function"),
+                remediation=(
+                    f"free('{var}') before the function exits, or "
+                    "confirm ownership is transferred to a caller/callee"),
+                context_notes=[
+                    "no free() of this variable found anywhere in the "
+                    "function body"],
+            )
+            v.severity = self._compute_severity(v.type, v.confidence, None)
+            vulns.append(v)
+        return vulns
+
+    def _detect_copy_loop_overflow(self, function_name, code_lines, layout,
+                                    taint_info):
+        """Catch hand-rolled copy loops that strcpy/memcpy-based checks miss.
+
+        A huge share of real overflows in decompiled C are not a call to a
+        dangerous libc function at all — they're a `for`/`while` loop that
+        writes into `buf[i]` where the loop bound comes from the *source*
+        length (or an unchecked counter) rather than the destination
+        buffer's own size. This walks each loop header, finds its bound
+        expression and compares it against the destination array's stack
+        size (from `_get_stack_layout`/afvj) when the array is known; when
+        the bound is a tainted/attacker-influenced variable instead of a
+        constant, that alone is reported at lower confidence.
+        """
+        if layout is None:
+            layout = {}
+        tainted_vars = taint_info.get('tainted_vars', set()) if taint_info else set()
+        vulns = []
+        loop_re = re.compile(
+            r'\b(?:for|while)\s*\(.*?([A-Za-z_]\w*)\s*(?:<=|<)\s*'
+            r'([A-Za-z_]\w*|\d+)')
+        write_re = re.compile(
+            r'\b([A-Za-z_]\w*)\s*\[\s*([A-Za-z_]\w*)\s*\]\s*=')
+        for i, line in enumerate(code_lines):
+            lm = loop_re.search(line)
+            if not lm:
+                continue
+            idx_var, bound_expr = lm.group(1), lm.group(2)
+            window = self._get_context_window(code_lines, i, window=6)
+            dest_name, dest_size = None, None
+            for wline in window:
+                wm = write_re.search(wline)
+                if wm and wm.group(2) == idx_var:
+                    dest_name = wm.group(1)
+                    break
+            if dest_name and dest_name in layout:
+                dest_size = layout[dest_name].get('size') or None
+            bound_is_const = bool(re.fullmatch(r'\d+', bound_expr))
+            if dest_size and bound_is_const:
+                bound_n = int(bound_expr)
+                if bound_n > dest_size:
+                    v = Vulnerability(
+                        type=VulnerabilityType.BUFFER_OVERFLOW,
+                        function_name=function_name,
+                        line_number=i + 1,
+                        line_content=line.strip(),
+                        confidence=0.65,
+                        description=(
+                            f"copy loop writes up to index {bound_n} into "
+                            f"'{dest_name}', which is only {dest_size} "
+                            "bytes on the stack"),
+                        remediation=(
+                            f"bound the loop by sizeof({dest_name}) "
+                            f"({dest_size}), not by {bound_expr}"),
+                        context_notes=[
+                            f"destination '{dest_name}' size from stack "
+                            f"layout: {dest_size}",
+                            f"loop bound is the constant {bound_n}"],
+                    )
+                    v.severity = self._compute_severity(v.type, v.confidence, None)
+                    vulns.append(v)
+                continue
+            if dest_name and not bound_is_const:
+                if bound_expr in tainted_vars:
+                    conf = 0.5
+                    note = (
+                        f"loop bound '{bound_expr}' is externally "
+                        "tainted input, not the destination's own size")
+                elif dest_size:
+                    conf = 0.3
+                    note = (
+                        f"loop bound '{bound_expr}' is a variable, not "
+                        f"destination '{dest_name}''s own size "
+                        f"({dest_size})")
+                else:
+                    continue
+                v = Vulnerability(
+                    type=VulnerabilityType.BUFFER_OVERFLOW,
+                    function_name=function_name,
+                    line_number=i + 1,
+                    line_content=line.strip(),
+                    confidence=conf,
+                    description=(
+                        f"copy loop into '{dest_name}' is bounded by "
+                        f"'{bound_expr}', which is not derived from "
+                        f"{dest_name}'s own allocated size"),
+                    remediation=(
+                        f"clamp the loop bound to the actual capacity of "
+                        f"'{dest_name}' before writing"),
+                    context_notes=[note],
+                )
+                v.severity = self._compute_severity(v.type, v.confidence, None)
+                vulns.append(v)
+        return vulns
     def _deduplicate_vulnerabilities(self, vulns):
         best: Dict[Tuple[str, int, VulnerabilityType], Vulnerability] = {}
         for v in vulns:
