@@ -205,7 +205,8 @@ class RadareMixin:
                     has_serial = True
             if not has_inno and 'inno setup' in tl:
                 has_inno = True
-            if not has_nsis and ('nullsoft' in tl or 'nsis' in tl):
+            if not has_nsis and re.search(
+                    r'\bnullsoft\b|\bnsis\b|nsis error', tl):
                 has_nsis = True
             if not has_go and ('go build id' in tl
                                or 'runtime.gopanic' in tl
