@@ -76,6 +76,61 @@ How RPDA analyzes a binary, in enough detail to reason about false positives, tu
 └────────────────────────────────────────────────────────────────┘
 ```
 
+### 1.1 Coverage, evidence provenance, and program identity
+
+The analysis result includes `analysis_quality` so a missing finding or weak
+classification can be interpreted against the amount of analysis actually
+performed:
+
+- `functions` reports discovered, selected, attempted, analyzed, failed, and
+  omitted-by-limit counts. The current per-run function cap is also recorded.
+- `call_graph` reports edge counts by evidence source, the fraction of selected
+  functions that occur as an edge endpoint, the builder strategy and its
+  fallback limits, plus up to 1,000 edge records with caller, callee, source,
+  and a qualitative confidence score.
+- `reachability` says whether the result came from a managed or native
+  call-graph traversal, or whether RPDA had to conservatively treat all
+  functions as reachable. A fallback reason is included when applicable.
+- `entrypoint_resolution` records the selected startup-chain method, its
+  qualitative confidence, whether the discovered call graph reaches the
+  selected address, and whether the target was identified by a recognized
+  symbol. A graph path to a heuristic candidate does not prove that the
+  candidate is `main`/`WinMain`; heuristic targets are explicitly labeled
+  unconfirmed and low-confidence in the report.
+
+Call-edge sources currently include Radare2 `agCj`, `aflj` call references,
+`pdfj` call instructions, managed CIL call tokens, and decompiled-name matches.
+These confidence values are ranking hints, **not calibrated probabilities**.
+In particular, a decompiled-name match is weaker evidence than a call target
+decoded from an instruction.
+
+`re_context.program_identity` describes facts available without executing the
+sample: PE kind (DLL, GUI/console/native executable), architecture, subsystem,
+imported APIs grouped into capability families, selected behavior hints, and
+resource types or embedded PE/ELF/ZIP payloads. Entrypoints also carry their
+source and supporting evidence (PE header, CLR metadata, recognized symbol,
+TLS directory, or export table).
+
+Imported APIs indicate capabilities the binary may use; they do not prove that
+the corresponding code path executes. Likewise, role hints such as
+`network_client_candidate` are suggestions based on imports, not a definitive
+description of the product. Reports and the TUI label these as static evidence
+and preserve the supporting API names. The current PE parser does not yet
+extract version-resource product/company descriptions or Authenticode trust;
+those remain separate future improvements.
+
+To inspect these values in an analysis JSON, look at:
+
+```text
+analysis_quality.functions
+analysis_quality.call_graph.edge_sources
+analysis_quality.call_graph.edge_evidence
+analysis_quality.reachability
+analysis_quality.entrypoint_resolution
+re_context.program_identity
+re_context.entrypoints[].evidence
+```
+
 ---
 
 ## 2. Radare2 integration
@@ -147,7 +202,7 @@ This profile drives:
 
 ## 4. Decompilation chain
 
-`_decompiler_chain` is detected once at init (`Lc`):
+`_decompiler_chain` is detected once at init (`LD`):
 
 - `pdg` — r2ghidra plugin (best quality)
 - `pdd` — r2dec plugin (good quality)
@@ -275,6 +330,21 @@ When a sink is suppressed, `_note_suppression()` logs it, and `suppressed_findin
 | `sqlite3_exec` | tainted SQL | `+0.20` |
 
 Final confidence clamped to `[0.05, 1.0]`.
+
+Decompiler comments are masked before sink, taint, and memory-safety analysis
+while line positions are preserved. In particular, pseudo-calls rendered in
+comments are not treated as calls. A `memcpy` call by itself is not evidence
+of an overflow: absent a destination-bound comparison that demonstrates the
+copy exceeds the buffer, it remains a low-confidence candidate with an
+explicit limitation note. Unresolved decompiler operands are capped at very
+low confidence. Likewise, an execution API is not labeled as code execution
+vulnerability merely because it appears in the function; the current static
+analysis must establish a relevant command execution category and reports
+missing tainted flow as low confidence.
+
+For PE files, architecture in the selected profile comes from the COFF
+machine field. A conflicting Radare2 architecture hint is retained as a
+reported conflict, but does not override the PE result.
 
 ---
 

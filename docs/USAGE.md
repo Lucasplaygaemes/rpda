@@ -25,6 +25,7 @@ python rpda.py --search <query> | --search-ioc <value> | --search-family <name>
 | `binary_path`        | path | _(required)_        | Binary to analyze, or directory in `--batch` mode |
 | `-o`, `--output-dir` | dir  | `./analysis_output` | Where artifacts are written                       |
 | `-x`, `--run-tag`    | str  | _(none)_            | Tag for this run: `analysis-<tag>.json`           |
+| `--max-functions`    | int  | `1000`              | Maximum functions to analyze per binary, including batch samples |
 
 ### 2.2 Rules and signatures
 

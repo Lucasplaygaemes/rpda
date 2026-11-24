@@ -96,7 +96,7 @@ the upstream implementation contains the decompiler component written in C++
 and does not require installing or launching the full Ghidra GUI. The plugin
 adds the `pdg` command (and related commands such as `pdgj`).
 
-At startup RPDA asks Radare2 for its available core plugins (`Lc`). If `pdg`
+At startup RPDA asks Radare2 for its available decompilers (`LD`). If `pdg`
 is present, RPDA puts it first in its decompiler chain, followed by `pdd`
 (r2dec), then Radare2's built-in `pdc` and raw `pdf`. For a native function,
 RPDA seeks to its address and tries that chain until a decompiler returns
@@ -131,8 +131,8 @@ r2pm -ci r2ghidra
 Verify plugin discovery and decompilation:
 
 ```bash
-r2 -q0 -c 'Lc~pdg' /bin/ls
-r2 -q -c 'pdg?' /bin/ls
+r2 -q -e bin.cache=true -c 'LD' /bin/ls
+r2 -q -e bin.cache=true -c 'pdg?' /bin/ls
 ```
 
 Some distribution packages ship an older `r2pm` that cannot parse the current
@@ -421,6 +421,7 @@ cd /path/to/radare2 && sys/uninstall.sh
 1. `r2 -v` returns a version ≥ 5.0
 2. `python rpda.py --help` prints without traceback
 3. `python rpda.py /bin/ls -o /tmp/test` produces a subdirectory
-4. In full mode, `r2 -q0 -c 'Lc' /bin/ls | grep pdg` shows r2ghidra.
+4. In full mode, `r2 -q -e bin.cache=true -c 'LD' /bin/ls | grep -Fx pdg`
+   shows r2ghidra.
 
 If all four pass, the install is healthy.
