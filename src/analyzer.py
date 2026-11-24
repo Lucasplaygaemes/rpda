@@ -377,6 +377,58 @@ class ReverseEngineerAnalyzer(
         else:
             profile.pop('architecture_conflict', None)
 
+    def _prioritize_functions_for_cap(self, functions: List[Dict],
+                                       limit: int) -> List[Dict]:
+        """Order discovered functions by analyst risk before the hard cap.
+
+        Only 1000 of e.g. 8548 functions get the expensive decompile+taint
+        pass, so which 1000 matters. Previously this was just aflj's own
+        order (roughly address order), which meant large binaries almost
+        always analyzed CRT/startup code and missed deep application logic.
+        This scores every function from already-computed, free data (no
+        extra r2 calls) and keeps the entry chain unconditionally.
+        """
+        reverse_graph = (self._call_graph or {}).get('reverse', {}) or {}
+        reachable = getattr(self, '_reachable', None) or set()
+        path_map = getattr(self, '_path_to_entry', None) or {}
+        chain_addrs = {
+            self._normalize_addr(c.get('addr'))
+            for c in (getattr(self, '_entry_chain', None) or [])
+            if c.get('addr')
+        }
+        library_prefixes = (
+            'sym.imp.', 'reloc.', 'imp.', 'sym.reloc.', 'fcn.crt',
+            'loc.', 'sub.', '__',
+        )
+
+        def score(fn: Dict) -> Tuple[float, float]:
+            addr = self._normalize_addr(fn.get('addr'))
+            name = fn.get('name', '') or ''
+            s = 0.0
+            if addr and addr in chain_addrs:
+                s += 1000.0  # always kept, sorts first
+            if addr and addr in reachable:
+                s += 50.0
+            if addr and addr in path_map:
+                dist = path_map[addr][0]
+                if dist is not None and dist >= 0:
+                    s += max(0.0, 20.0 - dist)
+            in_degree = len(reverse_graph.get(addr, ())) if addr else 0
+            s += min(in_degree, 15) * 1.5
+            if name.startswith(library_prefixes):
+                s -= 12.0
+            if name.startswith('sym.') and not name.startswith('sym.imp.'):
+                s += 3.0  # named, non-import symbol: likely app code
+            size = fn.get('size', 0) or 0
+            try:
+                s += min(float(size) / 256.0, 8.0)
+            except (TypeError, ValueError):
+                pass
+            return (-s, float(fn.get('addr') or 0))
+
+        ordered = sorted(functions, key=score)
+        return ordered[:limit]
+
     def run_full_analysis(self, mode: str = 'auto') -> Dict:
         logger.info("Starting full analysis...")
         start_time = time.time()
@@ -467,7 +519,13 @@ class ReverseEngineerAnalyzer(
                 f"Path map: {len(self._path_to_entry)} function addresses reachable "
                 f"from analysis entry ({analysis_entry})")
             discovered_function_count = len(functions)
-            functions = functions[:self.max_functions]
+            if discovered_function_count > self.max_functions:
+                functions = self._prioritize_functions_for_cap(
+                    functions, self.max_functions)
+                logger.info(
+                    f"Function cap: {discovered_function_count} discovered, "
+                    f"{self.max_functions} selected by risk priority "
+                    f"(entry-proximity, in-degree, non-library name, size)")
             selected_function_count = len(functions)
             primary_reverse = self._call_graph.get('reverse', {}) or {}
             hub_addrs = {
