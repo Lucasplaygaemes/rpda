@@ -200,6 +200,12 @@ class RulesMixin:
             signals.add('anti_debug')
         if threat.get('injection_indicators') and _has_strong(threat['injection_indicators']):
             signals.add('injection')
+        if threat.get('credential_access_indicators') and _has_strong(
+                threat['credential_access_indicators']):
+            signals.add('credential_access')
+        if threat.get('mining_indicators') and _has_strong(
+                threat['mining_indicators']):
+            signals.add('mining')
         shellcode = threat.get('shellcode_indicators') or []
         if shellcode and any(
                 s.get('confidence') in ('high', 'medium') for s in shellcode):

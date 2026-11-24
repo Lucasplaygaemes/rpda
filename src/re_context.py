@@ -178,6 +178,7 @@ class ReContextMixin:
             'arch': headers.get('arch'),
             'subsystem': headers.get('subsystem'),
             'export_name': headers.get('export_dll_name') or None,
+            'version_info': dict(getattr(pe, 'version_info', {}) or {}),
             'capability_evidence': capability_evidence,
             'role_hints': roles,
             'resource_types': dict(sorted(resource_types.items())),

@@ -73,7 +73,9 @@ LEGACY_DANGEROUS_CALLS = frozenset({
 SIGNATURE_URL_PATTERNS = [
     r'^https?://ocsp\.',
     r'^https?://crl\.',
+    r'^https?://crl\d+\.',
     r'^https?://cacerts\.',
+    r'^https?://www\.digicert\.com/CPS',
     r'^https?://schemas\.microsoft\.com',
     r'^https?://docs\.microsoft\.com',
     r'^https?://go\.microsoft\.com',
@@ -92,6 +94,7 @@ SIGNATURE_DOMAIN_WHITELIST = {
     'www.python.org', 'golang.org', 'www.rust-lang.org',
     'www.apple.com', 'www.microsoft.com', 'www.windows.com',
     'ns.adobe.com',
+    'valvesoftware.com', 'steamstatic.com', 'steamcontent.com',
 }
 CRYPTO_HEX_PATTERNS = [
     ('AES S-box',               '637c777bf26b6fc5'),
@@ -156,7 +159,6 @@ ANTI_DEBUG_PATTERNS = [
     (r'(?i)\bhypervisor\b',                  'Hypervisor detection',   'T1497.001'),
 ]
 INJECTION_APIS = {
-    'OpenProcess':           'T1055',
     'VirtualAllocEx':        'T1055.002',
     'WriteProcessMemory':    'T1055.002',
     'CreateRemoteThread':    'T1055.002',
@@ -166,6 +168,16 @@ INJECTION_APIS = {
     'NtUnmapViewOfSection':  'T1055.012',
     'process_vm_writev':     'T1055',
 }
+STEALER_CREDENTIAL_APIS = frozenset({
+    'CredEnumerateA', 'CredEnumerateW', 'CredReadA', 'CredReadW',
+    'LsaEnumerateLogonSessions', 'SamQueryInformationUser',
+})
+MINING_STRING_PATTERNS = (
+    (r'(?i)\bstratum\+(?:tcp|ssl)://', 'Stratum mining endpoint'),
+    (r'(?i)\bmining\.(?:subscribe|authorize|submit)\b',
+     'Stratum mining protocol'),
+    (r'(?i)\beth_submitWork\b|\bgetwork\b', 'Proof-of-work submission'),
+)
 SHELLCODE_BYTE_PATTERNS = [
     ('e800000000',   'GetPC via call $+5'),
     ('d9eed97424',   'fnstenv GetPC (fldz + fnstenv)'),
@@ -241,7 +253,7 @@ DEFAULT_PLAYBOOKS: Dict = {
             'description': 'Infostealer — network + credential access',
             'requires_all': [
                 'network',
-                {'any_of': ['crypto', 'registry', 'file_io']},
+                'credential_access',
             ],
             'confidence_range': [0.60, 0.90],
         },
@@ -249,7 +261,7 @@ DEFAULT_PLAYBOOKS: Dict = {
             'name': 'coinminer',
             'category': 'Coinminer',
             'description': 'Coinminer — crypto mining + network',
-            'requires_all': ['crypto', 'network'],
+            'requires_all': ['mining', 'network'],
             'confidence_range': [0.60, 0.85],
         },
         {
@@ -468,7 +480,7 @@ CAPABILITY_FAMILIES = {
         'IsProcessorFeaturePresent',
     ],
     'INJECTION': [
-        'OpenProcess', 'VirtualAllocEx', 'WriteProcessMemory',
+        'VirtualAllocEx', 'WriteProcessMemory',
         'CreateRemoteThread', 'NtCreateThreadEx', 'QueueUserAPC',
         'SetThreadContext', 'NtUnmapViewOfSection', 'process_vm_writev',
     ],

@@ -355,12 +355,18 @@ def _signal_authenticode(threat, reasons) -> Dict:
         if m:
             delta = int(m.group(1))
             break
-    notes = [f"Signed PE ({size} bytes certificate)"]
+    notes = [
+        f"Certificate-table marker detected ({size} bytes); "
+        "signature integrity and signer trust were not validated"]
     if delta is not None:
         notes.append(f"Penalty applied: {delta:+d}")
     else:
-        notes.append("Penalty not applied (malicious signal present)")
-    return {'present': True, 'value': 'signed', 'notes': notes}
+        notes.append("No score adjustment was made based on this marker")
+    return {
+        'present': True,
+        'value': 'certificate table present; unverified',
+        'notes': notes,
+    }
 # ----------------------------------------------------------------------
 # STEP 4
 # ----------------------------------------------------------------------

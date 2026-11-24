@@ -777,6 +777,18 @@ int main(int argc, char **argv) {{
                 r.append(
                     f"  Type evidence: "
                     f"{'; '.join(identity['kind_evidence'][:3])}")
+            version_info = identity.get('version_info') or {}
+            if version_info:
+                r.append("  PE version metadata:")
+                for field, label in (
+                        ('product_name', 'Product'),
+                        ('file_description', 'Description'),
+                        ('company_name', 'Company'),
+                        ('file_version', 'File version'),
+                        ('product_version', 'Product version'),
+                        ('original_filename', 'Original filename')):
+                    if version_info.get(field):
+                        r.append(f"    {label:18s}: {version_info[field]}")
             if identity.get('role_hints'):
                 r.append("  Behavior hints (not proof of execution):")
                 for hint in identity['role_hints'][:8]:

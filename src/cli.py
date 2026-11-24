@@ -64,6 +64,9 @@ def main():
             'malware: attacker view (START HERE, attack chain); '
             'explore: analyst view (entry chain, capabilities); '
             'analytic: explore + deep origin classification'))
+    parser.add_argument(
+        '--max-functions', type=int, default=1000,
+        help='Maximum functions to analyze per binary (default: 1000)')
     parser.add_argument("--rules", default=None,
                         help="Directory with custom rules and playbooks "
                              "(*.yaml, *.yml, *.json)")
@@ -168,6 +171,8 @@ def main():
                              "Output files: analysis-<tag>[-N].{json,txt}")
     
     args = parser.parse_args()
+    if args.max_functions < 1:
+        parser.error('--max-functions must be at least 1')
     # ---- Info commands (no binary needed) ----
     store = None
     if (args.history or args.show or args.search
@@ -261,7 +266,8 @@ def main():
         try:
             summary = run_batch_mode(
                 args.binary_path, args.output_dir,
-                rules_dir=args.rules)
+                rules_dir=args.rules,
+                max_functions=args.max_functions)
             if 'error' in summary:
                 print(f"Error: {summary['error']}")
                 sys.exit(1)
@@ -305,6 +311,7 @@ def main():
         with ReverseEngineerAnalyzer(
                 args.binary_path, output_dir=args.output_dir,
                 rules_dir=args.rules, signatures_dir=args.signatures_dir) as analyzer:
+            analyzer.max_functions = args.max_functions
             analyzer.enable_threat_classification = not args.no_threat
             analyzer.enable_playbooks = not args.no_playbooks
             analyzer.enable_auto_decrypt = not args.no_decrypt

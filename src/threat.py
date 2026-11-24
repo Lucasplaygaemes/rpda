@@ -225,6 +225,8 @@ class ThreatMixin:
         parts = ip.split('.')
         if len(parts) != 4:
             return False
+        if any(len(part) > 1 and part.startswith('0') for part in parts):
+            return False
         try:
             octets = [int(p) for p in parts]
         except ValueError:
@@ -265,12 +267,17 @@ class ThreatMixin:
         base = domain.split('.')[0]
         if len(base) < 3:
             return False
-        if domain.lower() in SIGNATURE_DOMAIN_WHITELIST:
+        domain_lower = domain.lower()
+        if (domain_lower in SIGNATURE_DOMAIN_WHITELIST
+                or any(domain_lower.endswith('.' + trusted)
+                       for trusted in SIGNATURE_DOMAIN_WHITELIST)):
             return False
         return True
     @staticmethod
     def _is_plausible_url(url: str) -> bool:
         u = url.strip()
+        if re.search(r'%(?:[0-9]+\$)?[sdif]', u, re.IGNORECASE):
+            return False
         for pat in SIGNATURE_URL_PATTERNS:
             if re.match(pat, u, re.IGNORECASE):
                 return False
@@ -297,6 +304,7 @@ class ThreatMixin:
         ip_re = re.compile(
             r'\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}'
             r'(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b')
+        oid_re = re.compile(r'(?<!\d)(?:\d{1,3}\.){4,}\d{1,3}(?!\d)')
         url_re = re.compile(r'https?://[A-Za-z0-9\-._~:/?#\[\]@!$&\'()*+,;=%]+')
         domain_re = re.compile(
             r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+'
@@ -326,6 +334,7 @@ class ThreatMixin:
                 continue
             vaddr = s.get('vaddr')
             ah = hex(vaddr) if isinstance(vaddr, int) else str(vaddr or '?')
+            oid_spans = [m.span() for m in oid_re.finditer(text)]
             
             for m in url_re.finditer(text):
                 u = m.group(0)
@@ -334,14 +343,21 @@ class ThreatMixin:
                 host_match = re.search(r'https?://([^/]+)', u)
                 if host_match:
                     host = host_match.group(1).lower()
+                    trusted_domains = (
+                        set(GENERIC_TOOL_DOMAINS)
+                        | set(SIGNATURE_DOMAIN_WHITELIST)
+                    )
                     if any(host == d or host.endswith('.' + d)
-                           for d in GENERIC_TOOL_DOMAINS):
+                           for d in trusted_domains):
                         continue
                 if u not in seen['urls']:
                     seen['urls'].add(u)
                     iocs['urls'].append({'value': u, 'addr': ah})
             for m in ip_re.finditer(text):
                 ip = m.group(0)
+                if any(start <= m.start() and end >= m.end()
+                       for start, end in oid_spans):
+                    continue
                 if not self._is_plausible_ip(ip):
                     continue
                 if self._ip_is_version_context(text, m.start(), m.end()):
@@ -356,12 +372,19 @@ class ThreatMixin:
                     iocs['ips'].append({'value': ip, 'addr': ah})
             for m in domain_re.finditer(text):
                 d = m.group(0).lower()
+                if d.endswith('.cc') and text.strip().lower() == d:
+                    continue
                 if not self._is_plausible_domain(d):
                     continue
                 if len(d.split('.')[0]) < 5:
                     continue
-                if d in GENERIC_TOOL_DOMAINS or any(
-                        d.endswith('.' + g) for g in GENERIC_TOOL_DOMAINS):
+                trusted_domains = (
+                    set(GENERIC_TOOL_DOMAINS)
+                    | set(SIGNATURE_DOMAIN_WHITELIST)
+                )
+                if d in trusted_domains or any(
+                        d.endswith('.' + trusted)
+                        for trusted in trusted_domains):
                     continue
                 ctx_lo = max(0, m.start() - 40)
                 ctx = text[ctx_lo:m.start()].lower()
@@ -618,6 +641,7 @@ class ThreatMixin:
         except Exception:
             strings_data = []
         persistence, anti_debug, injection = [], [], []
+        credential_access, mining = [], []
         for pat, desc, tid in PERSISTENCE_PATTERNS:
             matches = self._find_string_matches(strings_data, pat)
             if not matches:
@@ -673,6 +697,34 @@ class ThreatMixin:
                 'called_in': usage['called_in'][:3],
                 'reachable_calls': usage['reachable_calls'][:3],
             })
+        for api in STEALER_CREDENTIAL_APIS:
+            usage = self._check_api_referenced_by(api)
+            if not usage['imported']:
+                continue
+            conf = 'high' if usage['reachable_calls'] else (
+                'medium' if usage['called_in'] else 'low')
+            credential_access.append({
+                'api': api,
+                'confidence': conf,
+                'called_in': usage['called_in'][:3],
+                'reachable_calls': usage['reachable_calls'][:3],
+            })
+        for item in strings_data:
+            if not isinstance(item, dict):
+                continue
+            value = item.get('string') or ''
+            for pattern, description in MINING_STRING_PATTERNS:
+                if not re.search(pattern, value):
+                    continue
+                refs, reachable = self._check_refs_to_addr(item.get('vaddr'))
+                mining.append({
+                    'indicator': description,
+                    'confidence': self._confidence_from_refs(refs, reachable),
+                    'string': value[:120],
+                    'referenced_by': refs[:3],
+                    'reachable_refs': reachable[:3],
+                })
+                break
         overlay_size, overlay_kind = self._detect_overlay()
         anomalies = self._detect_anomalous_sections()
         fw = (self.profile or {}).get('framework') or ''
@@ -843,18 +895,10 @@ class ThreatMixin:
             else:
                 score += min(15, len(anomalies) * 5)
                 reasons.append(f"anomalous sections: {len(anomalies)}")
-        if overlay_kind == 'authenticode' and score > 0:
-            has_malicious = bool(
-                persistence
-                or injection
-                or any(s.get('confidence') == 'high' for s in shellcode)
-                or (anti_debug and any(a.get('confidence') == 'high' for a in anti_debug))
-            )
-            if not has_malicious:
-                delta = min(15.0, score)
-                score -= delta
-                reasons.append(
-                    f"authenticode-signed (-{delta:.0f} from {score + delta:.0f})")
+        if overlay_kind == 'authenticode':
+            reasons.append(
+                'Authenticode certificate-table marker detected; '
+                'signature integrity and signer trust were not validated')
         m = self.mitigations or {}
         if not m.get('pie') and not m.get('canary') and not m.get('nx'):
             score += 5
@@ -930,6 +974,8 @@ class ThreatMixin:
             persistence_indicators=persistence,
             anti_debug_indicators=anti_debug,
             injection_indicators=injection,
+            credential_access_indicators=credential_access,
+            mining_indicators=mining,
             shellcode_indicators=shellcode,
             playbook_matches=[],
             mitre_techniques=sorted(mitre),

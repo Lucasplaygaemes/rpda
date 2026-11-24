@@ -259,11 +259,10 @@ class RadareMixin:
             available = self._execute_radare2_command('LD')
         except Exception:
             available = ""
-        names = {
-            line.strip()
-            for line in available.splitlines()
-            if line.strip() in {'pdg', 'pdd', 'pdc'}
-        }
+        names = set()
+        for line in available.splitlines():
+            tokens = re.findall(r'(?<![A-Za-z0-9_])(pdg|pdd|pdc)(?![A-Za-z0-9_])', line, re.I)
+            names.update(token.lower() for token in tokens)
         chain = [name for name in ('pdg', 'pdd', 'pdc') if name in names]
         if 'pdg' not in names:
             logger.warning(

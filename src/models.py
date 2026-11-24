@@ -92,6 +92,8 @@ class ThreatReport:
     persistence_indicators: List[Dict] = field(default_factory=list)
     anti_debug_indicators: List[Dict] = field(default_factory=list)
     injection_indicators: List[Dict] = field(default_factory=list)
+    credential_access_indicators: List[Dict] = field(default_factory=list)
+    mining_indicators: List[Dict] = field(default_factory=list)
     shellcode_indicators: List[Dict] = field(default_factory=list)
     playbook_matches: List[Dict] = field(default_factory=list)
     mitre_techniques: List[str] = field(default_factory=list)

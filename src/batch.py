@@ -18,7 +18,8 @@ from .models import *
 from .models import _normalize_to_dict
 from .analyzer import ReverseEngineerAnalyzer
 def run_batch_mode(directory: str, output_dir: str,
-                   rules_dir: Optional[str] = None) -> Dict:
+                   rules_dir: Optional[str] = None,
+                   max_functions: int = 1000) -> Dict:
     samples_dir = Path(directory)
     if not samples_dir.is_dir():
         logger.error(f"Batch mode: not a directory: {directory}")
@@ -41,6 +42,7 @@ def run_batch_mode(directory: str, output_dir: str,
             with ReverseEngineerAnalyzer(
                     str(sample), output_dir=str(sample_out),
                     rules_dir=rules_dir) as analyzer:
+                analyzer.max_functions = max_functions
                 res = analyzer.run_full_analysis()
                 if 'error' in res:
                     errors.append({'sample': sample.name, 'error': res['error']})

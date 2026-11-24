@@ -57,6 +57,7 @@ class PE:
         self.imports: List[Dict] = []
         self.exports: List[Dict] = []
         self.resources: List[Dict] = []
+        self.version_info: Dict[str, str] = {}
         self.debug: Dict = {}
         self.rich: Dict = {}
         self.is_valid = False
@@ -74,6 +75,7 @@ class PE:
             self._parse_exports()
             self._parse_debug()
             self._parse_resources()
+            self._parse_version_info()
             self.is_valid = True
         except Exception:
             pass
@@ -425,6 +427,89 @@ class PE:
                         'head_hex': head[:32].hex() if head else '',
                     })
         parse_dir(0, 0, [])
+    def _parse_version_info(self):
+        field_names = {
+            'companyname': 'company_name',
+            'filedescription': 'file_description',
+            'fileversion': 'file_version',
+            'internalname': 'internal_name',
+            'legalcopyright': 'legal_copyright',
+            'originalfilename': 'original_filename',
+            'productname': 'product_name',
+            'productversion': 'product_version',
+        }
+
+        def align4(offset):
+            return (offset + 3) & ~3
+
+        def parse_block(data, offset, limit):
+            if offset + 6 > limit:
+                return None
+            length, value_length, value_type = struct.unpack_from(
+                '<HHH', data, offset)
+            block_end = offset + length
+            if length < 6 or block_end > limit:
+                return None
+            key_end = offset + 6
+            while key_end + 1 < block_end:
+                if data[key_end:key_end + 2] == b'\x00\x00':
+                    break
+                key_end += 2
+            else:
+                return None
+            key = data[offset + 6:key_end].decode(
+                'utf-16-le', errors='ignore')
+            value_start = align4(key_end + 2)
+            value_size = value_length * (2 if value_type == 1 else 1)
+            value_end = value_start + value_size
+            if value_end > block_end:
+                return None
+            value = data[value_start:value_end]
+            children = []
+            child_offset = align4(value_end)
+            while child_offset + 6 <= block_end:
+                if not any(data[child_offset:block_end]):
+                    break
+                child = parse_block(data, child_offset, block_end)
+                if child is None:
+                    break
+                children.append(child)
+                next_offset = align4(child['end'])
+                if next_offset <= child_offset:
+                    break
+                child_offset = next_offset
+            return {
+                'key': key,
+                'value': value,
+                'children': children,
+                'end': block_end,
+            }
+
+        def collect(block, in_string_info=False):
+            is_string_info = (
+                in_string_info or block['key'].casefold() == 'stringfileinfo')
+            if is_string_info:
+                field = field_names.get(block['key'].casefold())
+                if field and block['value']:
+                    value = block['value'].decode(
+                        'utf-16-le', errors='ignore').split('\x00', 1)[0].strip()
+                    if value:
+                        self.version_info.setdefault(field, value)
+            for child in block['children']:
+                collect(child, is_string_info)
+
+        for resource in self.resources:
+            if str(resource.get('type', '')).upper() != 'VERSION':
+                continue
+            offset = resource.get('offset')
+            size = resource.get('size')
+            if not isinstance(offset, int) or not isinstance(size, int):
+                continue
+            if offset < 0 or size <= 0 or offset + size > len(self.data or b''):
+                continue
+            block = parse_block(self.data, offset, offset + size)
+            if block:
+                collect(block)
     # ------------------------------------------------------------------
     def imphash(self) -> Optional[str]:
         if not self.imports:
