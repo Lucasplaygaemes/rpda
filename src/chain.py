@@ -5,6 +5,10 @@ persistence, injection) into a phased narrative so the analyst can read
 """
 from collections import defaultdict
 from typing import Dict, List
+try:
+    from .constants import SOURCE_FILE_TLDS
+except Exception:  # pragma: no cover - fallback quando usado isolado
+    SOURCE_FILE_TLDS = frozenset({'cc', 'h', 'c', 'cpp', 'py', 'js', 'rs', 'go', 'md'})
 # MITRE ATT&CK technique -> kill-chain phase
 _TECHNIQUE_TO_PHASE = {
     # Execution
@@ -104,19 +108,22 @@ def compute_attack_chain(analysis_results: Dict, analyzer) -> Dict:
                     'high')
                 break
     # ---- Exports — dynamic invocation (Wannacry-style) ----
-    for exp in [ep for ep in entrypoints if ep.get('kind') == 'export'][:5]:
+    # Exports de DLL/loader nao sao evidencia de ataque: no maximo 3, 'medium'.
+    for exp in [ep for ep in entrypoints if ep.get('kind') == 'export'][:3]:
         add('execution',
             'export',
             f"Export {exp.get('name', '?')} @ {exp.get('addr', '?')} "
             f"(dynamically invoked by host)",
-            'high')
+            'medium')
     # ---- MITRE techniques directly ----
     for ttp in (threat.get('mitre_techniques') or []):
         phase = _TECHNIQUE_TO_PHASE.get(ttp)
         if phase:
-            add(phase, 'mitre', ttp, 'high')
+            add(phase, 'mitre', ttp, 'medium')
     # ---- Persistence indicators ----
     for p in (threat.get('persistence_indicators') or []):
+        if p.get('confidence', 'low') == 'low':
+            continue  # string sem xref: nao e narrativa de ataque
         add('persistence',
             'persistence',
             f"{p.get('indicator', '?')} "
@@ -124,6 +131,8 @@ def compute_attack_chain(analysis_results: Dict, analyzer) -> Dict:
             p.get('confidence', 'medium'))
     # ---- Injection (PrivEsc) ----
     for i in (threat.get('injection_indicators') or []):
+        if i.get('confidence', 'low') == 'low':
+            continue
         add('privilege-escalation',
             'injection',
             f"{i.get('api', '?')} "
@@ -131,6 +140,8 @@ def compute_attack_chain(analysis_results: Dict, analyzer) -> Dict:
             i.get('confidence', 'medium'))
     # ---- Anti-debug (Defense Evasion) ----
     for a in (threat.get('anti_debug_indicators') or []):
+        if a.get('confidence', 'low') == 'low':
+            continue
         add('defense-evasion',
             'anti-debug',
             f"{a.get('indicator', '?')} "
@@ -176,10 +187,14 @@ def compute_attack_chain(analysis_results: Dict, analyzer) -> Dict:
         'creds': 'credential-access',
         'sqlish': 'collection',
     }
+    per_kind: Dict[str, int] = defaultdict(int)
     for b in susp:
         kind = b.get('kind', '')
         phase = behavioral_phases.get(kind)
         if not phase:
+            continue
+        per_kind[kind] += 1
+        if per_kind[kind] > 5:
             continue
         add(phase,
             f'behavioral:{kind}',
@@ -189,8 +204,15 @@ def compute_attack_chain(analysis_results: Dict, analyzer) -> Dict:
     iocs = threat.get('iocs') or {}
     for url in (iocs.get('urls') or [])[:3]:
         add('c2', 'url', url.get('value', '?')[:100], 'medium')
-    for d in (iocs.get('domains') or [])[:3]:
-        add('c2', 'domain', d.get('value', '?'), 'medium')
+    shown_domains = 0
+    for d in (iocs.get('domains') or []):
+        val = str(d.get('value', '?'))
+        if val.rsplit('.', 1)[-1].lower() in SOURCE_FILE_TLDS:
+            continue
+        add('c2', 'domain', val, 'low')
+        shown_domains += 1
+        if shown_domains >= 3:
+            break
     for ip in (iocs.get('ips') or [])[:3]:
         add('c2', 'ip', ip.get('value', '?'), 'medium')
     # ---- Embedded executables in resources -> Execution ----
