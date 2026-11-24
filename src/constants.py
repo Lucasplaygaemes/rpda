@@ -95,29 +95,20 @@ SIGNATURE_DOMAIN_WHITELIST = {
     'www.apple.com', 'www.microsoft.com', 'www.windows.com',
     'ns.adobe.com',
     'valvesoftware.com', 'steamstatic.com', 'steamcontent.com',
+    'steampowered.com', 'steamcommunity.com', 'steamserver.net',
+    'openssl.org', 'fakecaptiveportal.org', 'curl.se', 'haxx.se',
+    'zlib.net', 'sqlite.org', 'mozilla.org', 'google.com',
+    'googleapis.com', 'gstatic.com', 'protobuf.dev', 'abseil.io',
 }
 CRYPTO_HEX_PATTERNS = [
-    ('AES S-box',               '637c777bf26b6fc5'),
-    ('AES inverse S-box',       '52096ad53036a538'),
-    ('TEA delta (LE)',          'b979379e'),
-    ('TEA delta (BE)',          '9e3779b9'),
-    ('TEA negated delta (LE)',  '4788c861'),
-    ('TEA negated delta (BE)',  '61c88647'),
-    ('MD5 IV-A (LE)',           '01234567'),
-    ('MD5 IV-B (LE)',           '89abcdef'),
-    ('SHA256 IV-h0 (LE)',       '67e6096a'),
-    ('SHA256 IV-h1 (LE)',       '85ae67bb'),
-    ('SHA256 IV-h2 (LE)',       '72f36e3c'),
-    ('SHA256 IV-h3 (LE)',       '3af54fa5'),
-    ('SHA256 Alt IV-h0 (LE)',   '5be0cd19'),
-    ('SHA256 Alt IV-h1 (LE)',   '1f83d9ab'),
-    ('SHA256 Alt IV-h2 (LE)',   '9b05688c'),
-    ('SHA256 Alt IV-h3 (LE)',   '510e527f'),
-    ('CRC32 polynomial',        'edb88320'),
-    # RSA public exponent (65537) — presente em QUALQUER binário que linka
-    # RSA. NÃO é sinal de implementação de crypto. Vai ser skipado.
-    ('RSA Public Exponent',     '010001'),
-    ('RSA Public Exponent (LE)', '010000'),
+    # Padrões LONGOS (>= 8 bytes) de tabelas reais. Constantes de 4 bytes
+    # (MD5 IV 01234567, TEA delta, SHA256 IV) casam por acaso em MBs de
+    # .text e geravam falsos positivos em binários grandes (ex.: Steam).
+    ('AES S-box',         '637c777bf26b6fc53001672bfed7ab76'),
+    ('AES inverse S-box', '52096ad53036a538bf40a39e81f3d7fb'),
+    ('SHA256 K table',    '982f8a4291443771'),
+    ('MD5 T table',       '78a46ad756b7c7e8'),
+    ('CRC32 table',       '0000000096300777'),
 ]
 # SHA256 IVs — agrupar como 1 algo só se TODAS as 4 variantes (original ou alt)
 # estiverem presentes. Isoladas não contam.
@@ -129,10 +120,20 @@ SHA256_IV_LABELS = frozenset({
 })
 CRYPTO_STRING_PATTERNS = [
     ('ChaCha20',      'expand 32-byte k'),
-    ('Salsa20',       'expand 32-byte'),
-    ('Base64',        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'),
-    ('Base64 URL',    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'),
+    ('Salsa20',       'expand 16-byte k'),
 ]
+# Base64 é codificação, não criptografia: tratado à parte (não pontua).
+ENCODING_STRING_PATTERNS = [
+    ('Base64',        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'),
+]
+# "Domínios" que na verdade são nomes de arquivos-fonte (arena.cc, strutil.h)
+SOURCE_FILE_TLDS = frozenset({
+    'cc', 'h', 'c', 'cpp', 'hpp', 'py', 'js', 'rs', 'go', 'md', 'cs', 'rb',
+    'pl', 'sh', 'ts', 'cxx', 'hxx', 'inc', 'pdb', 'obj',
+})
+# Número de algoritmos distintos a partir do qual consideramos que se trata
+# de uma biblioteca criptográfica embutida (TLS/OpenSSL/BoringSSL), não malware.
+EMBEDDED_CRYPTO_LIB_MIN_ALGOS = 3
 PERSISTENCE_PATTERNS = [
     (r'(?i)CurrentVersion\\+Run',                'Registry Run key',    'T1547.001'),
     (r'(?i)CurrentVersion\\+RunOnce',            'Registry RunOnce',    'T1547.001'),
