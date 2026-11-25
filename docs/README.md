@@ -2,7 +2,7 @@
 
 **Static analysis, threat classification, and security auditing for binaries — powered by Radare2, with optional local-LLM verification and an interactive TUI.**
 
-RPDA is a beginner-friendly, AI-assisted tool for reverse engineering and
+RPDA is a beginner-friendly, optionally an AI-assisted tool for reverse engineering and
 malware triage. Point it at a binary; get back a navigable map of
 suspicious functions, behavioral families, decrypted strings, IOCs,
 attack chain, and ready-to-use YARA rules — in a few minutes. Meant to be
