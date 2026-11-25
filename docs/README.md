@@ -28,7 +28,7 @@ OpenAI-compatible endpoint: Colibri, Ollama, llama.cpp, vLLM).
 - Semantic sink analysis (buffer sizes via `afvj`/`afvd`)
 - UAF / double-free / format string / overflow detection
 - Call graph + reachability filtering + **paths-to-entry**
-- Signature DB (37 malware families, 9 behavioral patterns)
+- Signature DB (37 malware families, 9 behavioral patterns, more to be added soon)
 
 **Threat classification**
 
