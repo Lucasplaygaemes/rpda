@@ -45,6 +45,25 @@ Fixes applied (T1-T14 + editor integration):
       B7: action_goto_address uses resolver + picker
       B8: HelpScreen mentions new G syntax
       B9: HexScreen and _format_hex skip IL_ pseudo-addresses (managed)
+  - Onda 18 (workspaces + expand + worktime + scroll sync + hex focus):
+      C1: F expand (150 / 1000 with focus / unlimited) — _expanded_mode
+      C2: Ctrl+T → WorkTimeReportScreen modal (WorkTimeStore.format_report)
+      C3: Ctrl+W → new workspace (prompt path, run analysis, save)
+      C4: Ctrl+] / Ctrl+[ → next/prev workspace
+      C5: Alt+X → close active workspace (quit if last)
+      C6: Ctrl+L → reload analyzer (for cold workspaces)
+      C7: RAM-aware hot/cold workspace storage (hot = analyzer alive;
+          cold = JSON reload + lazy analyzer)
+      C8: Per-workspace UI state (panes, layout, filter, expanded,
+          selected, history, cols, stack ratio)
+      C9: Persistence in ~/.rpda/workspaces.json (restored when the
+          active binary matches the passed --tui path)
+      C10: Scroll sync detail→asm+hex (pauses when asm/hex has focus)
+      C11: FocusableStatic gains arrow/PgUp/PgDn/Home/End scroll bindings
+      C12: Per-workspace TUI time recording (hot: analyzer.record_tui_time;
+           cold: WorkTimeStore.record_session directly)
+      C13: Caches _fn_by_addr and _capabilities_cache (invalidate on switch)
+      C14: Fix i binding conflict (find_import wins, import alias dropped)
       This is a history comment section kept in the code for anyone
       who wants to see what changed with the last commits.
 """
@@ -54,8 +73,9 @@ import re
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from .constants import CAPABILITY_FAMILIES
 try:
     from textual.app import App, ComposeResult
@@ -71,6 +91,49 @@ except ImportError:
 from .annotations import AnnotationStore, apply_var_renames
 def is_available() -> bool:
     return _TEXTUAL_OK
+# ----------------------------------------------------------------------
+# RAM detection (workspaces hot/cold decision)
+# ----------------------------------------------------------------------
+def _detect_free_ram_gb() -> float:
+    """Return available RAM in GiB. Prefers psutil, falls back to /proc."""
+    try:
+        import psutil
+        return psutil.virtual_memory().available / (1024 ** 3)
+    except ImportError:
+        pass
+    try:
+        with open('/proc/meminfo', 'r') as f:
+            for line in f:
+                if line.startswith('MemAvailable:'):
+                    kb = int(line.split()[1])
+                    return kb / (1024 ** 2)
+    except Exception:
+        pass
+    return 0.0
+def _workspaces_json_path() -> Path:
+    return Path.home() / '.rpda' / 'workspaces.json'
+def _load_workspaces_file() -> Dict:
+    try:
+        p = _workspaces_json_path()
+        if p.exists():
+            data = json.loads(p.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+def _save_workspaces_file(data: Dict) -> None:
+    try:
+        p = _workspaces_json_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix('.json.tmp')
+        tmp.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False),
+            encoding='utf-8',
+        )
+        os.replace(tmp, p)
+    except Exception:
+        pass
 # ----------------------------------------------------------------------
 # Session prep
 # ----------------------------------------------------------------------
@@ -205,6 +268,31 @@ def _rank_from_json(analysis_results: Dict) -> List[Dict]:
     out.sort(key=lambda x: -x['score'])
     return out[:20]
 # ======================================================================
+# Workspace
+# ======================================================================
+@dataclass
+class Workspace:
+    binary_path: str
+    binary_name: str
+    sha: str
+    analysis_results: Dict
+    session: Dict
+    analyzer: Optional[Any]
+    hot: bool
+    created_at: float
+    # UI state — saved/restored on switch
+    panes_visible: Dict[str, bool] = field(default_factory=dict)
+    layout_mode: str = 'sidebar'
+    hide_libraries: bool = False
+    expanded_mode: bool = False
+    selected: Dict = field(default_factory=dict)
+    history: List[Dict] = field(default_factory=list)
+    history_idx: int = -1
+    main_cols: Dict[str, int] = field(default_factory=dict)
+    stack_ratio_idx: int = 0
+    active_since: Optional[float] = None
+    tui_seconds_accumulated: float = 0.0
+# ======================================================================
 # Widgets & Modals
 # ======================================================================
 if _TEXTUAL_OK:
@@ -212,8 +300,94 @@ if _TEXTUAL_OK:
         """Markdown that can receive focus."""
         can_focus = True
     class FocusableStatic(Static):
-        """Static that can receive focus (for asm/hex panels)."""
+        """Static that can receive focus and scroll via keyboard."""
         can_focus = True
+        BINDINGS = [
+            Binding('up', 'pane_scroll_up', 'Up', show=False),
+            Binding('down', 'pane_scroll_down', 'Down', show=False),
+            Binding('pageup', 'pane_scroll_page_up', 'Page Up', show=False),
+            Binding('pagedown', 'pane_scroll_page_down', 'Page Down', show=False),
+            Binding('home', 'pane_scroll_home', 'Home', show=False),
+            Binding('end', 'pane_scroll_end', 'End', show=False),
+        ]
+        def action_pane_scroll_up(self):
+            try:
+                self.scroll_relative(y=-1, animate=False)
+            except Exception:
+                pass
+        def action_pane_scroll_down(self):
+            try:
+                self.scroll_relative(y=1, animate=False)
+            except Exception:
+                pass
+        def action_pane_scroll_page_up(self):
+            try:
+                h = max(1, (self.size.height or 10) - 2)
+                self.scroll_relative(y=-h, animate=False)
+            except Exception:
+                pass
+        def action_pane_scroll_page_down(self):
+            try:
+                h = max(1, (self.size.height or 10) - 2)
+                self.scroll_relative(y=h, animate=False)
+            except Exception:
+                pass
+        def action_pane_scroll_home(self):
+            try:
+                self.scroll_to(y=0, animate=False)
+            except Exception:
+                pass
+        def action_pane_scroll_end(self):
+            try:
+                self.scroll_to(y=self.max_scroll_y, animate=False)
+            except Exception:
+                pass
+    class FocusableScrollPane(VerticalScroll):
+        """Focusable, scrollable pane for ASM/HEX content.
+        Static widgets in Textual don't compute max_scroll_y reliably even
+        with overflow:auto, so scroll actions were no-ops. Wrapping the
+        content Static in a VerticalScroll gives us real scroll capability
+        and reliable max_scroll_y for keyboard scroll + scroll sync.
+        """
+        can_focus = True
+        BINDINGS = [
+            Binding('up', 'pane_up', 'Up', show=False, priority=True),
+            Binding('down', 'pane_down', 'Down', show=False, priority=True),
+            Binding('pageup', 'pane_pgup', 'Page Up', show=False, priority=True),
+            Binding('pagedown', 'pane_pgdn', 'Page Down', show=False, priority=True),
+            Binding('home', 'pane_home', 'Home', show=False, priority=True),
+            Binding('end', 'pane_end', 'End', show=False, priority=True),
+        ]
+        def action_pane_up(self):
+            try:
+                self.scroll_up(animate=False)
+            except Exception:
+                pass
+        def action_pane_down(self):
+            try:
+                self.scroll_down(animate=False)
+            except Exception:
+                pass
+        def action_pane_pgup(self):
+            try:
+                self.scroll_page_up(animate=False)
+            except Exception:
+                pass
+        def action_pane_pgdn(self):
+            try:
+                self.scroll_page_down(animate=False)
+            except Exception:
+                pass
+        def action_pane_home(self):
+            try:
+                self.scroll_home(animate=False)
+            except Exception:
+                pass
+        def action_pane_end(self):
+            try:
+                self.scroll_end(animate=False)
+            except Exception:
+                pass
     # ------------------------------------------------------------------
     # Modals
     # ------------------------------------------------------------------
@@ -251,7 +425,12 @@ if _TEXTUAL_OK:
                         "**Panes**\n"
                         "- `1`/`T` chain | `2` detail | `3`/`v` ASM | `4`/`b` HEX | `5` IOC\n"
                         "- `X` close focused pane\n"
-                        "- `[` / `]` prev/next pane | `Tab`/`Shift+Tab` cycle focus\n\n"
+                        "- `[` / `]` prev/next pane | `Tab`/`Shift+Tab` cycle focus\n"
+                        "- Arrows / PgUp / PgDn / Home / End scroll focused ASM/HEX\n\n"
+                        "**Workspaces** (multiple binaries in one session)\n"
+                        "- `Ctrl+W` new | `Ctrl+]`/`Alt+.` next\n"
+                        "- `Alt+1..9` jump directly | `Alt+X` close | "
+                        "`Ctrl+L` reload analyzer\n\n"
                         "**Layout**\n"
                         "- `w` cycle layout: sidebar → bottom-v → bottom-h → focus\n"
                         "- `-` / `=` resize focused pane (sidebar width or stack ratio)\n\n"
@@ -259,6 +438,7 @@ if _TEXTUAL_OK:
                         "- `H` / `J` back/forward in history\n"
                         "- `G` go to: `0xADDR` | `#N` (rank) | name substring\n"
                         "- `f` hide/show CRT/framework/library functions\n"
+                        "- `F` expand pseudocode (150 / 1000 / unlimited)\n"
                         "- `i` find and jump to an imported API\n"
                         "- `Enter` open selected\n\n"
                         "**Annotations** (saved to `~/.rpda/annotations.json`)\n"
@@ -268,6 +448,7 @@ if _TEXTUAL_OK:
                         "- `B` fullscreen HEX modal\n"
                         "- `D` open ASM/HEX in editor | `I` reimport\n"
                         "- `Z` scratch editor (empty file)\n"
+                        "- `Ctrl+T` work time report\n"
                         "- `g` copy `goto` | `c` copy details | `d` diff | `/` search\n\n"
                         "**Export**\n"
                         "- `S` txt | `Ctrl+X` c | `R` r2 | `E` ghidra\n\n"
@@ -325,6 +506,47 @@ if _TEXTUAL_OK:
             self.dismiss(None)
         def on_input_submitted(self, event: Input.Submitted):
             self.dismiss(event.value)
+    # ------------------------------------------------------------------
+    class WorkTimeReportScreen(ModalScreen):
+        can_focus = True
+        BINDINGS = [
+            Binding('escape', 'close', 'Close'),
+            Binding('q', 'close', 'Close'),
+        ]
+        CSS = """
+        WorkTimeReportScreen {
+            align: center middle;
+            background: $surface;
+        }
+        #wt-box {
+            background: $surface;
+            border: thick $primary;
+            padding: 1 2;
+            width: 70%;
+            height: auto;
+        }
+        #wt-title {
+            background: $primary;
+            color: $text;
+            padding: 0 1;
+        }
+        """
+        def compose(self) -> ComposeResult:
+            try:
+                from .worktime import WorkTimeStore
+                report = WorkTimeStore().format_report()
+            except Exception as e:
+                report = f"Work time unavailable: {e}"
+            yield Vertical(
+                Static("[b]Work Time[/b]", id="wt-title"),
+                Static(report, markup=False),
+                Static("Esc / q to close", classes="dim-hint"),
+                id="wt-box",
+            )
+        def on_mount(self):
+            self.focus()
+        def action_close(self):
+            self.dismiss(None)
     # ------------------------------------------------------------------
     class SearchScreen(ModalScreen):
         can_focus = True
@@ -424,7 +646,8 @@ if _TEXTUAL_OK:
             border: round $primary;
         }
         """
-        def __init__(self, imports: List[str], called_by: Dict[str, List[Dict]],
+        def __init__(self, imports: List[str],
+                     called_by: Dict[str, List[Dict]],
                      display_name_fn):
             super().__init__()
             self._imports = imports
@@ -501,7 +724,6 @@ if _TEXTUAL_OK:
         """
         def __init__(self, analyzer, addr: str, size: int = 512):
             super().__init__()
-            # NOTE: do NOT use self._size — it conflicts with Widget._size
             self._hex_analyzer = analyzer
             self._hex_addr = addr
             self._hex_size = size
@@ -525,11 +747,11 @@ if _TEXTUAL_OK:
             if self._hex_analyzer is None:
                 target.update(
                     "Hex view requires a live analyzer.\n"
-                    "Loaded from JSON — re-run: rpda --tui <binary>"
+                    "Press Ctrl+L in the main TUI to reload, or re-run: "
+                    "rpda --tui <binary>"
                 )
                 return
             addr_raw = self._hex_addr
-            # Managed IL_ pseudo-address: no raw bytes to read.
             if isinstance(addr_raw, str) and addr_raw.startswith("IL_"):
                 target.update(
                     "(managed method — IL_ pseudo-address, no native hex)")
@@ -540,7 +762,7 @@ if _TEXTUAL_OK:
                     if s.lower().startswith('0x'):
                         addr_int = int(s, 16)
                     else:
-                        addr_int = int(s, 16)  # rpda always emits 0x, but be safe
+                        addr_int = int(s, 16)
                 else:
                     addr_int = int(addr_raw)
             except (ValueError, TypeError):
@@ -564,13 +786,13 @@ if _TEXTUAL_OK:
                     chr(b) if 32 <= b < 127 else '.'
                     for b in chunk
                 )
-                lines.append(f"{addr_int + i:08x}  {hex_padded} |{ascii_part}|")
+                lines.append(
+                    f"{addr_int + i:08x}  {hex_padded} |{ascii_part}|")
             target.update('\n'.join(lines))
         def action_close(self):
             self.dismiss()
     # ------------------------------------------------------------------
     class FunctionPickerScreen(ModalScreen):
-        """Pick one function from a list of matches (rank/name/addr search)."""
         can_focus = True
         BINDINGS = [Binding('escape', 'cancel', 'Cancel')]
         CSS = """
@@ -670,8 +892,6 @@ if _TEXTUAL_OK:
             padding: 0 1;
             min-width: 1;
         }
-        /* P8: panes do grid ficam sempre display=True; ocultação é via
-           grid_columns="0" em Python. overflow:hidden evita bleed. */
         #main-grid > #chain-pane,
         #main-grid > #center-pane,
         #main-grid > #sidebar-pane,
@@ -722,22 +942,24 @@ if _TEXTUAL_OK:
             display: block;
             layout: horizontal;
         }
-        #stack-asm-panel, #stack-hex-panel,
-        #sidebar-asm-panel, #sidebar-hex-panel {
+        #stack-asm-scroll, #stack-hex-scroll,
+        #sidebar-asm-scroll, #sidebar-hex-scroll {
             height: 1fr;
             border: round $primary;
             padding: 0 1;
-            overflow-y: auto;
-            overflow-x: auto;
         }
-        #stack-asm-panel:focus, #stack-hex-panel:focus,
-        #sidebar-asm-panel:focus, #sidebar-hex-panel:focus {
+        #stack-asm-scroll:focus, #stack-hex-scroll:focus,
+        #sidebar-asm-scroll:focus, #sidebar-hex-scroll:focus {
             border: round $accent;
         }
-        #stack-asm-panel, #sidebar-asm-panel {
+        #stack-asm-panel, #stack-hex-panel,
+        #sidebar-asm-panel, #sidebar-hex-panel {
+            height: auto;
+        }
+        #stack-asm-scroll, #sidebar-asm-scroll {
             display: none;
         }
-        #stack-hex-panel, #sidebar-hex-panel {
+        #stack-hex-scroll, #sidebar-hex-scroll {
             display: none;
         }
         .dim-hint {
@@ -782,9 +1004,33 @@ if _TEXTUAL_OK:
             # Navigation
             Binding('G', 'goto_address', 'GoTo'),
             Binding('f', 'toggle_library_filter', 'Lib filter'),
+            Binding('F', 'toggle_expand', 'Expand'),
             Binding('i', 'find_import', 'Find import'),
             Binding('H', 'history_back', '< Back'),
             Binding('J', 'history_forward', 'Fwd >'),
+            # Workspaces
+            Binding('ctrl+w', 'new_workspace', 'New WS',
+                    priority=True, show=False),
+            Binding('ctrl+]', 'next_workspace', 'Next WS',
+                    priority=True, show=False),
+            Binding('alt+.', 'next_workspace', 'Next WS', show=False,
+                    priority=True),
+            # Direct workspace jump
+            Binding('alt+1', 'goto_ws_1', 'WS 1', show=False, priority=True),
+            Binding('alt+2', 'goto_ws_2', 'WS 2', show=False, priority=True),
+            Binding('alt+3', 'goto_ws_3', 'WS 3', show=False, priority=True),
+            Binding('alt+4', 'goto_ws_4', 'WS 4', show=False, priority=True),
+            Binding('alt+5', 'goto_ws_5', 'WS 5', show=False, priority=True),
+            Binding('alt+6', 'goto_ws_6', 'WS 6', show=False, priority=True),
+            Binding('alt+7', 'goto_ws_7', 'WS 7', show=False, priority=True),
+            Binding('alt+8', 'goto_ws_8', 'WS 8', show=False, priority=True),
+            Binding('alt+9', 'goto_ws_9', 'WS 9', show=False, priority=True),
+            Binding('alt+x', 'close_workspace', 'Close WS',
+                    priority=True, show=False),
+            Binding('ctrl+l', 'reload_analyzer', 'Reload',
+                    priority=True, show=False),
+            Binding('ctrl+t', 'worktime_report', 'WorkTime',
+                    priority=True, show=False),
             # Actions
             Binding('y', 'yank_pseudocode', 'Yank'),
             Binding('x', 'show_xrefs', 'Xrefs'),
@@ -800,17 +1046,17 @@ if _TEXTUAL_OK:
             Binding('E', 'export_ghidra', 'Export Ghidra'),
             Binding('O', 'open_in_editor', 'Editor fn'),
             Binding('I', 'import_from_editor', 'Import'),
-            Binding('o', 'open_in_editor', '', show=False),
-            Binding('i', 'import_from_editor', '', show=False),
+            Binding('o', 'open_in_editor', 'Editor fn', show=False),
         ]
         _PANE_ORDER = ['#chain-tree', '#detail-md',
-                       '#sidebar-asm-panel', '#sidebar-hex-panel',
-                       '#stack-asm-panel', '#stack-hex-panel',
+                       '#sidebar-asm-scroll', '#sidebar-hex-scroll',
+                       '#stack-asm-scroll', '#stack-hex-scroll',
                        '#ioc-md']
         _LAYOUTS = ['layout-3col', 'layout-2col',
                     'layout-focus-detail', 'layout-focus-chain']
         _TAG_CYCLE = [None, 'analyzed', 'safe', 'suspect', 'malicious']
-        def __init__(self, session: Dict, raw_results: Dict, analyzer=None):
+        def __init__(self, session: Dict, raw_results: Dict, analyzer=None,
+                     workspace_snapshot: Optional[Dict] = None):
             super().__init__()
             self.session = session
             self.raw = raw_results
@@ -851,53 +1097,56 @@ if _TEXTUAL_OK:
             self._editor_asm_addr: Optional[str] = None
             mode = session.get('mode') or 'auto'
             self._hide_libraries = mode in ('explore', 'analytic', 'auto')
+            # Onda 18 — workspaces + expand
+            self._workspaces: List[Workspace] = []
+            self._active_ws_idx: int = 0
+            self._workspace_snapshot: Optional[Dict] = workspace_snapshot
+            self._expanded_mode: bool = False
+            self._analysis_config: Dict = {}
+            self._fn_by_addr: Optional[Dict[str, Dict]] = None
+            self._capabilities_cache: Optional[List] = None
+            self._top_bar_base: str = ''
         # ----------------------------------------------------------
         # Global binding check — T9 + T10
         # ----------------------------------------------------------
         def check_action(self, action: str, parameters: tuple):
             modal_active = len(self.screen_stack) > 1
             if modal_active:
-                if action in ('quit', 'help', 'cycle_layout',
-                              'pane_prev', 'pane_next',
-                              'ghidra_goto', 'copy_details', 'diff',
-                              'add_comment', 'add_line_comment',
-                              'rename_function', 'rename_var', 'cycle_tag',
-                              'goto_address', 'history_back', 'history_forward',
-                              'yank_pseudocode', 'show_xrefs',
-                              'export_txt', 'export_c', 'export_r2',
-                              'export_ghidra', 'open_in_editor',
-                              'import_from_editor', 'search',
-                              'export_ghidra', 'open_in_editor',
-                              'import_from_editor', 'search',
-                              'toggle_disasm', 'open_hex',
-                              'toggle_asm_sidebar', 'toggle_hex_sidebar',
-                              'open_sidebar_in_editor',
-                              'resize_shrink', 'resize_grow',
-                              # new:
-                              'toggle_chain', 'toggle_detail',
-                              'toggle_asm', 'toggle_hex', 'toggle_ioc',
-                              'close_focused_pane', 'open_scratch_editor',
-                              'cycle_layout'):
+                if action in (
+                        'quit', 'help', 'cycle_layout',
+                        'pane_prev', 'pane_next',
+                        'ghidra_goto', 'copy_details', 'diff',
+                        'add_comment', 'add_line_comment',
+                        'rename_function', 'rename_var', 'cycle_tag',
+                        'goto_address', 'history_back', 'history_forward',
+                        'yank_pseudocode', 'show_xrefs',
+                        'export_txt', 'export_c', 'export_r2',
+                        'export_ghidra', 'open_in_editor',
+                        'import_from_editor', 'search',
+                        'toggle_disasm', 'open_hex',
+                        'toggle_asm_sidebar', 'toggle_hex_sidebar',
+                        'open_sidebar_in_editor',
+                        'resize_shrink', 'resize_grow',
+                        'toggle_chain', 'toggle_detail',
+                        'toggle_asm', 'toggle_hex', 'toggle_ioc',
+                        'close_focused_pane', 'open_scratch_editor',
+                        'toggle_library_filter', 'toggle_expand',
+                        'find_import',
+                        # Workspaces: modal takes over these
+                        'new_workspace', 'next_workspace',
+                        'prev_workspace', 'close_workspace',
+                        'reload_analyzer', 'worktime_report',
+                        'goto_ws_1', 'goto_ws_2', 'goto_ws_3',
+                        'goto_ws_4', 'goto_ws_5', 'goto_ws_6',
+                        'goto_ws_7', 'goto_ws_8', 'goto_ws_9',
+                ):
                     return False
             return True
         # ----------------------------------------------------------
         # Compose
         # ----------------------------------------------------------
         def compose(self) -> ComposeResult:
-            s = self.session
-            if 'MALWARE' in s['verdict'] or 'INFECTED' in s['verdict']:
-                color = 'red'
-            elif 'SUSPICIOUS' in s['verdict'] or 'PACKED' in s['verdict']:
-                color = 'yellow'
-            else:
-                color = 'green'
-            self._top_bar_base = (
-                f"[b]{escape(s['binary_name'])}[/b]  |  "
-                f"[{color}]{escape(s['verdict'])}[/] "
-                f"(score {s['score']:.1f}, evidence={s['evidence']})  |  "
-                f"lang={escape(s['language'])} fw={escape(s['framework'])}  |  "
-                f"sha256={s['sha256'][:16]}..."
-            )
+            self._top_bar_base = self._build_top_bar_base()
             yield Static(self._top_bar_base, id="top-bar")
             with Container(id="main-grid"):
                 with Vertical(id="chain-pane"):
@@ -908,46 +1157,452 @@ if _TEXTUAL_OK:
                         yield Static("[b]DETAIL[/b]", classes="pane-title")
                         yield FocusableMarkdown("", id="detail-md")
                     with Vertical(id="stack-area"):
-                        yield FocusableStatic("", id="stack-asm-panel",
-                                              markup=False)
-                        yield FocusableStatic("", id="stack-hex-panel",
-                                              markup=False)
+                        with FocusableScrollPane(id="stack-asm-scroll"):
+                            yield Static("", id="stack-asm-panel",
+                                         markup=False)
+                        with FocusableScrollPane(id="stack-hex-scroll"):
+                            yield Static("", id="stack-hex-panel",
+                                         markup=False)
                 with Vertical(id="sidebar-pane"):
                     yield Static("[b]SIDEBAR[/b]", classes="pane-title")
-                    yield FocusableStatic("", id="sidebar-asm-panel",
-                                          markup=False)
-                    yield FocusableStatic("", id="sidebar-hex-panel",
-                                          markup=False)
+                    with FocusableScrollPane(id="sidebar-asm-scroll"):
+                        yield Static("", id="sidebar-asm-panel",
+                                     markup=False)
+                    with FocusableScrollPane(id="sidebar-hex-scroll"):
+                        yield Static("", id="sidebar-hex-panel",
+                                     markup=False)
                 with VerticalScroll(id="ioc-pane"):
                     yield Static("[b]IOCs / MITRE[/b]", classes="pane-title")
                     yield FocusableMarkdown("", id="ioc-md")
             yield Footer()
+        def _build_top_bar_base(self) -> str:
+            s = self.session
+            if 'MALWARE' in s['verdict'] or 'INFECTED' in s['verdict']:
+                color = 'red'
+            elif 'SUSPICIOUS' in s['verdict'] or 'PACKED' in s['verdict']:
+                color = 'yellow'
+            else:
+                color = 'green'
+            ws_indicator = ''
+            if len(self._workspaces) > 1:
+                ws_indicator = (f"[{self._active_ws_idx + 1}/"
+                                f"{len(self._workspaces)}] ")
+            expanded = ' [EXPANDED]' if self._expanded_mode else ''
+            return (
+                f"{ws_indicator}"
+                f"[b]{escape(s['binary_name'])}[/b]  |  "
+                f"[{color}]{escape(s['verdict'])}[/] "
+                f"(score {s['score']:.1f}, evidence={s['evidence']})  |  "
+                f"lang={escape(s['language'])} "
+                f"fw={escape(s['framework'])}{expanded}  |  "
+                f"sha256={s['sha256'][:16]}..."
+            )
         def on_mount(self):
             self._main_screen = self.screen
             self._tui_start = time.time()
+            # Register the current binary as workspace 0
+            self._register_initial_workspace()
+            self._restore_saved_workspaces()
+            # Configure analysis defaults for Ctrl+W new workspaces
+            self._analysis_config = {
+                'output_dir': str(getattr(
+                    self.analyzer, 'output_dir', './analysis_output'))
+                if self.analyzer is not None else './analysis_output',
+                'limits': getattr(
+                    self.analyzer, 'limit_profile', 'default')
+                if self.analyzer is not None else 'default',
+                'max_functions': getattr(
+                    self.analyzer, 'max_functions', 1000)
+                if self.analyzer is not None else 1000,
+            }
             tree = self.query_one("#chain-tree", Tree)
             self._build_tree(tree)
             self._update_ioc_pane()
             self._update_detail_default()
             tree.focus()
-            # Initial layout rebuild
             self._rebuild_layout()
-            # scroll sync: when detail scrolls, mirror to asm panels
+            self._refresh_top_bar()
             try:
                 det = self.query_one("#detail-pane", VerticalScroll)
                 det.watch(det, "scroll_y", self._on_pt_scroll)
             except Exception:
                 pass
-            # Onda 17 — clock top-right (every second)
-            self._update_top_bar_clock()
             self.set_interval(1.0, self._update_top_bar_clock)
         # ----------------------------------------------------------
-        # P9 — _on_pt_scroll with display guard
+        # Onda 18 — Workspaces
+        # ----------------------------------------------------------
+        def _register_initial_workspace(self):
+            """Create workspace 0 from the session/analyzer passed in."""
+            hot = self.analyzer is not None
+            ws = Workspace(
+                binary_path=self.session.get('binary_path', '?'),
+                binary_name=self.session.get('binary_name', '?'),
+                sha=self.session.get('sha256', '?'),
+                analysis_results=self.raw,
+                session=self.session,
+                analyzer=self.analyzer,
+                hot=hot,
+                created_at=time.time(),
+                panes_visible=dict(self._panes_visible),
+                layout_mode=self._layout_mode,
+                hide_libraries=self._hide_libraries,
+                expanded_mode=self._expanded_mode,
+                selected=dict(self.selected),
+                history=list(self._history),
+                history_idx=self._history_idx,
+                main_cols=dict(self._main_cols),
+                stack_ratio_idx=self._stack_ratio_idx,
+                active_since=time.time(),
+            )
+            self._workspaces.append(ws)
+            self._active_ws_idx = 0
+        def _restore_saved_workspaces(self):
+            """Restore additional workspaces from snapshot as cold entries."""
+            snapshot = self._workspace_snapshot
+            if not snapshot:
+                return
+            saved = snapshot.get('saved_workspaces') or []
+            current_sha = self.session.get('sha256', '')
+            for w in saved:
+                if not isinstance(w, dict):
+                    continue
+                if w.get('sha') == current_sha:
+                    continue
+                path = w.get('path', '')
+                sha = w.get('sha', '')
+                if not path or not sha:
+                    continue
+                try:
+                    from .storage import ReportStore
+                    results = ReportStore().load(sha)
+                    if not results:
+                        continue
+                    session = _prepare_session(results, analyzer=None)
+                    session['mode'] = w.get('mode', 'auto')
+                    ws = Workspace(
+                        binary_path=path,
+                        binary_name=session.get('binary_name', '?'),
+                        sha=sha,
+                        analysis_results=results,
+                        session=session,
+                        analyzer=None,
+                        hot=False,
+                        created_at=time.time(),
+                        panes_visible=dict(self._panes_visible),
+                        layout_mode=self._layout_mode,
+                        hide_libraries=self._hide_libraries,
+                        expanded_mode=False,
+                        selected={},
+                        history=[],
+                        history_idx=-1,
+                        main_cols=dict(self._main_cols),
+                        stack_ratio_idx=self._stack_ratio_idx,
+                        active_since=None,
+                    )
+                    self._workspaces.append(ws)
+                except Exception:
+                    pass
+        def _save_workspace_state(self, ws: Workspace):
+            """Snapshot current UI state into ws (used before switching away)."""
+            ws.panes_visible = dict(self._panes_visible)
+            ws.layout_mode = self._layout_mode
+            ws.hide_libraries = self._hide_libraries
+            ws.expanded_mode = self._expanded_mode
+            ws.selected = dict(self.selected)
+            ws.history = list(self._history)
+            ws.history_idx = self._history_idx
+            ws.main_cols = dict(self._main_cols)
+            ws.stack_ratio_idx = self._stack_ratio_idx
+            ws.session = self.session
+            ws.analysis_results = self.raw
+            ws.analyzer = self.analyzer
+            ws.hot = self.analyzer is not None
+        def _restore_workspace_state(self, ws: Workspace):
+            """Apply ws state to self.* (used after switching to ws)."""
+            self.session = ws.session
+            self.raw = ws.analysis_results
+            self.analyzer = ws.analyzer
+            self._sha = ws.sha
+            self._panes_visible = dict(ws.panes_visible)
+            self._layout_mode = ws.layout_mode
+            self._hide_libraries = ws.hide_libraries
+            self._expanded_mode = ws.expanded_mode
+            self.selected = dict(ws.selected)
+            self._history = list(ws.history)
+            self._history_idx = ws.history_idx
+            self._main_cols = dict(ws.main_cols)
+            self._stack_ratio_idx = ws.stack_ratio_idx
+            # Invalidate caches
+            self._fn_by_addr = None
+            self._capabilities_cache = None
+        def _record_time_for_active_workspace(self):
+            """Add elapsed time to active workspace's accumulator."""
+            if not self._workspaces:
+                return
+            ws = self._workspaces[self._active_ws_idx]
+            if ws.active_since is None:
+                return
+            elapsed = time.time() - ws.active_since
+            ws.active_since = None
+            if elapsed < 1.0:
+                return
+            ws.tui_seconds_accumulated += elapsed
+            if ws.analyzer is not None:
+                try:
+                    ws.analyzer.record_tui_time(elapsed)
+                except Exception:
+                    pass
+            else:
+                try:
+                    from .worktime import WorkTimeStore
+                    now = time.time()
+                    WorkTimeStore().record_session(
+                        now - elapsed, now,
+                        kind='tui',
+                        mode=ws.session.get('mode', 'auto'),
+                        sha256=ws.sha)
+                except Exception:
+                    pass
+        def _persist_workspaces(self):
+            data = {
+                'active_idx': self._active_ws_idx,
+                'workspaces': [
+                    {
+                        'path': ws.binary_path,
+                        'sha': ws.sha,
+                        'mode': ws.session.get('mode', 'auto'),
+                    }
+                    for ws in self._workspaces
+                ],
+            }
+            _save_workspaces_file(data)
+        def _switch_to_workspace(self, new_idx: int):
+            if not self._workspaces:
+                return
+            n = len(self._workspaces)
+            new_idx = max(0, min(n - 1, new_idx))
+            if new_idx == self._active_ws_idx:
+                return
+            # Save current
+            self._record_time_for_active_workspace()
+            self._save_workspace_state(self._workspaces[self._active_ws_idx])
+            # Switch
+            self._active_ws_idx = new_idx
+            target = self._workspaces[new_idx]
+            self._restore_workspace_state(target)
+            target.active_since = time.time()
+            # Rebuild UI
+            tree = self.query_one("#chain-tree", Tree)
+            self._build_tree(tree)
+            self._update_ioc_pane()
+            self._update_detail_default()
+            self._rebuild_layout()
+            self._refresh_top_bar()
+            self._persist_workspaces()
+            self.notify(
+                f"Workspace {new_idx + 1}/{n}: {target.binary_name}")
+        def _refresh_top_bar(self):
+            self._top_bar_base = self._build_top_bar_base()
+            self._update_top_bar_clock()
+        def action_new_workspace(self):
+            def on_close(value):
+                if not value:
+                    return
+                path = value.strip()
+                if not path or not os.path.exists(path):
+                    self.notify(f"Path not found: {path}")
+                    return
+                self._create_workspace_from_path(path)
+            self.push_screen(
+                PromptScreen(
+                    "New workspace — binary path",
+                    "/path/to/binary.exe", ""),
+                on_close,
+            )
+        def _create_workspace_from_path(self, path: str):
+            self.notify(f"Analyzing {Path(path).name}...")
+            try:
+                from .analyzer import ReverseEngineerAnalyzer
+                cfg = self._analysis_config
+                mode = self.session.get('mode', 'auto')
+                analyzer = ReverseEngineerAnalyzer(
+                    path,
+                    output_dir=cfg['output_dir'],
+                    limits=cfg['limits'],
+                    max_functions=cfg['max_functions'],
+                )
+                results = analyzer.run_full_analysis(mode=mode)
+                if results.get('error'):
+                    self.notify(f"Analysis error: {results['error']}")
+                    analyzer.quit()
+                    return
+                session = _prepare_session(results, analyzer)
+                session['mode'] = mode
+                free_gb = _detect_free_ram_gb()
+                hot = free_gb >= 1.5
+                # Save current state before adding
+                self._record_time_for_active_workspace()
+                self._save_workspace_state(
+                    self._workspaces[self._active_ws_idx])
+                ws = Workspace(
+                    binary_path=path,
+                    binary_name=session.get('binary_name', '?'),
+                    sha=session.get('sha256', '?'),
+                    analysis_results=results,
+                    session=session,
+                    analyzer=analyzer if hot else None,
+                    hot=hot,
+                    created_at=time.time(),
+                    panes_visible=dict(self._panes_visible),
+                    layout_mode=self._layout_mode,
+                    hide_libraries=self._hide_libraries,
+                    expanded_mode=False,
+                    selected={},
+                    history=[],
+                    history_idx=-1,
+                    main_cols=dict(self._main_cols),
+                    stack_ratio_idx=self._stack_ratio_idx,
+                    active_since=None,
+                )
+                if not hot:
+                    analyzer.quit()
+                self._workspaces.append(ws)
+                self._persist_workspaces()
+                new_idx = len(self._workspaces) - 1
+                self._switch_to_workspace(new_idx)
+                mode_str = "hot" if hot else "cold"
+                self.notify(
+                    f"Workspace added: {ws.binary_name} ({mode_str})")
+            except Exception as e:
+                self.notify(f"Workspace creation failed: {e}")
+        def action_next_workspace(self):
+            if len(self._workspaces) < 2:
+                self.notify("Only one workspace")
+                return
+            new_idx = (self._active_ws_idx + 1) % len(self._workspaces)
+            self._switch_to_workspace(new_idx)
+        def action_prev_workspace(self):
+            if len(self._workspaces) < 2:
+                self.notify("Only one workspace")
+                return
+            new_idx = (self._active_ws_idx - 1) % len(self._workspaces)
+            self._switch_to_workspace(new_idx)
+        def _goto_workspace_n(self, n: int):
+            if 1 <= n <= len(self._workspaces):
+                self._switch_to_workspace(n - 1)
+            else:
+                self.notify(f"Workspace {n} does not exist")
+        def action_goto_ws_1(self):
+            self._goto_workspace_n(1)
+        def action_goto_ws_2(self):
+            self._goto_workspace_n(2)
+        def action_goto_ws_3(self):
+            self._goto_workspace_n(3)
+        def action_goto_ws_4(self):
+            self._goto_workspace_n(4)
+        def action_goto_ws_5(self):
+            self._goto_workspace_n(5)
+        def action_goto_ws_6(self):
+            self._goto_workspace_n(6)
+        def action_goto_ws_7(self):
+            self._goto_workspace_n(7)
+        def action_goto_ws_8(self):
+            self._goto_workspace_n(8)
+        def action_goto_ws_9(self):
+            self._goto_workspace_n(9)
+        def action_close_workspace(self):
+            if not self._workspaces:
+                return
+            n = len(self._workspaces)
+            ws = self._workspaces[self._active_ws_idx]
+            # Record time and shut down analyzer if hot
+            self._record_time_for_active_workspace()
+            if ws.analyzer is not None:
+                try:
+                    ws.analyzer.quit()
+                except Exception:
+                    pass
+            self._workspaces.pop(self._active_ws_idx)
+            if not self._workspaces:
+                # Last workspace — exit
+                self._persist_workspaces()
+                try:
+                    _save_workspaces_file({'active_idx': 0,
+                                           'workspaces': []})
+                except Exception:
+                    pass
+                self.exit()
+                return
+            new_idx = min(self._active_ws_idx, len(self._workspaces) - 1)
+            self._active_ws_idx = -1  # force switch to trigger
+            self._switch_to_workspace(new_idx)
+            self._persist_workspaces()
+            self.notify(f"Closed {ws.binary_name} ({n - 1} left)")
+        def action_reload_analyzer(self):
+            if self.analyzer is not None:
+                self.notify("Analyzer already loaded")
+                return
+            ws = self._workspaces[self._active_ws_idx]
+            self.notify(f"Reloading analyzer for {ws.binary_name}...")
+            try:
+                from .analyzer import ReverseEngineerAnalyzer
+                cfg = self._analysis_config
+                analyzer = ReverseEngineerAnalyzer(
+                    ws.binary_path,
+                    output_dir=cfg['output_dir'],
+                    limits=cfg['limits'],
+                    max_functions=cfg['max_functions'],
+                )
+                ws.analyzer = analyzer
+                ws.hot = True
+                self.analyzer = analyzer
+                self.notify(f"Analyzer reloaded for {ws.binary_name}")
+                if self._panes_visible.get('asm'):
+                    self._render_disasm_for(self._get_selected_addr())
+                if self._panes_visible.get('hex'):
+                    self._render_hex_sidebar(self._get_selected_addr())
+            except Exception as e:
+                self.notify(f"Reload failed: {e}")
+        def action_worktime_report(self):
+            self.push_screen(WorkTimeReportScreen())
+        # ----------------------------------------------------------
+        # Onda 18 — F expand
+        # ----------------------------------------------------------
+        def action_toggle_expand(self):
+            self._expanded_mode = not self._expanded_mode
+            self._refresh_top_bar()
+            state = 'ON' if self._expanded_mode else 'OFF'
+            self.notify(f"Expand: {state}")
+            if self.selected:
+                self._show_ranking(self.selected)
+        def _is_detail_focused(self) -> bool:
+            try:
+                return (self.focused is not None
+                        and self.focused.id == 'detail-md')
+            except Exception:
+                return False
+        def _pseudocode_limit(self) -> int:
+            if self._expanded_mode:
+                return 10000
+            if self._is_detail_focused():
+                return 1000
+            return 150
+        # ----------------------------------------------------------
+        # P9 — _on_pt_scroll with display guard + asm+hex + focus pause
         # ----------------------------------------------------------
         def _on_pt_scroll(self, new_value):
             if not self._scroll_sync_on:
                 return
-            if not self._panes_visible.get('asm'):
+            # Pause sync when the user is manually scrolling asm/hex
+            focused_pane = self._focused_pane_name()
+            if focused_pane in ('asm', 'hex'):
+                return
+            panels: List[str] = []
+            if self._panes_visible.get('asm'):
+                panels.extend(self._asm_panels_scroll())
+            if self._panes_visible.get('hex'):
+                panels.extend(self._hex_panels_scroll())
+            if not panels:
                 return
             try:
                 det = self.query_one("#detail-pane", VerticalScroll)
@@ -955,14 +1610,15 @@ if _TEXTUAL_OK:
                 if max_pt <= 0:
                     return
                 ratio = min(1.0, max(0.0, new_value / max_pt))
-                for sel in self._asm_panels():
+                for sel in panels:
                     try:
-                        side = self.query_one(sel, Static)
+                        side = self.query_one(sel, VerticalScroll)
                         if not side.display:
-                            continue  # skip hidden panels
+                            continue
                         max_side = max(1, side.max_scroll_y)
                         if max_side > 0:
-                            side.scroll_to(y=int(ratio * max_side), animate=False)
+                            side.scroll_to(
+                                y=int(ratio * max_side), animate=False)
                     except Exception:
                         pass
             except Exception:
@@ -976,7 +1632,8 @@ if _TEXTUAL_OK:
         def _update_top_bar_clock(self):
             try:
                 bar = self.query_one("#top-bar", Static)
-                base = getattr(self, '_top_bar_base', '')
+                base = getattr(self, '_top_bar_base', '') \
+                    or self._build_top_bar_base()
                 clock = time.strftime('%H:%M:%S')
                 width = (bar.size.width if bar.size else 0) or 100
                 visible = len(self._strip_markup(base))
@@ -988,22 +1645,21 @@ if _TEXTUAL_OK:
             if getattr(self, '_tui_time_recorded', False):
                 return
             self._tui_time_recorded = True
-            elapsed = time.time() - getattr(self, '_tui_start', time.time())
-            if self.analyzer is not None:
-                try:
-                    self.analyzer.record_tui_time(elapsed)
-                except Exception:
-                    pass
-            # Persist session meta immediately so Ctrl+Q race doesn't lose it
+            # Record for active workspace
+            self._record_time_for_active_workspace()
+            # Record final session meta per SHA for the active workspace
             if self._sha and self._sha != '?':
                 try:
                     meta = {}
                     if self.analyzer is not None:
                         meta = self.analyzer.get_session_meta()
                     else:
+                        elapsed = time.time() - getattr(
+                            self, '_tui_start', time.time())
                         meta = {'tui_seconds': round(elapsed, 2),
                                 'total_seconds': round(elapsed, 2)}
-                    prev = self._annotations.get_session_meta(self._sha) or {}
+                    prev = self._annotations.get_session_meta(
+                        self._sha) or {}
                     meta['cumulative_seconds'] = (
                         prev.get('cumulative_seconds', 0)
                         + meta.get('total_seconds', 0))
@@ -1039,7 +1695,6 @@ if _TEXTUAL_OK:
                 chain = self.session['chain'] or {}
                 mode = self.session.get('mode') or 'auto'
                 entry_chain = self.session.get('entry_chain') or []
-
                 if mode in ('explore', 'analytic') and entry_chain:
                     flow_node = tree.root.add("EXECUTION FLOW", expand=True)
                     for i, hop in enumerate(entry_chain):
@@ -1053,12 +1708,13 @@ if _TEXTUAL_OK:
                                   'function': name,
                                   'address': hop.get('addr', ''),
                                   'score': 0,
-                                  'reasons': [f"Entry-chain hop {i}: {role}"]})
-
+                                  'reasons': [
+                                      f"Entry-chain hop {i}: {role}"]})
                 capabilities = self._build_capabilities()
                 if capabilities:
                     caps_node = tree.root.add(
-                        f"CAPABILITIES ({len(capabilities)})", expand=False)
+                        f"CAPABILITIES ({len(capabilities)})",
+                        expand=False)
                     for family, items in capabilities:
                         family_node = caps_node.add(
                             f"{family} ({len(items)})", expand=False)
@@ -1073,9 +1729,10 @@ if _TEXTUAL_OK:
                                       'address': addr,
                                       'score': fn.get('score', 0),
                                       'reasons': fn.get('reasons', [])})
-
-                if chain.get('phases') and mode in ('malware', 'auto', 'analytic'):
-                    chain_node = tree.root.add("ATTACK CHAIN", expand=True)
+                if chain.get('phases') and mode in (
+                        'malware', 'auto', 'analytic'):
+                    chain_node = tree.root.add(
+                        "ATTACK CHAIN", expand=True)
                     for phase in chain['phases']:
                         label = (f"{escape(phase['label'])} "
                                  f"({len(phase['steps'])})")
@@ -1084,18 +1741,22 @@ if _TEXTUAL_OK:
                             detail = step.get('detail', '?')
                             conf = step.get('confidence', '?')
                             phase_node.add_leaf(
-                                f"[{escape(conf)}] {escape(detail[:60])}",
+                                f"[{escape(conf)}] "
+                                f"{escape(detail[:60])}",
                                 data={'type': 'chain_step',
                                       'detail': detail,
                                       'confidence': conf,
                                       'phase': phase['phase']})
                 ranking = self.session['ranking']
                 if ranking:
-                    scored = [r for r in ranking if (r.get('score') or 0) > 0]
-                    unscored = [r for r in ranking if (r.get('score') or 0) <= 0]
+                    scored = [r for r in ranking
+                              if (r.get('score') or 0) > 0]
+                    unscored = [r for r in ranking
+                                if (r.get('score') or 0) <= 0]
                     if scored:
                         rank_node = tree.root.add(
-                            f"START HERE ({len(scored)}) #1..#{len(scored)}",
+                            f"START HERE ({len(scored)}) "
+                            f"#1..#{len(scored)}",
                             expand=True)
                         for i, item in enumerate(scored, 1):
                             addr = item.get('address', '')
@@ -1103,7 +1764,8 @@ if _TEXTUAL_OK:
                                 addr, item['function'])
                             tag_pfx = self._tag_prefix(addr)
                             label = (f"{i:3d}. [{item['score']:5.1f}] "
-                                     f"{tag_pfx}{escape(display[:40])}")
+                                     f"{tag_pfx}"
+                                     f"{escape(display[:40])}")
                             rank_node.add_leaf(
                                 label,
                                 data={'type': 'ranking',
@@ -1112,10 +1774,6 @@ if _TEXTUAL_OK:
                                       'score': item['score'],
                                       'reasons': item.get('reasons', [])})
                     if unscored:
-                        # Flat numbering: scored occupies 1..len(scored),
-                        # unscored continues from len(scored)+1. This is
-                        # what `G` -> `#N` resolves against, so what the
-                        # user sees in the tree matches `#N` input.
                         start = len(scored) + 1
                         end = len(ranking)
                         all_node = tree.root.add(
@@ -1139,7 +1797,8 @@ if _TEXTUAL_OK:
                 else:
                     if self.session.get('legacy_corrupt'):
                         tree.root.add_leaf(
-                            "Legacy corrupt JSON — re-run: rpda --tui <binary>")
+                            "Legacy corrupt JSON — re-run: "
+                            "rpda --tui <binary>")
                     else:
                         tree.root.add_leaf("No functions available")
             finally:
@@ -1149,6 +1808,8 @@ if _TEXTUAL_OK:
             self._build_tree(tree)
             tree.focus()
         def _build_capabilities(self) -> List:
+            if self._capabilities_cache is not None:
+                return self._capabilities_cache
             out = []
             function_rows = self.session.get('functions') or []
             for family, apis in CAPABILITY_FAMILIES.items():
@@ -1176,6 +1837,7 @@ if _TEXTUAL_OK:
                         })
                 if matched:
                     out.append((family, matched))
+            self._capabilities_cache = out
             return out
         def _origin_hidden(self, fn: Dict) -> bool:
             if not getattr(self, '_hide_libraries', False):
@@ -1187,6 +1849,7 @@ if _TEXTUAL_OK:
                 self, '_hide_libraries', False)
             state = 'hidden' if self._hide_libraries else 'shown'
             self.notify(f"CRT/framework/library functions {state}")
+            self._capabilities_cache = None
             self._refresh_tree()
         def on_tree_node_selected(self, event: Tree.NodeSelected):
             data = event.node.data
@@ -1202,7 +1865,6 @@ if _TEXTUAL_OK:
             elif node_type == 'chain_step':
                 self._show_chain_step(data)
         def on_tree_node_highlighted(self, event: Tree.NodeHighlighted):
-            """Auto-load detail when cursor moves (arrows)."""
             if getattr(self, '_building_tree', False):
                 return
             data = event.node.data
@@ -1227,7 +1889,6 @@ if _TEXTUAL_OK:
             if display != data['function']:
                 md.append(f"*({data['function']})*")
             md.append(f"**Address**: `{addr}`")
-            fn = self._find_function(addr)
             if fn:
                 origin = fn.get('origin') or 'unknown'
                 confidence = fn.get('origin_confidence') or 0.0
@@ -1247,7 +1908,8 @@ if _TEXTUAL_OK:
             if (data.get('score') or 0) > 0:
                 md.append(f"**Score**: {data['score']}")
             else:
-                md.append("**Score**: *(unranked — no suspicious artifacts)*")
+                md.append(
+                    "**Score**: *(unranked — no suspicious artifacts)*")
             if self._sha != '?':
                 tag = self._annotations.get_tag(self._sha, addr)
                 if tag:
@@ -1267,11 +1929,12 @@ if _TEXTUAL_OK:
             if fn:
                 code = fn.get('code_lines') or []
                 decompiler = fn.get('decompiler_used', '?')
-                lc = (self._annotations.get_line_comments(self._sha, addr)
-                      if self._sha != '?' else {})
-                vr = (self._annotations.get_var_renames(self._sha, addr)
-                      if self._sha != '?' else {})
-                rendered = apply_var_renames(code[:150], vr)
+                lc = (self._annotations.get_line_comments(
+                    self._sha, addr) if self._sha != '?' else {})
+                vr = (self._annotations.get_var_renames(
+                    self._sha, addr) if self._sha != '?' else {})
+                limit = self._pseudocode_limit()
+                rendered = apply_var_renames(code[:limit], vr)
                 md.append(f"\n**Pseudocode** "
                           f"({decompiler}, {len(code)} lines):")
                 md.append("```c")
@@ -1287,12 +1950,20 @@ if _TEXTUAL_OK:
                     cmt = lc.get(str(i))
                     if cmt:
                         md.append(f"      // [rpda] {cmt}")
-                if len(code) > 150:
-                    md.append(f"      // ... ({len(code) - 150} more lines)")
+                if len(code) > limit:
+                    if limit < 10000:
+                        hint = ("focus detail panel for more, "
+                                "or press F to expand all")
+                        md.append(
+                            f"      // ... ({len(code) - limit} more lines "
+                            f"— {hint})")
+                    else:
+                        md.append(
+                            f"      // ... ({len(code) - limit} more lines)")
                 md.append("```")
-            md.append("\n*1-5=toggle | X=close | G=find | w=layout | "
-                      "v=asm | b=hex | B=hex-full | D=editor | I=import | "
-                      "-/= resize*")
+            md.append("\n*1-5=toggle | X=close | G=find | F=expand | "
+                      "w=layout | v=asm | b=hex | B=hex-full | "
+                      "D=editor | I=import | -/= resize*")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
             if self._panes_visible.get('asm'):
                 self._render_disasm_for(addr)
@@ -1321,14 +1992,17 @@ if _TEXTUAL_OK:
             md.append("\n**BINARY OVERVIEW**")
             md.append(f"- **Type**: {identity.get('kind') or '?'}")
             md.append(
-                f"- **Toolchain**: {toolchain.get('compiler') or 'unknown'}")
+                f"- **Toolchain**: "
+                f"{toolchain.get('compiler') or 'unknown'}")
             md.append(
-                f"- **Architecture**: {toolchain.get('arch') or 'unknown'}")
+                f"- **Architecture**: "
+                f"{toolchain.get('arch') or 'unknown'}")
             role_hints = identity.get('role_hints') or []
             if role_hints:
                 md.append(
                     "- **Behavior hints**: "
-                    + ", ".join(item.get('name', '?') for item in role_hints))
+                    + ", ".join(
+                        item.get('name', '?') for item in role_hints))
             capability_evidence = identity.get('capability_evidence') or {}
             if capability_evidence:
                 md.append(
@@ -1373,14 +2047,12 @@ if _TEXTUAL_OK:
         # ----------------------------------------------------------
         def _update_ioc_pane(self):
             md = []
-            # MITRE first — always visible at the top
             mitre = self.session.get('mitre') or []
             if mitre:
                 md.append("**MITRE ATT&CK**:")
                 for m in mitre:
                     md.append(f"- `{m}`")
                 md.append("")
-            # IOCs
             iocs = self.session['iocs']
             total = 0
             for kind, items in iocs.items():
@@ -1389,7 +2061,8 @@ if _TEXTUAL_OK:
                 total += len(items)
                 md.append(f"**{kind.capitalize()}** ({len(items)}):")
                 for it in items[:5]:
-                    v = it.get('value', '?') if isinstance(it, dict) else str(it)
+                    v = it.get('value', '?') if isinstance(it, dict) \
+                        else str(it)
                     md.append(f"- `{v[:80]}`")
             hashes = iocs.get('hashes') or {}
             if isinstance(hashes, dict):
@@ -1398,7 +2071,8 @@ if _TEXTUAL_OK:
                         total += len(items)
                         md.append(f"**{k.upper()}** ({len(items)}):")
                         for it in items[:3]:
-                            v = it.get('value', '?') if isinstance(it, dict) else str(it)
+                            v = it.get('value', '?') \
+                                if isinstance(it, dict) else str(it)
                             md.append(f"- `{v}`")
             if total == 0 and not mitre:
                 md.append("*No IOCs.*")
@@ -1412,45 +2086,34 @@ if _TEXTUAL_OK:
             except Exception:
                 pass
         def _find_function(self, addr: str) -> Optional[Dict]:
-            for fn in self.session['functions']:
-                if fn.get('address') == addr:
-                    return fn
-            return None
+            if self._fn_by_addr is None:
+                self._fn_by_addr = {
+                    fn.get('address'): fn
+                    for fn in self.session.get('functions', [])
+                }
+            return self._fn_by_addr.get(addr)
         # ----------------------------------------------------------
         # Onda 17 — flexible function search (address / #rank / name)
         # ----------------------------------------------------------
         def _resolve_function_query(self, query: str) -> List[Dict]:
-            """Resolve a user query to a list of matching ranking items.
-            Accepted forms:
-              - '#N' or bare digits  ->  ranking[N-1] (1-based; matches
-                the numbers shown in the tree labels — scored first,
-                then unscored with flat numbering)
-              - '0x...'              ->  exact address match
-              - anything else        ->  case-insensitive match against
-                renamed name, original function name, or address
-                (exact first, then prefix, then substring)
-            """
             q = (query or '').strip()
             if not q:
                 return []
             ranking = self.session.get('ranking') or []
             if not ranking:
                 return []
-            # Rank number
             rank_q = q.lstrip('#').strip()
             if rank_q.isdigit():
                 n = int(rank_q)
                 if 1 <= n <= len(ranking):
                     return [ranking[n - 1]]
                 return []
-            # Hex address
             if q.lower().startswith('0x'):
                 try:
                     addr = hex(int(q, 16))
                 except (ValueError, OverflowError):
                     return []
                 return [r for r in ranking if r.get('address') == addr]
-            # Name / address substring — exact, then prefix, then contains
             ql = q.lower()
             exact: List[Dict] = []
             prefix: List[Dict] = []
@@ -1472,9 +2135,6 @@ if _TEXTUAL_OK:
                     contains.append(item)
             return exact + prefix + contains
         def _sync_tree_cursor(self, addr: str):
-            """Best-effort: move the tree cursor to the leaf matching addr,
-            so subsequent K/L/x/y/etc target the newly-selected function
-            rather than whatever the cursor was on."""
             if not addr:
                 return
             try:
@@ -1598,9 +2258,11 @@ if _TEXTUAL_OK:
         # ----------------------------------------------------------
         def action_quit(self):
             self._record_tui_time()
+            self._persist_workspaces()
             self.exit()
         def action_quit_force(self):
             self._record_tui_time()
+            self._persist_workspaces()
             self.exit()
         def action_help(self):
             self.push_screen(HelpScreen())
@@ -1624,7 +2286,6 @@ if _TEXTUAL_OK:
             if not imports:
                 self.notify("No imports available")
                 return
-
             called_by: Dict[str, List[Dict]] = {}
             for fn in self.session.get('functions') or []:
                 calls = set(
@@ -1640,7 +2301,6 @@ if _TEXTUAL_OK:
                         'addr': fn.get('address', ''),
                         'name': fn.get('name', '?'),
                     })
-
             def on_close(value):
                 if not value:
                     return
@@ -1656,7 +2316,6 @@ if _TEXTUAL_OK:
                 self.selected = data
                 self._show_ranking(data)
                 self._sync_tree_cursor(addr)
-
             self.push_screen(
                 ImportPickerScreen(
                     sorted(set(imports),
@@ -1713,14 +2372,19 @@ if _TEXTUAL_OK:
                 if delta['new']:
                     md.append("\n**New**:")
                     for v in delta['new'][:10]:
-                        md.append(f"- [{v.get('severity', 0):.1f}] "
-                                  f"{v.get('type', '?')} - {v.get('function', '?')}")
+                        md.append(
+                            f"- [{v.get('severity', 0):.1f}] "
+                            f"{v.get('type', '?')} - "
+                            f"{v.get('function', '?')}")
                 if delta['fixed']:
                     md.append("\n**Fixed**:")
                     for v in delta['fixed'][:10]:
-                        md.append(f"- [{v.get('severity', 0):.1f}] "
-                                  f"{v.get('type', '?')} - {v.get('function', '?')}")
-                self.query_one("#detail-md", Markdown).update("\n".join(md))
+                        md.append(
+                            f"- [{v.get('severity', 0):.1f}] "
+                            f"{v.get('type', '?')} - "
+                            f"{v.get('function', '?')}")
+                self.query_one("#detail-md", Markdown).update(
+                    "\n".join(md))
             except Exception as e:
                 self.notify(f"Diff failed: {e}")
         # ----------------------------------------------------------
@@ -1730,7 +2394,8 @@ if _TEXTUAL_OK:
             try:
                 tree = self.query_one("#chain-tree", Tree)
                 node = tree.cursor_node
-                if node and node.data and node.data.get('type') == 'ranking':
+                if (node and node.data
+                        and node.data.get('type') == 'ranking'):
                     self.selected = node.data
                     addr = node.data.get('address')
                     if addr:
@@ -1741,7 +2406,8 @@ if _TEXTUAL_OK:
                 addr = self.selected.get('address')
                 if addr:
                     return addr
-            self.notify("No function selected — press Enter on a function")
+            self.notify(
+                "No function selected — press Enter on a function")
             return None
         # ----------------------------------------------------------
         # Annotations — T1
@@ -1788,7 +2454,8 @@ if _TEXTUAL_OK:
                 idx = self._TAG_CYCLE.index(current)
             except ValueError:
                 idx = 0
-            next_tag = self._TAG_CYCLE[(idx + 1) % len(self._TAG_CYCLE)]
+            next_tag = self._TAG_CYCLE[
+                (idx + 1) % len(self._TAG_CYCLE)]
             self._annotations.set_tag(self._sha, addr, next_tag or '')
             self.notify(f"Tag: {next_tag or '(cleared)'}")
             self._refresh_tree()
@@ -1816,8 +2483,9 @@ if _TEXTUAL_OK:
                 if self.selected.get('type') == 'ranking':
                     self._show_ranking(self.selected)
             self.push_screen(
-                PromptScreen(f"Line comment for {addr} - <line>: <text>",
-                             "5: decrypt loop", ""),
+                PromptScreen(
+                    f"Line comment for {addr} - <line>: <text>",
+                    "5: decrypt loop", ""),
                 on_close,
             )
         def action_rename_var(self):
@@ -1835,13 +2503,15 @@ if _TEXTUAL_OK:
                     self.notify("Format: <old_var> <new_var>")
                     return
                 old, new = parts[0], parts[1].strip()
-                self._annotations.set_var_rename(self._sha, addr, old, new)
+                self._annotations.set_var_rename(
+                    self._sha, addr, old, new)
                 self.notify(f"Renamed var {old} -> {new}")
                 if self.selected.get('type') == 'ranking':
                     self._show_ranking(self.selected)
             self.push_screen(
-                PromptScreen(f"Var rename for {addr} - <old> <new>",
-                             "arg_0 buffer", ""),
+                PromptScreen(
+                    f"Var rename for {addr} - <old> <new>",
+                    "arg_0 buffer", ""),
                 on_close,
             )
         # ----------------------------------------------------------
@@ -1861,7 +2531,6 @@ if _TEXTUAL_OK:
                 if len(matches) == 1:
                     self._jump_to_function(matches[0])
                     return
-                # Multiple matches — let the analyst pick.
                 def on_pick(picked):
                     if picked:
                         self._jump_to_function(picked)
@@ -1909,9 +2578,11 @@ if _TEXTUAL_OK:
                 self.notify("Selection has no address")
                 return
             cg = self.session.get('call_graph') or {}
-            if not cg or not cg.get('forward') and not cg.get('reverse'):
-                self.notify("Call graph not available "
-                            "(loaded from JSON — no live analyzer)")
+            if not cg or (not cg.get('forward')
+                          and not cg.get('reverse')):
+                self.notify(
+                    "Call graph not available "
+                    "(loaded from JSON — no live analyzer)")
                 return
             fwd = cg.get('forward') or {}
             rev = cg.get('reverse') or {}
@@ -1923,42 +2594,56 @@ if _TEXTUAL_OK:
                 md.append("*(none — likely an export)*")
             for c in callers[:15]:
                 fn = self._find_function(c)
-                name = self._display_name(c, fn.get('name', c) if fn else c)
+                name = self._display_name(
+                    c, fn.get('name', c) if fn else c)
                 md.append(f"- `{c}`  {name}")
             md.append(f"\n**Callees ({len(callees)})**:")
             if not callees:
                 md.append("*(none — likely a leaf function)*")
             for c in callees[:15]:
                 fn = self._find_function(c)
-                name = self._display_name(c, fn.get('name', c) if fn else c)
+                name = self._display_name(
+                    c, fn.get('name', c) if fn else c)
                 md.append(f"- `{c}`  {name}")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
         # ----------------------------------------------------------
         # Sidebar panels (ASM / HEX) — multi-container
         # ----------------------------------------------------------
-        def _asm_panels(self) -> List[str]:
+        def _asm_panels_content(self) -> List[str]:
+            """IDs of the Static widgets that hold ASM text (for update())."""
             return ['#sidebar-asm-panel', '#stack-asm-panel']
-        def _hex_panels(self) -> List[str]:
+        def _hex_panels_content(self) -> List[str]:
+            """IDs of the Static widgets that hold HEX text (for update())."""
             return ['#sidebar-hex-panel', '#stack-hex-panel']
+        def _asm_panels_scroll(self) -> List[str]:
+            """IDs of the VerticalScroll wrappers (for scroll sync)."""
+            return ['#sidebar-asm-scroll', '#stack-asm-scroll']
+        def _hex_panels_scroll(self) -> List[str]:
+            """IDs of the VerticalScroll wrappers (for scroll sync)."""
+            return ['#sidebar-hex-scroll', '#stack-hex-scroll']
         def _format_disasm(self, addr: Optional[str]) -> str:
             if not addr:
                 return "(no function selected)"
             if self.analyzer is None:
-                return ("ASM requires live analyzer.\n"
-                        "(loaded from JSON — re-run: rpda --tui <binary>)")
+                return (
+                    "ASM requires live analyzer.\n"
+                    "Press Ctrl+L to reload, or re-run: "
+                    "rpda --tui <binary>")
             try:
                 ops = self.analyzer._get_disasm_ops(addr)
             except Exception as e:
                 return f"Disasm failed: {e}"
             if not ops:
                 return "(no disasm available)"
-            asm_comments = (self._annotations.get_asm_comments(self._sha, addr)
-                            if self._sha != '?' else {})
+            asm_comments = (
+                self._annotations.get_asm_comments(self._sha, addr)
+                if self._sha != '?' else {})
             lines = []
             for op in ops:
                 a = op.get('addr', 0)
                 try:
-                    a_int = int(a) if not isinstance(a, str) else int(a, 0)
+                    a_int = int(a) if not isinstance(a, str) \
+                        else int(a, 0)
                     addr_s = f"{a_int:08x}"
                     addr_hex = f"0x{a_int:x}"
                 except Exception:
@@ -1978,15 +2663,19 @@ if _TEXTUAL_OK:
                     line += f"  ; {cmt}"
                 lines.append(line)
             return '\n'.join(lines)
-        def _format_hex(self, addr: Optional[str], n: int = 512) -> str:
+        def _format_hex(self, addr: Optional[str],
+                        n: int = 512) -> str:
             if not addr:
                 return "(no function selected)"
-            # Managed IL_ pseudo-address: no raw bytes to read.
             if isinstance(addr, str) and addr.startswith("IL_"):
-                return "(managed method — IL_ pseudo-address, no native hex)"
+                return (
+                    "(managed method — IL_ pseudo-address, "
+                    "no native hex)")
             if self.analyzer is None:
-                return ("HEX requires live analyzer.\n"
-                        "(loaded from JSON — re-run: rpda --tui <binary>)")
+                return (
+                    "HEX requires live analyzer.\n"
+                    "Press Ctrl+L to reload, or re-run: "
+                    "rpda --tui <binary>")
             try:
                 if isinstance(addr, str) and addr.lower().startswith('0x'):
                     addr_int = int(addr, 16)
@@ -1997,7 +2686,8 @@ if _TEXTUAL_OK:
             except (ValueError, TypeError):
                 return f"Invalid address: {addr}"
             try:
-                data = self.analyzer._read_bytes_at(addr_int, n, cap=n)
+                data = self.analyzer._read_bytes_at(
+                    addr_int, n, cap=n)
             except Exception as e:
                 return f"Read failed: {e}"
             if not data:
@@ -2010,23 +2700,26 @@ if _TEXTUAL_OK:
                 ascii_part = ''.join(
                     chr(b) if 32 <= b < 127 else '.'
                     for b in chunk)
-                lines.append(f"{addr_int + i:08x}  {hex_padded} |{ascii_part}|")
+                lines.append(
+                    f"{addr_int + i:08x}  {hex_padded} "
+                    f"|{ascii_part}|")
             return '\n'.join(lines)
         def _render_disasm_for(self, addr: Optional[str]):
             if not self._panes_visible.get('asm'):
                 return
             text = self._format_disasm(addr)
-            for sel in self._asm_panels():
+            for sel in self._asm_panels_content():
                 try:
                     w = self.query_one(sel, Static)
                     w.update(text)
                 except Exception:
                     pass
-        def _render_hex_sidebar(self, addr: Optional[str], n: int = 512):
+        def _render_hex_sidebar(self, addr: Optional[str],
+                                n: int = 512):
             if not self._panes_visible.get('hex'):
                 return
             text = self._format_hex(addr, n)
-            for sel in self._hex_panels():
+            for sel in self._hex_panels_content():
                 try:
                     w = self.query_one(sel, Static)
                     w.update(text)
@@ -2041,34 +2734,33 @@ if _TEXTUAL_OK:
                 w.display = on
             except Exception:
                 pass
-        # ----------------------------------------------------------
-        # P6 + P5 + P8 — _rebuild_layout: grid 4x1, hide via cols
-        # ----------------------------------------------------------
         def _rebuild_layout(self):
             grid = self.query_one("#main-grid")
             panes = self._panes_visible
             mode = self._layout_mode
-            # Reset classes
             for c in ('sidebar-on', 'stack-on', 'layout-focus',
                       'layout-bottom-v', 'layout-bottom-h'):
                 try:
                     grid.remove_class(c)
                 except Exception:
                     pass
-            show_sidebar = mode == 'sidebar' and (panes['asm'] or panes['hex'])
-            show_stack = mode in ('bottom-v', 'bottom-h') and (
-                panes['asm'] or panes['hex'])
+            show_sidebar = (mode == 'sidebar'
+                            and (panes['asm'] or panes['hex']))
+            show_stack = (mode in ('bottom-v', 'bottom-h')
+                          and (panes['asm'] or panes['hex']))
             center_visible = panes['detail'] or show_stack
-            # Focus mode: all 0 except center
             if mode == 'focus':
                 cols = ["0", "1fr", "0", "0"]
             else:
                 cols = []
                 for name, is_visible, fixed_width in [
-                    ('chain',   panes['chain'], self._main_cols['chain']),
+                    ('chain',   panes['chain'],
+                     self._main_cols['chain']),
                     ('center',  center_visible, None),
-                    ('sidebar', show_sidebar,   self._main_cols['sidebar']),
-                    ('ioc',     panes['ioc'],   self._main_cols['ioc']),
+                    ('sidebar', show_sidebar,
+                     self._main_cols['sidebar']),
+                    ('ioc',     panes['ioc'],
+                     self._main_cols['ioc']),
                 ]:
                     if not is_visible:
                         cols.append("0")
@@ -2076,40 +2768,33 @@ if _TEXTUAL_OK:
                         cols.append("1fr")
                     else:
                         cols.append(str(fixed_width))
-            # CRITICAL: keep grid 4x1 always. Hidden panes get column=0,
-            # but stay display=True so Textual doesn't reflow the grid and
-            # shift ioc into column 1.
             grid.styles.grid_size = "4 1"
             grid.styles.grid_columns = " ".join(cols)
             for wid in ('#chain-pane', '#center-pane',
                         '#sidebar-pane', '#ioc-pane'):
                 self._set_display(wid, True)
-            # Sub-panes still use display (they live inside the
-            # center/sidebar containers, not directly in the grid)
             try:
-                self.query_one('#center-pane').set_class(show_stack, 'stack-on')
+                self.query_one('#center-pane').set_class(
+                    show_stack, 'stack-on')
             except Exception:
                 pass
             self._set_display('#detail-pane', panes['detail'])
             self._set_display('#stack-area', show_stack)
-            for sel in self._asm_panels():
+            for sel in self._asm_panels_scroll():
                 self._set_display(sel, panes['asm'])
-            for sel in self._hex_panels():
+            for sel in self._hex_panels_scroll():
                 self._set_display(sel, panes['hex'])
-            # Mode classes
             if show_sidebar:
                 grid.add_class('sidebar-on')
             if mode == 'bottom-v':
                 grid.add_class('layout-bottom-v')
             elif mode == 'bottom-h':
                 grid.add_class('layout-bottom-h')
-            # Re-render aux panels
             addr = self._get_selected_addr()
             if panes['asm']:
                 self._render_disasm_for(addr)
             if panes['hex']:
                 self._render_hex_sidebar(addr)
-            # Defer IOC update — layout must settle before Markdown renders
             try:
                 self.call_after_refresh(self._update_ioc_pane)
             except AttributeError:
@@ -2119,7 +2804,6 @@ if _TEXTUAL_OK:
                     pass
             except Exception:
                 pass
-            # Focus safety
             try:
                 if self.focused is None:
                     self.query_one("#chain-tree", Tree).focus()
@@ -2127,18 +2811,13 @@ if _TEXTUAL_OK:
                 pass
         def _count_visible(self) -> int:
             return sum(1 for v in self._panes_visible.values() if v)
-        # ----------------------------------------------------------
-        # P3 — _toggle_pane with exit-focus
-        # ----------------------------------------------------------
         def _toggle_pane(self, name: str):
             if self._panes_visible[name] and self._count_visible() <= 1:
                 self.notify("Can't hide the last visible pane")
                 return
             self._panes_visible[name] = not self._panes_visible[name]
-            # If focus mode and enabling a non-detail pane, exit focus mode
-            # (focus mode hides everything except center, so a toggle would
-            # otherwise be invisible)
-            if self._layout_mode == 'focus' and self._panes_visible[name]:
+            if (self._layout_mode == 'focus'
+                    and self._panes_visible[name]):
                 self._layout_mode = 'sidebar'
                 self.notify(f"{name}: on — layout: sidebar")
             else:
@@ -2161,15 +2840,16 @@ if _TEXTUAL_OK:
                 self.notify("No pane focused")
                 return
             self._toggle_pane(name)
-        # ----------------------------------------------------------
-        # P4 — _focused_pane_name via ID map
-        # ----------------------------------------------------------
         def _focused_pane_name(self) -> Optional[str]:
-            # Direct ID map — much more robust than ancestor walking
             _id_to_pane = {
                 'chain-tree': 'chain',
                 'detail-md': 'detail',
                 'ioc-md': 'ioc',
+                'sidebar-asm-scroll': 'asm',
+                'sidebar-hex-scroll': 'hex',
+                'stack-asm-scroll': 'asm',
+                'stack-hex-scroll': 'hex',
+                # Legacy (inner Static) — defensive
                 'sidebar-asm-panel': 'asm',
                 'sidebar-hex-panel': 'hex',
                 'stack-asm-panel': 'asm',
@@ -2203,37 +2883,33 @@ if _TEXTUAL_OK:
             self._layout_mode = modes[(idx + 1) % len(modes)]
             self.notify(f"Layout: {self._layout_mode}")
             self._rebuild_layout()
-        # ----------------------------------------------------------
-        # Resize (uses _focused_pane_name)
-        # ----------------------------------------------------------
-        # ----------------------------------------------------------
-        # P1 — _resize_pane with notify without "[/]"
-        # ----------------------------------------------------------
         def _resize_pane(self, delta: int):
             name = self._focused_pane_name()
             if not name:
-                # No brackets in notify — Rich markup parser crashes on [/]
-                self.notify("No pane focused — press LEFT or RIGHT bracket")
+                self.notify(
+                    "No pane focused — press LEFT or RIGHT bracket")
                 return
             if name == 'chain':
-                self._main_cols['chain'] = max(15, min(60,
-                    self._main_cols['chain'] + delta))
+                self._main_cols['chain'] = max(
+                    15, min(60, self._main_cols['chain'] + delta))
             elif name in ('asm', 'hex'):
                 if self._layout_mode == 'sidebar':
-                    self._main_cols['sidebar'] = max(20, min(90,
-                        self._main_cols['sidebar'] + delta))
+                    self._main_cols['sidebar'] = max(
+                        20, min(90,
+                                self._main_cols['sidebar'] + delta))
                 else:
-                    # In bottom layouts, resize = change detail:stack ratio
-                    self._stack_ratio_idx = max(0, min(
-                        len(self._stack_ratios) - 1,
-                        self._stack_ratio_idx + (1 if delta > 0 else -1)))
+                    self._stack_ratio_idx = max(
+                        0,
+                        min(len(self._stack_ratios) - 1,
+                            self._stack_ratio_idx
+                            + (1 if delta > 0 else -1)))
                     self._apply_stack_ratio()
             elif name == 'ioc':
-                self._main_cols['ioc'] = max(20, min(70,
-                    self._main_cols['ioc'] + delta))
+                self._main_cols['ioc'] = max(
+                    20, min(70, self._main_cols['ioc'] + delta))
             elif name == 'detail':
-                self._main_cols['chain'] = max(15, min(60,
-                    self._main_cols['chain'] - delta))
+                self._main_cols['chain'] = max(
+                    15, min(60, self._main_cols['chain'] - delta))
             self._rebuild_layout()
         def _apply_stack_ratio(self):
             try:
@@ -2246,33 +2922,38 @@ if _TEXTUAL_OK:
             except Exception:
                 pass
         def action_resize_shrink(self):
-            self._resize_pane(-5 if self._layout_mode == 'sidebar' else -1)
+            self._resize_pane(
+                -5 if self._layout_mode == 'sidebar' else -1)
         def action_resize_grow(self):
-            self._resize_pane(+5 if self._layout_mode == 'sidebar' else +1)
+            self._resize_pane(
+                +5 if self._layout_mode == 'sidebar' else +1)
         # ----------------------------------------------------------
-        # Full hex modal (unchanged API)
+        # Full hex modal
         # ----------------------------------------------------------
         def action_open_hex(self):
             addr = self._get_selected_addr()
             if not addr:
                 self.notify("No function selected")
                 return
-            self.push_screen(HexScreen(self.analyzer, addr, size=512))
+            self.push_screen(
+                HexScreen(self.analyzer, addr, size=512))
         # ----------------------------------------------------------
         # Exports — T14
         # ----------------------------------------------------------
         def _export_dir(self) -> Path:
             if self.analyzer is not None:
-                base = Path(getattr(self.analyzer, 'output_dir',
-                                    self.session.get('output_dir',
-                                                     './analysis_output')))
+                base = Path(getattr(
+                    self.analyzer, 'output_dir',
+                    self.session.get('output_dir',
+                                     './analysis_output')))
             else:
-                base = Path(self.session.get('output_dir',
-                                             './analysis_output'))
+                base = Path(self.session.get(
+                    'output_dir', './analysis_output'))
             sha = self.session.get('sha256', '?')
             if sha and sha != '?':
-                safe = re.sub(r'[^A-Za-z0-9_.-]', '_',
-                              self.session.get('binary_name', 'binary'))
+                safe = re.sub(
+                    r'[^A-Za-z0-9_.-]', '_',
+                    self.session.get('binary_name', 'binary'))
                 sub = base / f"{safe}_{sha[:12]}"
                 sub.mkdir(parents=True, exist_ok=True)
                 return sub
@@ -2290,7 +2971,8 @@ if _TEXTUAL_OK:
                 return False
         def _export_guard(self) -> bool:
             if not self._has_annotations():
-                self.notify("Nothing to export — no annotations yet")
+                self.notify(
+                    "Nothing to export — no annotations yet")
                 return False
             return True
         def action_export_txt(self):
@@ -2299,7 +2981,8 @@ if _TEXTUAL_OK:
             try:
                 text = self._annotations.export_text(
                     self._sha, self.session['functions'])
-                path = self._export_dir() / f"{self._safe_name()}_annotated.txt"
+                path = (self._export_dir()
+                        / f"{self._safe_name()}_annotated.txt")
                 path.write_text(text, encoding='utf-8')
                 self.notify(f"Saved {path.name}")
             except Exception as e:
@@ -2310,7 +2993,8 @@ if _TEXTUAL_OK:
             try:
                 text = self._annotations.export_c(
                     self._sha, self.session['functions'])
-                path = self._export_dir() / f"{self._safe_name()}_annotated.c"
+                path = (self._export_dir()
+                        / f"{self._safe_name()}_annotated.c")
                 path.write_text(text, encoding='utf-8')
                 self.notify(f"Saved {path.name}")
             except Exception as e:
@@ -2320,7 +3004,8 @@ if _TEXTUAL_OK:
                 return
             try:
                 text = self._annotations.export_r2(self._sha)
-                path = self._export_dir() / f"{self._safe_name()}_annotated.r2"
+                path = (self._export_dir()
+                        / f"{self._safe_name()}_annotated.r2")
                 path.write_text(text, encoding='utf-8')
                 self.notify(f"Saved {path.name}")
             except Exception as e:
@@ -2366,11 +3051,13 @@ if _TEXTUAL_OK:
             try:
                 tree = self.query_one("#chain-tree", Tree)
                 node = tree.cursor_node
-                if node and node.data and node.data.get('type') == 'ranking':
+                if (node and node.data
+                        and node.data.get('type') == 'ranking'):
                     return node.data.get('address')
             except Exception:
                 pass
-            if self.selected and self.selected.get('type') == 'ranking':
+            if (self.selected
+                    and self.selected.get('type') == 'ranking'):
                 return self.selected.get('address')
             return None
         def action_open_in_editor(self):
@@ -2378,8 +3065,10 @@ if _TEXTUAL_OK:
             try:
                 if addr:
                     text = self._annotations.export_c_function(
-                        self._sha, addr, self.session['functions'])
-                    safe_addr = re.sub(r'[^A-Za-z0-9_.-]', '_', addr)
+                        self._sha, addr,
+                        self.session['functions'])
+                    safe_addr = re.sub(
+                        r'[^A-Za-z0-9_.-]', '_', addr)
                     path = (self._export_dir()
                             / f"{self._safe_name()}_{safe_addr}.c")
                 else:
@@ -2397,7 +3086,8 @@ if _TEXTUAL_OK:
             self._editor_single_addr = addr
             editor = self._resolve_editor()
             if not editor:
-                self.notify(f"File at {path.name} — no editor found")
+                self.notify(
+                    f"File at {path.name} — no editor found")
                 return
             extra_args = self._resolve_editor_args()
             cmd = [editor] + extra_args + [str(path)]
@@ -2413,7 +3103,8 @@ if _TEXTUAL_OK:
                     pass
                 scope = f" ({addr})" if addr else ""
                 self.notify(
-                    f"Editor closed (rc={rc}){scope}. Press I to reimport.")
+                    f"Editor closed (rc={rc}){scope}. "
+                    f"Press I to reimport.")
             except FileNotFoundError:
                 self.notify(f"Editor not found: {editor}")
             except Exception as e:
@@ -2425,21 +3116,24 @@ if _TEXTUAL_OK:
             def _log(msg):
                 try:
                     with debug_path.open('a', encoding='utf-8') as f:
-                        f.write(f"[{_dt.datetime.now().isoformat()}] {msg}\n")
+                        f.write(
+                            f"[{_dt.datetime.now().isoformat()}] "
+                            f"{msg}\n")
                 except Exception:
                     pass
             _log("=" * 60)
             _log("action_import_from_editor CALLED")
             _log(f"  _editor_last_path = {self._editor_last_path!r}")
-            _log(f"  _editor_single_addr = {self._editor_single_addr!r}")
+            _log(
+                f"  _editor_single_addr = "
+                f"{self._editor_single_addr!r}")
             _log(f"  _sha = {self._sha!r}")
             _log(f"  selected = {self.selected!r}")
             path = None
-            # Route to .asm importer if we just exported an asm/hex file
             if (self._editor_asm_last_path
                     and Path(self._editor_asm_last_path).exists()
                     and self._editor_asm_addr):
-                suffix = self._editor_asm_last_path.suffix.lower()
+                suffix = (self._editor_asm_last_path.suffix.lower())
                 if suffix == '.asm':
                     try:
                         n = self._annotations.import_asm(
@@ -2450,13 +3144,12 @@ if _TEXTUAL_OK:
                             f"{self._editor_asm_last_path.name}")
                         if self._panes_visible.get('asm'):
                             self._last_disasm_addr = None
-                            self._render_disasm_for(self._editor_asm_addr)
+                            self._render_disasm_for(
+                                self._editor_asm_addr)
                         return
                     except Exception as e:
                         self.notify(f"ASM import failed: {e}")
                         return
-                # .hex has no import path (bytes are read-only) — fallthrough
-                # to the normal .c path if any exists, otherwise notify
             source = None
             try:
                 if (self._editor_last_path
@@ -2469,7 +3162,8 @@ if _TEXTUAL_OK:
                 try:
                     full = (self._export_dir()
                             / f"{self._safe_name()}_annotated.c")
-                    _log(f"  fallback1: {full} exists={full.exists()}")
+                    _log(f"  fallback1: {full} "
+                         f"exists={full.exists()}")
                     if full.exists():
                         path = full
                         source = "full_export"
@@ -2480,7 +3174,8 @@ if _TEXTUAL_OK:
                     export_dir = self._export_dir()
                     _log(f"  fallback2: glob in {export_dir}")
                     c_files = sorted(
-                        export_dir.glob(f"{self._safe_name()}_*.c"),
+                        export_dir.glob(
+                            f"{self._safe_name()}_*.c"),
                         key=lambda p: p.stat().st_mtime,
                         reverse=True,
                     )
@@ -2504,13 +3199,15 @@ if _TEXTUAL_OK:
                 self.notify("No .c file to import — press O first")
                 return
             target_addr = self._editor_single_addr
-            if not target_addr and self.selected \
-                    and self.selected.get('type') == 'ranking':
+            if (not target_addr and self.selected
+                    and self.selected.get('type') == 'ranking'):
                 target_addr = self.selected.get('address')
             _log(f"  target_addr = {target_addr!r}")
             _log(f"  file size = {path.stat().st_size} bytes")
             try:
-                _log(f"  first 200 chars: {path.read_text(encoding='utf-8', errors='ignore')[:200]!r}")
+                _log(
+                    f"  first 200 chars: "
+                    f"{path.read_text(encoding='utf-8', errors='ignore')[:200]!r}")
             except Exception as e:
                 _log(f"  preview failed: {e}")
             try:
@@ -2519,12 +3216,15 @@ if _TEXTUAL_OK:
                     self._sha, path, self.session['functions'])
                 _log(f"  import_c returned n={n}")
             except Exception as e:
-                _log(f"  EXCEPTION in import_c: {type(e).__name__}: {e}")
+                _log(
+                    f"  EXCEPTION in import_c: "
+                    f"{type(e).__name__}: {e}")
                 import traceback
                 _log(traceback.format_exc())
                 self.notify(f"Import failed: {e}")
                 return
-            self.notify(f"Reimported {n} function(s) from {path.name}")
+            self.notify(
+                f"Reimported {n} function(s) from {path.name}")
             _log(f"  notify: Reimported {n} from {path.name}")
             self._refresh_tree()
             if target_addr:
@@ -2550,7 +3250,9 @@ if _TEXTUAL_OK:
                     'reasons': item.get('reasons', []),
                 }
                 self._show_ranking(self.selected)
-                _log(f"  jumped to first ranking item {item['address']}")
+                _log(
+                    f"  jumped to first ranking item "
+                    f"{item['address']}")
         def action_open_sidebar_in_editor(self):
             addr = self._get_selected_addr()
             if not addr:
@@ -2561,13 +3263,15 @@ if _TEXTUAL_OK:
             elif self._panes_visible.get('hex'):
                 mode = 'hex'
             else:
-                self.notify("ASM/HEX panel is off — press 3 or 4 first")
+                self.notify(
+                    "ASM/HEX panel is off — press 3 or 4 first")
                 return
             safe_name = self._safe_name()
             safe_addr = re.sub(r'[^A-Za-z0-9_.-]', '_', addr)
             if mode == 'asm':
                 if self.analyzer is None:
-                    self.notify("ASM export requires live analyzer")
+                    self.notify(
+                        "ASM export requires live analyzer")
                     return
                 try:
                     ops = self.analyzer._get_disasm_ops(addr)
@@ -2577,22 +3281,29 @@ if _TEXTUAL_OK:
                 if not ops:
                     self.notify("(no disasm to export)")
                     return
-                asm_comments = (self._annotations.get_asm_comments(
-                    self._sha, addr) if self._sha != '?' else {})
-                entry = (self._annotations.all_for(self._sha).get(addr, {})
-                         if self._sha != '?' else {})
+                asm_comments = (
+                    self._annotations.get_asm_comments(
+                        self._sha, addr)
+                    if self._sha != '?' else {})
+                entry = (
+                    self._annotations.all_for(
+                        self._sha).get(addr, {})
+                    if self._sha != '?' else {})
                 fname = entry.get('name') or addr
                 lines = [
                     f"; rpda disassembly for {addr}",
                     f"; Function: {fname}",
                     f"; SHA256: {self._sha}",
-                    "; Lines ending in `; [rpda] <text>` will be reimported",
+                    "; Lines ending in `; [rpda] <text>` will be "
+                    "reimported",
                     "",
                 ]
                 for op in ops:
                     a = op.get('addr', 0)
                     try:
-                        a_int = int(a) if not isinstance(a, str) else int(a, 0)
+                        a_int = (int(a)
+                                 if not isinstance(a, str)
+                                 else int(a, 0))
                         addr_s = f"0x{a_int:x}"
                     except Exception:
                         addr_s = str(a)
@@ -2603,22 +3314,27 @@ if _TEXTUAL_OK:
                     if cmt:
                         line += f"  ; [rpda] {cmt}"
                     lines.append(line)
-                path = self._export_dir() / f"{safe_name}_{safe_addr}.asm"
-                path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+                path = (self._export_dir()
+                        / f"{safe_name}_{safe_addr}.asm")
+                path.write_text(
+                    '\n'.join(lines) + '\n', encoding='utf-8')
                 self._editor_asm_last_path = path
                 self._editor_asm_addr = addr
             else:
                 if self.analyzer is None:
-                    self.notify("HEX export requires live analyzer")
+                    self.notify(
+                        "HEX export requires live analyzer")
                     return
                 try:
-                    addr_int = int(addr, 16) if addr.lower().startswith('0x') \
-                        else int(addr, 16)
+                    addr_int = (int(addr, 16)
+                                if addr.lower().startswith('0x')
+                                else int(addr, 16))
                 except (ValueError, TypeError):
                     self.notify(f"Invalid address: {addr}")
                     return
                 try:
-                    data = self.analyzer._read_bytes_at(addr_int, 512, cap=512)
+                    data = self.analyzer._read_bytes_at(
+                        addr_int, 512, cap=512)
                 except Exception as e:
                     self.notify(f"Read failed: {e}")
                     return
@@ -2632,20 +3348,27 @@ if _TEXTUAL_OK:
                 ]
                 for i in range(0, len(data), 16):
                     chunk = data[i:i+16]
-                    hex_part = ' '.join(f'{b:02x}' for b in chunk)
+                    hex_part = ' '.join(
+                        f'{b:02x}' for b in chunk)
                     ascii_part = ''.join(
-                        chr(b) if 32 <= b < 127 else '.' for b in chunk)
+                        chr(b) if 32 <= b < 127 else '.'
+                        for b in chunk)
                     lines.append(
-                        f"{addr_int + i:08x}  {hex_part.ljust(48)} |{ascii_part}|")
-                path = self._export_dir() / f"{safe_name}_{safe_addr}.hex"
-                path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+                        f"{addr_int + i:08x}  "
+                        f"{hex_part.ljust(48)} |{ascii_part}|")
+                path = (self._export_dir()
+                        / f"{safe_name}_{safe_addr}.hex")
+                path.write_text(
+                    '\n'.join(lines) + '\n', encoding='utf-8')
                 self._editor_asm_last_path = path
                 self._editor_asm_addr = addr
             editor = self._resolve_editor()
             if not editor:
-                self.notify(f"File at {path.name} — no editor found")
+                self.notify(
+                    f"File at {path.name} — no editor found")
                 return
-            cmd = [editor] + self._resolve_editor_args() + [str(path)]
+            cmd = ([editor] + self._resolve_editor_args()
+                   + [str(path)])
             try:
                 with self.suspend():
                     rc = subprocess.call(cmd)
@@ -2657,25 +3380,30 @@ if _TEXTUAL_OK:
                 except Exception:
                     pass
                 self.notify(
-                    f"Editor closed (rc={rc}) on {path.name}. Press I to reimport.")
+                    f"Editor closed (rc={rc}) on {path.name}. "
+                    f"Press I to reimport.")
             except FileNotFoundError:
                 self.notify(f"Editor not found: {editor}")
             except Exception as e:
                 self.notify(f"Editor failed: {e}")
         def action_open_scratch_editor(self):
             """Open an empty scratch file in the external editor."""
-            scratch = self._export_dir() / f"{self._safe_name()}_scratch.txt"
+            scratch = (self._export_dir()
+                       / f"{self._safe_name()}_scratch.txt")
             if not scratch.exists():
                 scratch.write_text(
-                    f"; rpda scratch — {self.session.get('binary_name','?')}\n"
+                    f"; rpda scratch — "
+                    f"{self.session.get('binary_name','?')}\n"
                     f"; SHA256: {self._sha}\n"
                     f"; Saved at: {scratch}\n"
                     f"\n", encoding='utf-8')
             editor = self._resolve_editor()
             if not editor:
-                self.notify(f"File at {scratch.name} — no editor found")
+                self.notify(
+                    f"File at {scratch.name} — no editor found")
                 return
-            cmd = [editor] + self._resolve_editor_args() + [str(scratch)]
+            cmd = ([editor] + self._resolve_editor_args()
+                   + [str(scratch)])
             try:
                 with self.suspend():
                     rc = subprocess.call(cmd)
@@ -2686,7 +3414,8 @@ if _TEXTUAL_OK:
                     self.query_one("#chain-tree", Tree).focus()
                 except Exception:
                     pass
-                self.notify(f"Editor closed (rc={rc}) on {scratch.name}")
+                self.notify(
+                    f"Editor closed (rc={rc}) on {scratch.name}")
             except FileNotFoundError:
                 self.notify(f"Editor not found: {editor}")
             except Exception as e:
@@ -2696,8 +3425,13 @@ if _TEXTUAL_OK:
 # ----------------------------------------------------------------------
 def run_tui(analysis_results: Dict, analyzer=None,
             editor: Optional[str] = None,
-            mode: str = 'auto') -> int:
-    """Run the TUI. Returns 0 on success, 1 on failure."""
+            mode: str = 'auto',
+            restore_workspaces: bool = True) -> int:
+    """Run the TUI. Returns 0 on success, 1 on failure.
+    If restore_workspaces is True and ~/.rpda/workspaces.json has a saved
+    session whose active binary matches this binary's SHA, the previous
+    workspace list is restored as additional cold workspaces.
+    """
     if not _TEXTUAL_OK:
         print("Error: textual not installed.")
         print("Install with:  pip install textual")
@@ -2705,7 +3439,26 @@ def run_tui(analysis_results: Dict, analyzer=None,
     try:
         session = _prepare_session(analysis_results, analyzer)
         session['mode'] = mode
-        app = RpdaApp(session, analysis_results, analyzer)
+        workspace_snapshot: Optional[Dict] = None
+        if restore_workspaces:
+            try:
+                saved = _load_workspaces_file()
+                saved_ws = saved.get('workspaces') or []
+                current_sha = session.get('sha256', '')
+                for w in saved_ws:
+                    if (isinstance(w, dict)
+                            and w.get('sha') == current_sha):
+                        workspace_snapshot = {
+                            'active_idx': saved.get('active_idx', 0),
+                            'saved_workspaces': saved_ws,
+                        }
+                        break
+            except Exception:
+                workspace_snapshot = None
+        app = RpdaApp(
+            session, analysis_results, analyzer,
+            workspace_snapshot=workspace_snapshot,
+        )
         if editor:
             app._cli_editor = editor
         app.run()
@@ -2715,3 +3468,4 @@ def run_tui(analysis_results: Dict, analyzer=None,
         import traceback
         traceback.print_exc()
         return 1
+
