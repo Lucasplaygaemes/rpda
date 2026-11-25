@@ -31,7 +31,9 @@ class ReverseEngineerAnalyzer(
         ThreatMixin, DecryptMixin, ReportMixin, ReContextMixin):
     def __init__(self, binary_path: str, output_dir: str = "./analysis_output",
                  rules_dir: Optional[str] = None,
-                 signatures_dir: Optional[str] = None):
+                 signatures_dir: Optional[str] = None,
+                 limits: str = 'default',
+                 max_functions: int = 0):
         self.binary_path = binary_path
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True)
@@ -107,6 +109,104 @@ class ReverseEngineerAnalyzer(
         self._tui_seconds: float = 0.0
         self._cached_sha: Optional[str] = None
         self.mode: str = 'auto'
+        # Onda 17 — limits profile (defaults; apply_limits() overrides below).
+        # These are read by downstream modules once patched:
+        #   max_ranked        → ranking.py (not patched yet; current 25)
+        #   dotnet_max_*      → dotnet.py via radare._get_functions (not
+        #                       patched yet; current 10000/20000)
+        # Fields that take effect IMMEDIATELY in this file:
+        #   max_functions, resume_max_code_lines, resume_max_findings,
+        #   auto_decrypt_max
+        self.limit_profile: str = 'default'
+        self.max_ranked: int = 25
+        self.dotnet_max_methods: int = 10000
+        self.dotnet_max_instructions: int = 20000
+        self.apply_limits(limits, max_functions)
+    # ------------------------------------------------------------------
+    # Onda 17 — limits profile (--limits / --max-functions)
+    # ------------------------------------------------------------------
+    _LIMIT_PROFILES = {
+        'default': {
+            'max_functions': 1000,
+            'resume_max_code_lines': 300,
+            'resume_max_findings': 30,
+            'auto_decrypt_max': 20,
+            'max_ranked': 25,
+            'dotnet_max_methods': 10000,
+            'dotnet_max_instructions': 20000,
+        },
+        'generous': {
+            'max_functions': 5000,
+            'resume_max_code_lines': 1000,
+            'resume_max_findings': 100,
+            'auto_decrypt_max': 100,
+            'max_ranked': 100,
+            'dotnet_max_methods': 50000,
+            'dotnet_max_instructions': 50000,
+        },
+        'unlimited': {
+            # Effectively no cap. Not `None` — the pipeline uses
+            # `if discovered > self.max_functions` and `None` would break
+            # that comparison. 100M is larger than any realistic binary
+            # (a 4 GB .text with 4-byte functions would be ~1B entries,
+            # but aflj would take hours before we got there).
+            'max_functions': 100_000_000,
+            'resume_max_code_lines': 100_000_000,
+            'resume_max_findings': 10_000_000,
+            'auto_decrypt_max': 100_000,
+            'max_ranked': 1_000_000,
+            'dotnet_max_methods': 10_000_000,
+            'dotnet_max_instructions': 10_000_000,
+        },
+    }
+    def apply_limits(self, profile: str = 'default',
+                     max_functions: int = 0) -> None:
+        """Apply a preset (default/generous/unlimited) + per-field override.
+        Safety caps NOT relaxed even under 'unlimited':
+- dotnet._MAX_METHOD_BODY_BYTES (2 MB) — protects against a
+            malformed PE that claims a multi-GB method body (would OOM
+            the process on read).
+- The hard cap on `analysis_timeout` (60s per r2 command) is
+            unaffected — it's a per-command timeout, not a limit.
+        Silent fallback: unknown profile → 'default' (defensive).
+        """
+        if profile not in self._LIMIT_PROFILES:
+            logger.warning(
+                f"Unknown limits profile '{profile}'; using 'default'")
+            profile = 'default'
+        self.limit_profile = profile
+        cfg = dict(self._LIMIT_PROFILES[profile])
+        if max_functions and max_functions > 0:
+            cfg['max_functions'] = int(max_functions)
+        self.max_functions = cfg['max_functions']
+        self.resume_max_code_lines = cfg['resume_max_code_lines']
+        self.resume_max_findings = cfg['resume_max_findings']
+        self.auto_decrypt_max = cfg['auto_decrypt_max']
+        self.max_ranked = cfg['max_ranked']
+        self.dotnet_max_methods = cfg['dotnet_max_methods']
+        self.dotnet_max_instructions = cfg['dotnet_max_instructions']
+        logger.info(
+            f"Limits applied (profile={profile}"
+            f"{', max_functions override=' + str(max_functions) if max_functions else ''}): "
+            f"max_functions={self.max_functions}, "
+            f"resume_max_code_lines={self.resume_max_code_lines}, "
+            f"resume_max_findings={self.resume_max_findings}, "
+            f"auto_decrypt_max={self.auto_decrypt_max}, "
+            f"max_ranked={self.max_ranked}, "
+            f"dotnet_max_methods={self.dotnet_max_methods}, "
+            f"dotnet_max_instructions={self.dotnet_max_instructions}")
+    def get_cached_sha(self) -> Optional[str]:
+        """Return the file's SHA256, computing and caching on first call.
+        Used by quit() for annotation + work-time persistence, and by
+        rpda.py to avoid recomputing the hash after analysis.
+        """
+        if self._cached_sha:
+            return self._cached_sha
+        try:
+            self._cached_sha = self._compute_file_sha256()
+        except Exception as e:
+            logger.debug(f"SHA256 computation failed: {e}")
+        return self._cached_sha
     def _apply_profile_to_security_rules(self):
         lang = self.profile.get('language', 'c')
         lang_calls = DANGEROUS_CALLS_BY_LANG.get(lang, [])
@@ -117,13 +217,12 @@ class ReverseEngineerAnalyzer(
         if getattr(self, '_closed', False):
             return
         self._closed = True
-        # Onda 17 — persist session timing per SHA
+        sha = self.get_cached_sha()
+        # Onda 17 — persist per-SHA session timing (annotations.json _meta)
         try:
             from .annotations import AnnotationStore
             store = AnnotationStore()
-            sha = self._cached_sha or self._compute_file_sha256()
             if sha:
-                self._cached_sha = sha
                 prev = store.get_session_meta(sha) or {}
                 session = self.get_session_meta()
                 session['cumulative_seconds'] = (
@@ -132,6 +231,28 @@ class ReverseEngineerAnalyzer(
                 store.set_session_meta(sha, session)
         except Exception as e:
             logger.debug(f"Session meta save failed: {e}")
+        # Onda 17 — persist work time (worktime.json)
+        # CLI record = the batch analysis window (start..end of
+        # run_full_analysis). TUI record = accumulated by record_tui_time.
+        # Both are independent entries; the report's Total = CLI + TUI.
+        try:
+            from .worktime import WorkTimeStore
+            wt = WorkTimeStore()
+            cli_seconds = 0.0
+            if self._analysis_start and self._analysis_end:
+                cli_seconds = max(
+                    0.0, self._analysis_end - self._analysis_start)
+            if cli_seconds >= 1.0:
+                wt.record_session(
+                    self._analysis_start, self._analysis_end,
+                    kind='cli', mode=self.mode, sha256=sha)
+            if self._tui_seconds >= 1.0:
+                now = time.time()
+                wt.record_session(
+                    now - self._tui_seconds, now,
+                    kind='tui', mode=self.mode, sha256=sha)
+        except Exception as e:
+            logger.debug(f"Work time save failed: {e}")
         try:
             if self.r2 is not None:
                 try:
@@ -322,7 +443,6 @@ class ReverseEngineerAnalyzer(
         profile = getattr(self, 'profile', None)
         if not isinstance(profile, dict):
             return
-
         indicators = profile.get('indicators')
         if not isinstance(indicators, list):
             indicators = []
@@ -337,7 +457,6 @@ class ReverseEngineerAnalyzer(
             profile['radare2_architecture'] = r2_arch
         else:
             r2_arch = None
-
         normalize = {
             'amd64': 'x64',
             'x86_64': 'x64',
@@ -376,11 +495,9 @@ class ReverseEngineerAnalyzer(
                 "using PE COFF machine", r2_arch, pe_arch)
         else:
             profile.pop('architecture_conflict', None)
-
     def _prioritize_functions_for_cap(self, functions: List[Dict],
                                        limit: int) -> List[Dict]:
         """Order discovered functions by analyst risk before the hard cap.
-
         Only 1000 of e.g. 8548 functions get the expensive decompile+taint
         pass, so which 1000 matters. Previously this was just aflj's own
         order (roughly address order), which meant large binaries almost
@@ -400,7 +517,6 @@ class ReverseEngineerAnalyzer(
             'sym.imp.', 'reloc.', 'imp.', 'sym.reloc.', 'fcn.crt',
             'loc.', 'sub.', '__',
         )
-
         def score(fn: Dict) -> Tuple[float, float]:
             addr = self._normalize_addr(fn.get('addr'))
             name = fn.get('name', '') or ''
@@ -425,10 +541,8 @@ class ReverseEngineerAnalyzer(
             except (TypeError, ValueError):
                 pass
             return (-s, float(fn.get('addr') or 0))
-
         ordered = sorted(functions, key=score)
         return ordered[:limit]
-
     def run_full_analysis(self, mode: str = 'auto') -> Dict:
         logger.info("Starting full analysis...")
         start_time = time.time()
@@ -629,7 +743,6 @@ class ReverseEngineerAnalyzer(
             logger.info(
                 f"Secondary call graph: {n_secondary} caller edges "
                 f"from decompiled code")
-
             chain_addrs = {
                 self._normalize_addr(c.get('addr'))
                 for c in self._entry_chain if c.get('addr')
@@ -661,7 +774,6 @@ class ReverseEngineerAnalyzer(
                     fa.framework_name = cls.get('framework_name')
                 except Exception as e:
                     logger.debug(f"Origin reclassification failed: {e}")
-
             logger.info("[pass2] propagating interprocedural taint (1 level)...")
             inter_taint = self._propagate_taint_interprocedural(analyzed_functions)
             logger.info(f"[pass2] {len(inter_taint)} functions with tainted params")
