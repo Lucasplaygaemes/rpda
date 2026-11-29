@@ -36,7 +36,7 @@ class ReverseEngineerAnalyzer(
                  max_functions: int = 0):
         self.binary_path = binary_path
         self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(exist_ok=True)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         if not self._check_radare2():
             raise Exception("Radare2 not found. Please install Radare2.")
         self.r2 = None
@@ -540,14 +540,34 @@ class ReverseEngineerAnalyzer(
                 s += min(float(size) / 256.0, 8.0)
             except (TypeError, ValueError):
                 pass
-            return (-s, float(fn.get('addr') or 0))
+            try:
+                addr_val = int(addr, 16) if addr else 0
+            except (TypeError, ValueError):
+                addr_val = 0
+            return (-s, float(addr_val))
         ordered = sorted(functions, key=score)
         return ordered[:limit]
+    def _stage(self, name: str, fn, default=None):
+        """Run an optional pipeline stage; a failure is recorded in
+        `self._stage_errors` and `default` is returned, so one broken stage
+        no longer discards hours of work on a large binary."""
+        t0 = time.time()
+        try:
+            return fn()
+        except Exception as e:
+            logger.error(f"[stage:{name}] failed: {type(e).__name__}: {e}")
+            errs = self.__dict__.setdefault('_stage_errors', [])
+            errs.append({'stage': name,
+                         'error': f"{type(e).__name__}: {e}"[:240]})
+            return default
+        finally:
+            logger.debug(f"[stage:{name}] {time.time() - t0:.1f}s")
     def run_full_analysis(self, mode: str = 'auto') -> Dict:
         logger.info("Starting full analysis...")
         start_time = time.time()
         self.mode = mode
         self._analysis_start = start_time
+        self._stage_errors = []
         try:
             binary_info = self._get_binary_info()
             functions = self._get_functions()
@@ -654,6 +674,12 @@ class ReverseEngineerAnalyzer(
             analysis_exception_count = 0
             analysis_exception_samples = []
             analysis_attempted_count = 0
+            # Loop-invariant: was rebuilt for every function (O(n*chain)).
+            pass1_chain_addrs = {
+                self._normalize_addr(c.get('addr'))
+                for c in (self._entry_chain or []) if c.get('addr')
+            }
+            pass1_reverse = self._call_graph.get('reverse', {}) or {}
             for i, func in enumerate(functions):
                 analysis_attempted_count += 1
                 try:
@@ -663,16 +689,12 @@ class ReverseEngineerAnalyzer(
                     # Onda 17 — Eixo F: classify function origin
                     try:
                         addr = self._normalize_addr(func.get('addr'))
-                        chain_addrs = {
-                            self._normalize_addr(c.get('addr'))
-                            for c in self._entry_chain if c.get('addr')
-                        }
-                        is_chain = bool(addr and addr in chain_addrs)
+                        is_chain = bool(addr and addr in pass1_chain_addrs)
                         hop = None
                         if addr and self._path_to_entry.get(addr):
                             hop = self._path_to_entry[addr][0]
                         call_count = (
-                            len(self._call_graph.get('reverse', {}).get(addr, []))
+                            len(pass1_reverse.get(addr, []))
                             if addr else 0)
                         origin_mode = 'deep' if mode == 'analytic' else 'fast'
                         cls = self._classify_function_origin(
@@ -782,7 +804,8 @@ class ReverseEngineerAnalyzer(
             self._scan_benign_capacity_calls(analyzed_functions)
             logger.info(f"[pass3] {self._suppressed_count} benign capacity call(s) noted")
             logger.info("Scanning interesting strings...")
-            interesting_strings = self._scan_interesting_strings()
+            interesting_strings = self._stage(
+                'interesting_strings', self._scan_interesting_strings, [])
             logger.info(f"Interesting strings: {len(interesting_strings)}")
             decrypted_strings: List[Dict] = []
             if getattr(self, 'enable_auto_decrypt', True):
@@ -795,7 +818,9 @@ class ReverseEngineerAnalyzer(
                     logger.info(f"Decrypted strings: {len(decrypted_strings)}")
                 except Exception as e:
                     logger.warning(f"Auto-decrypt failed: {e}")
-            import_export_info = self._get_imports_and_exports()
+            import_export_info = self._stage(
+                'imports_exports', self._get_imports_and_exports,
+                {'imports': [], 'exports': []})
             total_vulns = 0
             suppressed_vulns = 0
             for f in analyzed_functions:
@@ -828,6 +853,8 @@ class ReverseEngineerAnalyzer(
             )
             analysis_quality['function_error_samples'] = (
                 analysis_exception_samples)
+            analysis_quality['stage_errors'] = list(
+                getattr(self, '_stage_errors', []))
             try:
                 logger.info(
                     f"Framework summary: crt={framework_summary['counts'].get('crt', 0)}, "
