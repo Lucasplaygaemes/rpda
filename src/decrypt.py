@@ -18,6 +18,33 @@ from .constants import *
 from .models import *
 from .models import _normalize_to_dict
 class DecryptMixin:
+    def _decrypt_arg_registers(self):
+        """First two integer-argument registers for the binary's ABI.
+        Previously hard-coded to SysV rdi/rsi, wrong for Windows x64
+        (rcx/rdx), ARM and 32-bit x86 (best effort: eax/edx)."""
+        cached = getattr(self, '_arg_regs', None)
+        if cached:
+            return cached
+        regs = ('rdi', 'rsi')
+        try:
+            info = json.loads(self._execute_radare2_command('iIj') or '{}')
+            arch = str(info.get('arch') or '').lower()
+            bits = int(info.get('bits') or 0)
+            os_name = str(info.get('os') or '').lower()
+            fmt = str(info.get('bintype') or info.get('class') or '').lower()
+            if arch == 'x86' and bits == 64:
+                win = 'windows' in os_name or 'pe' in fmt
+                regs = ('rcx', 'rdx') if win else ('rdi', 'rsi')
+            elif arch == 'x86':
+                regs = ('eax', 'edx')
+            elif arch == 'arm' and bits == 64:
+                regs = ('x0', 'x1')
+            elif arch == 'arm':
+                regs = ('r0', 'r1')
+        except Exception:
+            pass
+        self._arg_regs = regs
+        return regs
     def _detect_xor_decryptors(self, analyzed_functions: Optional[List] = None) -> List[Dict]:
         """Find functions whose body contains a XOR-with-constant loop.
         If `analyzed_functions` is provided, reuses the already-decompiled
@@ -184,6 +211,7 @@ class DecryptMixin:
             if len(results) >= max_results:
                 break
         # 2) ESIL emulation on top decryptors
+        arg0, arg1 = self._decrypt_arg_registers()
         if len(results) < max_results:
             for dec in decryptors[:3]:
                 for enc in encrypted[:5]:
@@ -192,12 +220,12 @@ class DecryptMixin:
                     emu = self._emulate_function(
                         dec['addr'],
                         register_setup={
-                            'rdi': enc['addr'],
-                            'rsi': hex(enc['length']),
+                            arg0: enc['addr'],
+                            arg1: hex(enc['length']),
                         },
                         memory_setup={enc['addr']: enc['data']},
                         max_steps=500,
-                        dump_at='rdi',
+                        dump_at=arg0,
                         dump_size=max(enc['length'], 64) + 32,
                     )
                     if not emu.get('success') or not emu.get('memory_dump'):
@@ -223,5 +251,4 @@ class DecryptMixin:
                 if len(results) >= max_results:
                     break
         logger.info(f"[decrypt] recovered {len(results)} plaintext string(s)")
-        return results
         return results
