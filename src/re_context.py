@@ -263,9 +263,13 @@ class ReContextMixin:
             logger.debug(f"CRT main scan failed: {e}")
         # 3. TLS callbacks
         try:
-            raw = self._execute_radare2_command('itj')
+            # `itj` = file hashes in r2 (not TLS). Entry points of type
+            # 'tls' come from `iej`.
+            raw = self._execute_radare2_command('iej')
             if raw and raw.strip():
-                tls = json.loads(raw)
+                tls = [e for e in (json.loads(raw) or [])
+                       if isinstance(e, dict)
+                       and str(e.get('type', '')).lower() == 'tls']
                 callbacks = []
                 if isinstance(tls, dict):
                     callbacks = tls.get('callbacks') or []
