@@ -148,15 +148,15 @@ class RulesMixin:
             'sqlite3_exec': {'pattern': r'\bsqlite3_exec\s*\(', 'type': VulnerabilityType.SQL_INJECTION,
                              'description': 'Potential SQL injection',
                              'remediation': 'Use prepared statements'},
-            'password': {'pattern': r'password\s*=\s*["\'][^"\']*["\']',
+            'password': {'pattern': r'(?i)(?<![A-Za-z0-9_])password\s*=\s*["\'][^"\']{3,}["\']',
                          'type': VulnerabilityType.HARD_CREDENTIALS,
                          'description': 'Hardcoded credential',
                          'remediation': 'Use environment variables'},
-            'passwd': {'pattern': r'passwd\s*=\s*["\'][^"\']*["\']',
+            'passwd': {'pattern': r'(?i)(?<![A-Za-z0-9_])passwd\s*=\s*["\'][^"\']{3,}["\']',
                        'type': VulnerabilityType.HARD_CREDENTIALS,
                        'description': 'Hardcoded credential',
                        'remediation': 'Use environment variables'},
-            'admin': {'pattern': r'admin\s*=\s*["\'][^"\']*["\']',
+            'admin': {'pattern': r'(?i)(?<![A-Za-z0-9_])admin\s*=\s*["\'][^"\']{3,}["\']',
                       'type': VulnerabilityType.HARD_CREDENTIALS,
                       'description': 'Hardcoded credential',
                       'remediation': 'Use environment variables'},
@@ -178,7 +178,7 @@ class RulesMixin:
                 'scanf', 'fscanf', 'gets(', 'fread',
             ],
             'sanitizers': [
-                'strlen', 'strnlen', 'sizeof', 'snprintf', 'vsnprintf',
+                'strnlen', 'snprintf', 'vsnprintf',
                 'strncpy', 'strlcpy', 'strlcat', 'strncat', 'memcpy_s',
                 'memset_s', 'strcpy_s', 'sprintf_s',
             ],
@@ -234,6 +234,13 @@ class RulesMixin:
             signals.add('anomalous_sections')
         if threat.get('entrypoint_anomaly'):
             signals.add('entrypoint_anomaly')
+        # Imports are stronger evidence than IOC strings: use the
+        # re_context capability families when present.
+        cap = threat.get('capability_evidence') or {}
+        for fam, sig in (('NETWORK', 'network'), ('FILE_IO', 'file_io'),
+                         ('REGISTRY', 'registry')):
+            if cap.get(fam):
+                signals.add(sig)
         iocs = threat.get('iocs', {}) or {}
         if iocs.get('urls') or iocs.get('ips') or iocs.get('domains'):
             signals.add('network')
