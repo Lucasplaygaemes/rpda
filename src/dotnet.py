@@ -401,7 +401,7 @@ def _parse_dotnet_assembly(path: str, max_methods: int = _MAX_METHODS) -> Option
             "rva": entrypoint["managed_rva"],
             "metadata_token": entrypoint["metadata_token"],
         } if entrypoint else None),
-        "strings": all_strings[:5000],
+        "strings": all_strings[:(5000 if max_methods <= _MAX_METHODS else 200000)],
         "functions": [functions_by_rid[rid] for rid in ordered_rids],
     }
 
