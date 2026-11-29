@@ -76,9 +76,11 @@ class PE:
             self._parse_debug()
             self._parse_resources()
             self._parse_version_info()
-            self.is_valid = True
         except Exception:
             pass
+        # Valid only if the mandatory headers were actually parsed; a failure
+        # in an optional table (resources, debug...) must not invalidate it.
+        self.is_valid = bool(self.headers)
         return self
     # ------------------------------------------------------------------
     def _parse_headers(self):
