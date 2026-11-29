@@ -65,8 +65,23 @@ def main():
             'explore: analyst view (entry chain, capabilities); '
             'analytic: explore + deep origin classification'))
     parser.add_argument(
-        '--max-functions', type=int, default=1000,
-        help='Maximum functions to analyze per binary (default: 1000)')
+        '--limits',
+        choices=['default', 'generous', 'unlimited'],
+        default='default',
+        help=(
+            'Analysis caps preset. default: 1000 functions, 25 ranked, etc. '
+            'generous: 5000 / 100 / large .NET caps. '
+            'unlimited: no caps (safety caps in .NET body reader kept). '
+            'Overridden by --max-functions if that is > 0.'))
+    parser.add_argument(
+        '--max-functions', type=int, default=0,
+        help=(
+            'Maximum functions to analyze per binary. '
+            '0 (default) = use the --limits profile.'))
+    parser.add_argument(
+        '--worktime', action='store_true',
+        help='Print work time report (today/week/month/semester/year/total) '
+             'and exit')
     parser.add_argument("--rules", default=None,
                         help="Directory with custom rules and playbooks "
                              "(*.yaml, *.yml, *.json)")
@@ -171,8 +186,18 @@ def main():
                              "Output files: analysis-<tag>[-N].{json,txt}")
     
     args = parser.parse_args()
-    if args.max_functions < 1:
-        parser.error('--max-functions must be at least 1')
+    if args.max_functions < 0:
+        parser.error(
+            '--max-functions must be >= 0 (0 = use --limits profile)')
+    # ---- --worktime: standalone command (no binary required) ----
+    if args.worktime:
+        try:
+            from .worktime import WorkTimeStore
+            print(WorkTimeStore().format_report())
+        except Exception as e:
+            print(f"Error reading work time: {e}")
+            sys.exit(1)
+        sys.exit(0)
     # ---- Info commands (no binary needed) ----
     store = None
     if (args.history or args.show or args.search
@@ -218,7 +243,11 @@ def main():
                     print("Error: textual not installed.")
                     print("Install: pip install textual")
                     sys.exit(1)
-                run_tui(report, analyzer=None)
+                run_tui(
+                    report,
+                    analyzer=None,
+                    mode=(report.get('mode') or 'auto'),
+                )
                 sys.exit(0)
             except Exception as e:
                 print(f"TUI failed: {e}; falling back to JSON")
@@ -264,10 +293,15 @@ def main():
             print(f"Error: not a directory: {args.binary_path}")
             sys.exit(1)
         try:
+            # Keep old behavior for batch when --max-functions is not
+            # explicitly set (default 0 -> pass 1000, batch's previous
+            # default). Batch doesn't yet accept --limits; that's a known
+            # gap and will be patched when batch.py is reviewed.
+            _batch_max_fn = args.max_functions if args.max_functions > 0 else 1000
             summary = run_batch_mode(
                 args.binary_path, args.output_dir,
                 rules_dir=args.rules,
-                max_functions=args.max_functions)
+                max_functions=_batch_max_fn)
             if 'error' in summary:
                 print(f"Error: {summary['error']}")
                 sys.exit(1)
@@ -310,8 +344,13 @@ def main():
     try:
         with ReverseEngineerAnalyzer(
                 args.binary_path, output_dir=args.output_dir,
-                rules_dir=args.rules, signatures_dir=args.signatures_dir) as analyzer:
-            analyzer.max_functions = args.max_functions
+                rules_dir=args.rules, signatures_dir=args.signatures_dir,
+                limits=args.limits,
+                max_functions=args.max_functions) as analyzer:
+            # NOTE: do NOT assign analyzer.max_functions here.
+            # The analyzer applied the (limits, max_functions) combination
+            # in __init__ via apply_limits(), and overriding it would
+            # silently discard the --limits profile.
             analyzer.enable_threat_classification = not args.no_threat
             analyzer.enable_playbooks = not args.no_playbooks
             analyzer.enable_auto_decrypt = not args.no_decrypt
@@ -363,13 +402,22 @@ def main():
                         print("Install: pip install textual")
                         print("Falling back to text report (already printed above).")
                     else:
-                        rc = run_tui(results, analyzer, editor=args.editor)
+                        rc = run_tui(
+                            results, analyzer,
+                            editor=args.editor,
+                            mode=effective_mode,
+                        )
                         if rc != 0:
                             print("TUI exited with errors; continuing with file saves.")
                 except Exception as e:
                     logger.warning(f"TUI launch failed: {e}")
                     print(f"TUI failed: {e}; continuing with file saves.")
-            # 7c. Prompt pós-report
+            # 7c. Post-report mode-toggle prompt.
+            # Two directions:
+            #   - high score / malware verdict, still in malware mode
+            #     -> offer to switch to 'explore' (analyst view)
+            #   - low score / NORMAL verdict, but heavy framework
+            #     -> offer to switch to 'malware' (attacker view, START HERE)
             score = (results.get('threat_analysis') or {}).get('score', 0)
             framework_count = (
                 (results.get('framework_summary') or {})
@@ -378,14 +426,16 @@ def main():
             )
             verdict = (results.get('threat_analysis') or {}).get(
                 'verdict', 'NORMAL')
-            prompt_for_malware = (
+            prompt_for_explore = (
                 score > 70 and effective_mode in ('auto', 'malware'))
-            prompt_for_framework = (
+            prompt_for_malware = (
                 score < 20
                 and verdict == 'NORMAL'
                 and framework_count > 50
                 and effective_mode in ('auto', 'explore'))
-            if prompt_for_malware or prompt_for_framework:
+            answer = ''
+            target_mode: Optional[str] = None
+            if prompt_for_explore:
                 try:
                     answer = input(
                         f"\nScore {score:.1f} suggests malware. "
@@ -394,18 +444,35 @@ def main():
                 except (EOFError, KeyboardInterrupt):
                     answer = ''
                 if answer.strip().lower() in ('y', 'yes'):
-                    if sha:
-                        _anno.set_mode_override(sha, 'explore')
-                    results = analyzer.reanalyze_for_mode(results, mode='explore')
-                    print("\n" + "=" * 80)
-                    print(analyzer.generate_detailed_report(results))
-                    if args.tui:
-                        try:
-                            from .tui import run_tui, is_available
-                            if is_available():
-                                run_tui(results, analyzer, editor=args.editor)
-                        except Exception as e:
-                            logger.warning(f"TUI re-launch failed: {e}")
+                    target_mode = 'explore'
+            elif prompt_for_malware:
+                try:
+                    answer = input(
+                        f"\nVerdict NORMAL but {framework_count} framework "
+                        f"function(s) detected. Re-run in 'malware' mode "
+                        f"for attacker view (START HERE, attack chain)? [y/N] ")
+                except (EOFError, KeyboardInterrupt):
+                    answer = ''
+                if answer.strip().lower() in ('y', 'yes'):
+                    target_mode = 'malware'
+            if target_mode:
+                if sha:
+                    _anno.set_mode_override(sha, target_mode)
+                results = analyzer.reanalyze_for_mode(results, mode=target_mode)
+                effective_mode = target_mode
+                print("\n" + "=" * 80)
+                print(analyzer.generate_detailed_report(results))
+                if args.tui:
+                    try:
+                        from .tui import run_tui, is_available
+                        if is_available():
+                            run_tui(
+                                results, analyzer,
+                                editor=args.editor,
+                                mode=effective_mode,
+                            )
+                    except Exception as e:
+                        logger.warning(f"TUI re-launch failed: {e}")
             # Versioned output: one folder per (binary, sha256), numbered runs inside
             binary_name = (results.get('binary_info') or {}).get('name', 'binary')
             if sha:
