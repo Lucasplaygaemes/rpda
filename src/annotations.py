@@ -42,23 +42,37 @@ class AnnotationStore:
                 pass
             return {}
     def _save(self):
-        """Atomic write — tmp + os.replace. Never truncates on interrupt."""
+        """Atomic write (unique tmp + os.replace) under an advisory file lock,
+        so two rpda processes (CLI + TUI) never interleave or clobber the
+        shared tmp file."""
+        import os
+        tmp = self.path.with_suffix(f'.json.{os.getpid()}.tmp')
+        lock_path = self.path.with_suffix('.json.lock')
+        lock_fh = None
         try:
-            import os
-            tmp = self.path.with_suffix('.json.tmp')
+            try:
+                import fcntl
+                lock_fh = open(lock_path, 'w')
+                fcntl.flock(lock_fh, fcntl.LOCK_EX)
+            except Exception:
+                lock_fh = None   # non-POSIX: best effort without lock
             tmp.write_text(
                 json.dumps(self._data, indent=2, ensure_ascii=False),
                 encoding='utf-8',
             )
             os.replace(tmp, self.path)
         except Exception:
-            # Clean up leftover tmp on error
             try:
-                import os
                 if tmp.exists():
                     os.remove(tmp)
             except Exception:
                 pass
+        finally:
+            if lock_fh is not None:
+                try:
+                    lock_fh.close()   # releases the flock
+                except Exception:
+                    pass
     @staticmethod
     def _now() -> str:
         return datetime.datetime.utcnow().isoformat() + 'Z'
@@ -303,10 +317,12 @@ class AnnotationStore:
         return "\n".join(out) + "\n"
     def import_c(self, sha256: str, c_path, functions: List[Dict]) -> int:
         """Parse an edited .c file and merge back into annotations.
-        Accepts ALL of these (any line with `// text`):
-          - inline after code:      `foo(); // note`    or  `foo();// note`
-          - standalone before code: `// note` on its own line → next code line
-          - standalone at end:      `// note` after `}` → last code line
+        In the code region ONLY comments tagged `// [rpda] text` are imported
+        (the decompiler emits its own `// WARNING ...` comments, which must
+        never become analyst annotations). Accepted forms:
+          - inline after code:      `foo(); // [rpda] note`
+          - standalone before code: `// [rpda] note` → next code line
+          - standalone at end:      `// [rpda] note` after `}` → last code line
           - inside header:          `// note` between `// ADDRESS` and `// ===`
                                     → appended to function comment
           - `// COMMENT : ...`      → function comment (multi-line supported)
@@ -342,11 +358,11 @@ class AnnotationStore:
             blocks.append(current)
         _log(f"  {len(blocks)} block(s)")
         def _strip_rpda(raw: str) -> str:
-            """Remove optional [rpda]/[RPDA] prefix and strip whitespace."""
+            """Return the text after a `[rpda]` prefix, or '' if untagged."""
             m = _re.match(r'\s*\[rpda\]\s*(.*)$', raw, _re.IGNORECASE)
             if m:
                 return m.group(1).strip()
-            return raw.strip()
+            return ''
         updated = 0
         for block in blocks:
             addr = None
