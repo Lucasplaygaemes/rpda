@@ -154,7 +154,9 @@ class ThreatMixin:
                 result['is_packed'] = True
                 if not result['packer_name']:
                     result['packer_name'] = 'unknown (W+X section)'
-            if ent is not None and ent > 7.2 and name.lower() not in ('.rodata', '.rdata', '.data'):
+            if ent is not None and ent > 7.2 and name.lower() not in (
+                    '.rodata', '.rdata', '.data', '.rsrc', '.reloc', '.bss',
+                    '.pdata', '.tls'):
                 result['is_packed'] = True
                 if not result['packer_name']:
                     result['packer_name'] = 'unknown (high-entropy section)'
@@ -507,7 +509,9 @@ class ThreatMixin:
             return self._api_ref_cache[api_name]
         result = {'imported': False, 'called_in': [], 'reachable_calls': []}
         try:
-            raw = self._execute_radare2_command(f'is~{api_name}')
+            full = self._execute_radare2_command('is') or ''
+            raw = '\n'.join(
+                ln for ln in full.split('\n') if api_name in ln)
             if not raw:
                 if not hasattr(self, '_api_ref_cache'):
                     self._api_ref_cache = {}
@@ -622,11 +626,15 @@ class ThreatMixin:
         for line in imports_raw:
             if not isinstance(line, str) or not line.strip():
                 continue
-            sym = line.split()[-1].split('@')[0].lower()
+            token = line.split()[-1]
+            sym = self._normalize_import_symbol(token)
             if sym:
                 import_symbols.add(sym)
+                # ANSI/wide variants: CreateFileA/CreateFileW -> createfile
+                if len(sym) > 3 and sym[-1] in 'aw' and sym[-2].islower():
+                    import_symbols.add(sym[:-1])
         def has_import(*names: str) -> bool:
-            lowered = {n.lower() for n in names}
+            lowered = {self._normalize_import_symbol(n) for n in names}
             return bool(lowered & import_symbols)
         try:
             raw = self._execute_radare2_command('izzj')
@@ -723,6 +731,11 @@ class ThreatMixin:
         fw = (self.profile or {}).get('framework') or ''
         is_installer = fw in INSTALLER_FRAMEWORKS
         score = 0.0
+        breakdown: Dict[str, float] = defaultdict(float)
+        def _pts(cat: str, value: float):
+            nonlocal score
+            score += value
+            breakdown[cat] += value
         reasons: List[str] = []
         mitre = set()
         if packing.get('is_packed'):
@@ -730,10 +743,10 @@ class ThreatMixin:
                 reasons.append(
                     f"packed installer stub: {packing.get('packer_name', 'unknown')} (expected)")
             else:
-                score += 30
+                _pts('packing', 30)
                 reasons.append(f"packed: {packing.get('packer_name', 'unknown')}")
         if packing.get('entrypoint_anomaly') and not is_installer:
-            score += 20
+            _pts('packing', 20)
             reasons.append("entry point in anomalous section")
         crypto_pts = 0
         embedded_lib = False
@@ -744,7 +757,7 @@ class ThreatMixin:
             if not (is_installer or embedded_lib):
                 crypto_pts = min(10, len(crypto) * 3)
             if crypto_pts > 0:
-                score += crypto_pts
+                _pts('crypto', crypto_pts)
                 reasons.append(f"crypto: {', '.join(c['algo'] for c in crypto)}")
             elif embedded_lib:
                 reasons.append(
@@ -762,16 +775,17 @@ class ThreatMixin:
                 ioc_pts = min(5, ioc_pts)
             elif (self.profile or {}).get('language') == 'dotnet':
                 ioc_pts = min(8, ioc_pts)
-            score += ioc_pts
+            _pts('network_iocs', ioc_pts)
             reasons.append(f"IOCs: {n_urls} URLs, {n_ips} IPs, {n_domains} domains")
         if iocs.get('mutexes'):
-            score += 5
+            _pts('mutexes', 5)
             reasons.append(f"mutexes: {len(iocs['mutexes'])}")
         suspicious_strings = analysis_results.get('interesting_strings', []) or []
         known_hits = [s for s in suspicious_strings if s.get('kind') == 'known_malware']
         if known_hits:
             families = sorted({h.get('malware_family', '?') for h in known_hits})
-            score += 80
+            strong = any(h.get('confidence', 'high') == 'high' for h in known_hits)
+            _pts('known_malware', 80 if strong else 50)
             reasons.append(f"known malware artifacts: {', '.join(families)}")
             for h in known_hits:
                 m = h.get('mitre', '')
@@ -801,7 +815,7 @@ class ThreatMixin:
                 string_reasons.add(label)
         if string_score > 0:
             cap = 5 if is_installer else 40
-            score += min(string_score, cap)
+            _pts('strings', min(string_score, cap))
             reasons.append(f"suspicious strings: {', '.join(sorted(string_reasons))}")
         def _weight(items):
             w = 0
@@ -820,7 +834,7 @@ class ThreatMixin:
         if persistence:
             w, n = _weight(persistence)
             if n > 0:
-                score += min(35, w)
+                _pts('persistence', min(35, w))
                 reasons.append(
                     f"persistence: {n} indicator(s) "
                     f"(high: {sum(1 for p in persistence if p['confidence']=='high')})")
@@ -831,7 +845,7 @@ class ThreatMixin:
             if is_installer and n <= 2:
                 w, n = 0, 0
             if n > 0:
-                score += min(30, w)
+                _pts('anti_debug', min(30, w))
                 reasons.append(
                     f"anti-debug/VM: {n} indicator(s) "
                     f"(high: {sum(1 for a in anti_debug if a['confidence']=='high')})")
@@ -840,16 +854,23 @@ class ThreatMixin:
         if injection:
             w, n = _weight(injection)
             if n > 0:
-                score += min(35, w)
+                _pts('injection', min(35, w))
                 reasons.append(
                     f"injection: {', '.join(i['api'] for i in injection)} "
                     f"(high: {sum(1 for i in injection if i['confidence']=='high')})")
                 for i in injection:
                     mitre.add(i['mitre'])
+        _inj_apis = {str(i.get('api', '')).lower() for i in injection}
+        if {'virtualallocex', 'writeprocessmemory'} <= _inj_apis and (
+                _inj_apis & {'createremotethread', 'ntcreatethreadex',
+                             'queueuserapc', 'setthreadcontext'}):
+            _pts('injection_chain', 15)
+            reasons.append(
+                "classic injection chain: alloc + write + remote execution")
         if shellcode:
             high_sc = sum(1 for s in shellcode if s.get('confidence') == 'high')
             med_sc = sum(1 for s in shellcode if s.get('confidence') == 'medium')
-            score += min(40, len(shellcode) * 8 + high_sc * 5)
+            _pts('shellcode', min(40, len(shellcode) * 8 + high_sc * 5))
             reasons.append(
                 f"shellcode patterns: {len(shellcode)} "
                 f"(high: {high_sc}, medium: {med_sc})")
@@ -864,13 +885,13 @@ class ThreatMixin:
             'internetopen', 'internetopenurla', 'internetopenurlw',
             'wsastartup', 'getaddrinfo', 'gethostbyname', 'curl_easy_perform')
         if file_io_present:
-            score += 3
+            _pts('imports', 3)
         if net_present:
-            score += 5
+            _pts('imports', 5)
             if n_network > 0:
-                score += 5
+                _pts('imports', 5)
         if crypto_pts > 0 and (n_urls > 0 or n_ips > 0):
-            score += 15
+            _pts('crypto_network', 15)
             reasons.append("crypto + network: possible C2")
         re_ctx = analysis_results.get('re_context') or {}
         resources = re_ctx.get('resources') or []
@@ -882,22 +903,22 @@ class ThreatMixin:
                     f"embedded executable in resources ({len(exec_resources)}) — "
                     f"installer payload (benign)")
             else:
-                score += 30
+                _pts('embedded_exe', 30)
                 reasons.append(
                     f"embedded executable in resources: {len(exec_resources)}")
                 mitre.add('T1027')
         if overlay_size > 0 and overlay_kind == 'executable':
-            score += 20
+            _pts('overlay', 20)
             reasons.append(f"overlay: {overlay_size} bytes with embedded executable")
         elif overlay_size > 0 and overlay_kind == 'unknown' and not is_installer:
-            score += 5
+            _pts('overlay', 5)
             reasons.append(f"overlay: {overlay_size} bytes (unknown content)")
         if anomalies:
             if is_installer:
                 reasons.append(
                     f"anomalous sections: {len(anomalies)} (installer stub, expected)")
             else:
-                score += min(15, len(anomalies) * 5)
+                _pts('anomalous_sections', min(15, len(anomalies) * 5))
                 reasons.append(f"anomalous sections: {len(anomalies)}")
         if overlay_kind == 'authenticode':
             reasons.append(
@@ -905,7 +926,7 @@ class ThreatMixin:
                 'signature integrity and signer trust were not validated')
         m = self.mitigations or {}
         if not m.get('pie') and not m.get('canary') and not m.get('nx'):
-            score += 5
+            _pts('mitigations', 5)
             reasons.append("no modern mitigations")
         normal_apis = {'printf', 'malloc', 'free', 'read', 'write', 'exit',
                        'strlen', 'memcpy', 'fopen', 'fwrite'}
@@ -941,6 +962,7 @@ class ThreatMixin:
                 reasons.append(
                     f"score capped {score:.0f}->{ceiling}: only contextual "
                     f"signals, no hard evidence")
+                breakdown['cap_adjustment'] = float(ceiling) - score
                 score = float(ceiling)
         if score >= 70:
             verdict = 'LIKELY_MALWARE'
@@ -1013,7 +1035,10 @@ class ThreatMixin:
             mitre_techniques=sorted(mitre),
             notes=[],
             evidence_support=evidence_support,
-            suspicious_strings=suspicious_strings[:50],
+            suspicious_strings=sorted(
+                suspicious_strings,
+                key=lambda x: x.get('kind') != 'known_malware')[:50],
+            score_breakdown={k: round(v, 1) for k, v in breakdown.items()},
         )
         if getattr(self, 'enable_playbooks', True):
             try:
