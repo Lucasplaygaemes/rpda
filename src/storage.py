@@ -1,11 +1,15 @@
 """SQLite-backed report storage for history and cross-report search."""
+import contextlib
 import dataclasses
 import json
+import logging
+import os
 import re
 import sqlite3
 from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Optional
+_log = logging.getLogger('rpda.storage')
 _SHA_RE = re.compile(r'^[0-9a-f]{64}$')
 def _json_default(obj):
     """Same as ReportMixin._json_default — critical to keep dataclasses."""
@@ -14,6 +18,10 @@ def _json_default(obj):
     if isinstance(obj, Enum):
         return obj.value
     return str(obj)
+def _like_escape(value: str) -> str:
+    """Escape LIKE wildcards so user input is matched literally."""
+    return (value.replace('\\', '\\\\').replace('%', '\\%')
+            .replace('_', '\\_'))
 class ReportStore:
     def __init__(self, root: Optional[str] = None):
         self.root = Path(root) if root else Path.home() / '.rpda'
@@ -21,8 +29,16 @@ class ReportStore:
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / 'db.sqlite'
         self._init_db()
+    def _connect(self):
+        """Connection context manager that COMMITS and CLOSES.
+
+        `with sqlite3.connect(...)` only manages the transaction; it never
+        closes the connection, leaking a file handle per call."""
+        con = sqlite3.connect(self.db_path, timeout=30)
+        return contextlib.closing(con)
     def _init_db(self):
-        with sqlite3.connect(self.db_path) as con:
+        with self._connect() as con, con:
+            con.execute("PRAGMA journal_mode=WAL")
             con.executescript("""
                 CREATE TABLE IF NOT EXISTS samples (
                     sha256 TEXT PRIMARY KEY,
@@ -40,6 +56,7 @@ class ReportStore:
                     value TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_iocs_value ON iocs(value);
+                CREATE INDEX IF NOT EXISTS idx_iocs_sha ON iocs(sha256);
                 CREATE VIRTUAL TABLE IF NOT EXISTS strings_fts
                 USING fts5(sha256, text);
                 CREATE INDEX IF NOT EXISTS idx_samples_family ON samples(family);
@@ -67,16 +84,15 @@ class ReportStore:
                            indent=2, ensure_ascii=False),
                 encoding='utf-8',
             )
-            import os
             os.replace(tmp, rpath)
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("could not write report %s: %s", rpath, e)
         threat = report.get('threat_analysis') or {}
         top_pb = {}
         if isinstance(threat.get('playbook_matches'), list) and threat['playbook_matches']:
             top_pb = threat['playbook_matches'][0] or {}
         try:
-            with sqlite3.connect(self.db_path) as con:
+            with self._connect() as con, con:
                 con.execute(
                     "INSERT OR REPLACE INTO samples "
                     "(sha256, name, path, verdict, score, family, evidence_support) "
@@ -86,26 +102,28 @@ class ReportStore:
                      top_pb.get('category'), threat.get('evidence_support', 0)))
                 con.execute("DELETE FROM iocs WHERE sha256=?", (sha256,))
                 iocs = threat.get('iocs') or {}
+                ioc_rows = []
                 for kind, items in iocs.items():
                     if not isinstance(items, list):
                         continue
                     for it in items:
                         val = it.get('value') if isinstance(it, dict) else str(it)
                         if val:
-                            con.execute(
-                                "INSERT INTO iocs (sha256, kind, value) "
-                                "VALUES (?, ?, ?)",
-                                (sha256, kind, val))
+                            ioc_rows.append((sha256, kind, val))
+                con.executemany(
+                    "INSERT INTO iocs (sha256, kind, value) VALUES (?, ?, ?)",
+                    ioc_rows)
                 con.execute("DELETE FROM strings_fts WHERE sha256=?", (sha256,))
-                for s in report.get('interesting_strings', []):
+                str_rows = []
+                for s in report.get('interesting_strings', []) or []:
                     txt = s.get('string', '') if isinstance(s, dict) else ''
                     if txt:
-                        con.execute(
-                            "INSERT INTO strings_fts (sha256, text) "
-                            "VALUES (?, ?)",
-                            (sha256, txt))
-        except Exception:
-            pass
+                        str_rows.append((sha256, txt))
+                con.executemany(
+                    "INSERT INTO strings_fts (sha256, text) VALUES (?, ?)",
+                    str_rows)
+        except Exception as e:
+            _log.warning("could not index report %s: %s", sha256, e)
     def load(self, sha256: str) -> Optional[dict]:
         if not _SHA_RE.match(sha256 or ''):
             return None
@@ -117,7 +135,7 @@ class ReportStore:
         except Exception:
             return None
     def history(self, limit: int = 20) -> List[dict]:
-        with sqlite3.connect(self.db_path) as con:
+        with self._connect() as con:
             con.row_factory = sqlite3.Row
             rows = con.execute(
                 "SELECT sha256, name, verdict, score, family, "
@@ -126,7 +144,7 @@ class ReportStore:
             ).fetchall()
         return [dict(r) for r in rows]
     def search_strings(self, query: str, limit: int = 50) -> List[dict]:
-        with sqlite3.connect(self.db_path) as con:
+        with self._connect() as con:
             con.row_factory = sqlite3.Row
             try:
                 # Quote query to escape FTS5 special chars
@@ -142,24 +160,24 @@ class ReportStore:
                 return []
         return [dict(r) for r in rows]
     def search_ioc(self, value: str, limit: int = 50) -> List[dict]:
-        with sqlite3.connect(self.db_path) as con:
+        with self._connect() as con:
             con.row_factory = sqlite3.Row
             rows = con.execute(
                 "SELECT s.sha256, s.name, s.verdict, s.score, s.family, "
                 "i.kind "
                 "FROM iocs i JOIN samples s ON s.sha256 = i.sha256 "
-                "WHERE i.value LIKE ? LIMIT ?",
-                (f'%{value}%', limit)
+                "WHERE i.value LIKE ? ESCAPE '\\' LIMIT ?",
+                (f'%{_like_escape(value)}%', limit)
             ).fetchall()
         return [dict(r) for r in rows]
     def search_family(self, family: str, limit: int = 100) -> List[dict]:
-        with sqlite3.connect(self.db_path) as con:
+        with self._connect() as con:
             con.row_factory = sqlite3.Row
             rows = con.execute(
                 "SELECT sha256, name, verdict, score, family, analyzed_at "
-                "FROM samples WHERE family LIKE ? "
+                "FROM samples WHERE family LIKE ? ESCAPE '\\' "
                 "ORDER BY analyzed_at DESC LIMIT ?",
-                (f'%{family}%', limit)
+                (f'%{_like_escape(family)}%', limit)
             ).fetchall()
         return [dict(r) for r in rows]
 
