@@ -99,6 +99,38 @@ class DecryptMixin:
                     'method': 'xor_single_byte',
                 })
         return candidates
+    def _raw_blob_candidates(self, known, max_blobs: int = 200) -> List[Dict]:
+        """izzj only lists strings r2 already recognized, so truly encrypted
+        blobs never appear there. Split .data/.rdata on NULs and keep chunks
+        that are not already known."""
+        out: List[Dict] = []
+        seen = {s.get('vaddr') for s in known if isinstance(s, dict)}
+        try:
+            secs = json.loads(self._execute_radare2_command('iSj') or '[]')
+        except Exception:
+            return out
+        for sec in secs if isinstance(secs, list) else []:
+            name = str(sec.get('name', '')).lower()
+            if not any(k in name for k in ('data', 'rdata', 'rodata')):
+                continue
+            vaddr, size = sec.get('vaddr'), sec.get('vsize') or sec.get('size')
+            if not isinstance(vaddr, int) or not isinstance(size, int) or size <= 0:
+                continue
+            blob = self._read_bytes_at(vaddr, min(size, 4 * 1024 * 1024)) or b''
+            pos = 0
+            for chunk in blob.split(b'\x00'):
+                start = pos
+                pos += len(chunk) + 1
+                if not (8 <= len(chunk) <= 200) or (vaddr + start) in seen:
+                    continue
+                printable = sum(1 for b in chunk if 32 <= b < 127)
+                if printable / len(chunk) > 0.7:
+                    continue
+                out.append({'string': chunk.decode('latin-1'),
+                            'vaddr': vaddr + start, 'length': len(chunk)})
+                if len(out) >= max_blobs:
+                    return out
+        return out
     def _find_encrypted_string_candidates(
             self, min_entropy: float = 4.0, min_len: int = 8,
             max_len: int = 200) -> List[Dict]:
@@ -111,6 +143,7 @@ class DecryptMixin:
             return candidates
         if not isinstance(strings, list):
             return candidates
+        strings = list(strings) + self._raw_blob_candidates(strings)
         for s in strings:
             if not isinstance(s, dict):
                 continue
