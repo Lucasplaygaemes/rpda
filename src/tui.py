@@ -1376,16 +1376,22 @@ if _TEXTUAL_OK:
                 ],
             }
             _save_workspaces_file(data)
-        def _switch_to_workspace(self, new_idx: int):
+        def _switch_to_workspace(self, new_idx: int,
+                                 save_current: bool = True,
+                                 force: bool = False):
             if not self._workspaces:
                 return
             n = len(self._workspaces)
             new_idx = max(0, min(n - 1, new_idx))
-            if new_idx == self._active_ws_idx:
+            if new_idx == self._active_ws_idx and not force:
                 return
-            # Save current
-            self._record_time_for_active_workspace()
-            self._save_workspace_state(self._workspaces[self._active_ws_idx])
+            # Save current (skipped when the active workspace was just
+            # closed: its slot now belongs to a different workspace and
+            # saving into it would overwrite that workspace's state).
+            if save_current and 0 <= self._active_ws_idx < n:
+                self._record_time_for_active_workspace()
+                self._save_workspace_state(
+                    self._workspaces[self._active_ws_idx])
             # Switch
             self._active_ws_idx = new_idx
             target = self._workspaces[new_idx]
@@ -1420,18 +1426,47 @@ if _TEXTUAL_OK:
                 on_close,
             )
         def _create_workspace_from_path(self, path: str):
+            """Phase 1 runs the (minutes-long) analysis in a thread so the
+            UI stays responsive; phase 2 touches widgets on the UI thread."""
+            if getattr(self, '_ws_analysis_running', False):
+                self.notify("Another analysis is already running")
+                return
+            self._ws_analysis_running = True
             self.notify(f"Analyzing {Path(path).name}...")
+            cfg = dict(self._analysis_config)
+            mode = self.session.get('mode', 'auto')
+            def _work():
+                analyzer = None
+                try:
+                    from .analyzer import ReverseEngineerAnalyzer
+                    analyzer = ReverseEngineerAnalyzer(
+                        path,
+                        output_dir=cfg['output_dir'],
+                        limits=cfg['limits'],
+                        max_functions=cfg['max_functions'],
+                    )
+                    results = analyzer.run_full_analysis(mode=mode)
+                except Exception as e:
+                    try:
+                        if analyzer is not None:
+                            analyzer.quit()
+                    except Exception:
+                        pass
+                    self.call_from_thread(
+                        self._finish_workspace_creation,
+                        path, mode, None, None, e)
+                    return
+                self.call_from_thread(
+                    self._finish_workspace_creation,
+                    path, mode, analyzer, results, None)
+            self.run_worker(_work, thread=True, exclusive=False,
+                            name=f"analyze-{Path(path).name}")
+        def _finish_workspace_creation(self, path, mode, analyzer,
+                                       results, error):
+            self._ws_analysis_running = False
             try:
-                from .analyzer import ReverseEngineerAnalyzer
-                cfg = self._analysis_config
-                mode = self.session.get('mode', 'auto')
-                analyzer = ReverseEngineerAnalyzer(
-                    path,
-                    output_dir=cfg['output_dir'],
-                    limits=cfg['limits'],
-                    max_functions=cfg['max_functions'],
-                )
-                results = analyzer.run_full_analysis(mode=mode)
+                if error is not None:
+                    raise error
                 if results.get('error'):
                     self.notify(f"Analysis error: {results['error']}")
                     analyzer.quit()
@@ -1534,8 +1569,8 @@ if _TEXTUAL_OK:
                 self.exit()
                 return
             new_idx = min(self._active_ws_idx, len(self._workspaces) - 1)
-            self._active_ws_idx = -1  # force switch to trigger
-            self._switch_to_workspace(new_idx)
+            # The closed workspace is gone: never save into the survivor.
+            self._switch_to_workspace(new_idx, save_current=False, force=True)
             self._persist_workspaces()
             self.notify(f"Closed {ws.binary_name} ({n - 1} left)")
         def action_reload_analyzer(self):
