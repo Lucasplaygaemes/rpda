@@ -100,6 +100,7 @@ class ThreatReport:
     notes: List[str] = field(default_factory=list)
     evidence_support: int = 0
     suspicious_strings: List[Dict] = field(default_factory=list)
+    score_breakdown: Dict = field(default_factory=dict)
 def _normalize_to_dict(obj):
     if obj is None or isinstance(obj, (str, int, float, bool)):
         return obj
