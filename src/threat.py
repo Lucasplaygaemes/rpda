@@ -698,6 +698,18 @@ class ThreatMixin:
                 'called_in': usage['called_in'][:3],
                 'reachable_calls': usage['reachable_calls'][:3],
             })
+        # A lone WriteProcessMemory/VirtualAllocEx is common in debuggers,
+        # JITs and games. Without the alloc+write+execute combination every
+        # injection API is demoted to 'low' (counts little, is not hard
+        # evidence on its own).
+        _names = {str(i['api']).lower() for i in injection}
+        _chain = ({'virtualallocex', 'writeprocessmemory'} <= _names
+                  and bool(_names & {'createremotethread', 'ntcreatethreadex',
+                                     'queueuserapc', 'setthreadcontext'}))
+        if not _chain:
+            for i in injection:
+                if i['confidence'] in ('high', 'medium'):
+                    i['confidence'] = 'low'
         for api in STEALER_CREDENTIAL_APIS:
             usage = self._check_api_referenced_by(api)
             if not usage['imported']:
@@ -1037,12 +1049,15 @@ class ThreatMixin:
             evidence_support=evidence_support,
             suspicious_strings=sorted(
                 suspicious_strings,
-                key=lambda x: x.get('kind') != 'known_malware')[:50],
+                key=lambda x: x.get('kind') != 'known_malware')[:200],
             score_breakdown={k: round(v, 1) for k, v in breakdown.items()},
         )
         if getattr(self, 'enable_playbooks', True):
             try:
                 threat_dict = asdict(report)
+                threat_dict['capability_evidence'] = (
+                    (analysis_results.get('re_context') or {})
+                    .get('capability_evidence') or {})
                 matches = self._match_playbooks(
                     threat_dict,
                     profile=getattr(self, 'profile', None))
