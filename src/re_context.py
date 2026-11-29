@@ -73,6 +73,8 @@ class ReContextMixin:
         if symbol.startswith('?'):
             symbol = symbol[1:].split('@', 1)[0]
         symbol = symbol.rsplit('::', 1)[-1].rsplit('.', 1)[-1]
+        # r2 style `KERNEL32.dll_CreateFileA` leaves a `dll_` prefix
+        symbol = re.sub(r'^(?:dll|exe|sys|drv|ocx)_', '', symbol, flags=re.I)
         symbol = symbol.lstrip('_')
         symbol = re.sub(r'@\d+$', '', symbol)
         return symbol.lower()
