@@ -19,6 +19,21 @@ from .constants import *
 from .dotnet import DotNetParseError, parse_dotnet_assembly
 from .models import *
 from .models import _normalize_to_dict
+import os as _os
+import threading
+
+
+class R2Timeout(Exception):
+    """A radare2 command exceeded its watchdog timeout."""
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(_os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
 class RadareMixin:
     def _check_radare2(self) -> bool:
         try:
@@ -37,7 +52,7 @@ class RadareMixin:
                 import r2pipe
                 self.r2 = r2pipe.open(
                     self.binary_path,
-                    ['-2', '-e', 'bin.cache=true',
+                    ['-2', '-N', '-e', 'bin.cache=true',
                      '-e', 'scr.color=never',
                      '-e', 'scr.null=false'])
                 version = '?'
@@ -94,7 +109,8 @@ class RadareMixin:
         self._layout_cache = {}
         self._decompiler_calls_cache = {}
         self._sections_cache = None
-        self._disasm_cache = {}          # ← NEW
+        self._disasm_cache = {}
+        self._decompile_cache = {}
     def _ensure_aaaa(self):
         if getattr(self, '_aaaa_done', False):
             return
@@ -103,17 +119,104 @@ class RadareMixin:
             self._aaaa_done = True
         except Exception:
             pass
-    def _execute_radare2_command(self, command: str, timeout: int = 30) -> str:
+    # Commands that legitimately run for minutes on big binaries.
+    _R2_HEAVY_PREFIXES = ('aa', 'agC', 'af ', 'afr', 'aflm', 'aF', 'izz')
+    _R2_DECOMPILE_PREFIXES = ('pdg', 'pdd', 'pdc')
+
+    def _r2_timeout_for(self, command: str, timeout) -> float:
+        """Resolve the watchdog timeout for a command.
+
+        An explicit `timeout` argument wins. Otherwise tiers apply:
+        analysis (aaaa, agCj...) -> RPDA_R2_LONG_TIMEOUT (default 3600s),
+        decompilation (pdg*)     -> RPDA_R2_DECOMPILE_TIMEOUT (default 120s),
+        everything else          -> RPDA_R2_TIMEOUT (default 60s).
+        """
+        if timeout:
+            return float(timeout)
+        cmd = (command or '').lstrip()
+        if cmd.startswith(self._R2_DECOMPILE_PREFIXES):
+            return _env_float('RPDA_R2_DECOMPILE_TIMEOUT', 120)
+        if cmd.startswith(self._R2_HEAVY_PREFIXES):
+            return _env_float('RPDA_R2_LONG_TIMEOUT', 3600)
+        return _env_float('RPDA_R2_TIMEOUT', 60)
+
+    def _r2_cmd_with_timeout(self, command: str, timeout: float) -> str:
+        """Run r2.cmd with a watchdog that kills a hung r2 process.
+
+        r2pipe's cmd() blocks forever when r2 hangs (typically pdg on a
+        pathological function). A timer kills the subprocess, which unblocks
+        the read; the caller then reconnects.
+        """
+        r2 = self.r2
+        fired = threading.Event()
+
+        def _kill():
+            fired.set()
+            proc = getattr(r2, 'process', None)
+            try:
+                if proc is not None:
+                    proc.kill()
+            except Exception:
+                pass
+
+        timer = threading.Timer(timeout, _kill)
+        timer.daemon = True
+        timer.start()
+        try:
+            out = r2.cmd(command)
+        except Exception:
+            if fired.is_set():
+                raise R2Timeout(f"{command!r} exceeded {timeout:.0f}s")
+            raise
+        finally:
+            timer.cancel()
+        if fired.is_set():
+            raise R2Timeout(f"{command!r} exceeded {timeout:.0f}s")
+        return out
+
+    def _execute_radare2_command(self, command: str,
+                                 timeout: Optional[float] = None) -> str:
+        # `izzj` is requested by 5+ stages and is the slowest listing on big
+        # binaries; the string table never changes, so serve it from cache.
+        if command == 'izzj':
+            cached = self.__dict__.get('_izzj_cache')
+            if cached is not None:
+                return cached
+        elif command == 'is':
+            cached = self.__dict__.get('_is_cache')
+            if cached is not None:
+                return cached
+        out = self._execute_radare2_command_uncached(command, timeout)
+        if out:
+            if command == 'izzj':
+                self._izzj_cache = out
+            elif command == 'is':
+                self._is_cache = out
+        return out
+
+    def _execute_radare2_command_uncached(self, command: str,
+                                          timeout: Optional[float] = None) -> str:
+        limit = self._r2_timeout_for(command, timeout)
         try:
             if self.r2 is None:
                 self._connect_to_radare2()
-            return self.r2.cmd(command)
+            return self._r2_cmd_with_timeout(command, limit)
+        except R2Timeout as e:
+            # Do NOT retry: the same command would hang again.
+            self._r2_timeouts = getattr(self, '_r2_timeouts', 0) + 1
+            logger.warning(f"r2 timeout ({e}); restarting r2 "
+                           f"(timeouts so far: {self._r2_timeouts})")
+            try:
+                self._reconnect_r2()
+            except Exception as e2:
+                logger.error(f"Reconnect after timeout failed: {e2}")
+            return ""
         except Exception as e:
             logger.warning(f"r2 command '{command}' failed: {e}; attempting reconnect")
             try:
                 self._reconnect_r2()
                 if self.r2 is not None:
-                    return self.r2.cmd(command)
+                    return self._r2_cmd_with_timeout(command, limit)
             except Exception as e2:
                 logger.error(f"Reconnect failed after '{command}': {e2}")
             return ""
@@ -366,10 +469,10 @@ class RadareMixin:
         self._layout_cache[addr] = layout
         return layout
     def _get_decompiled_ast(self, addr: str) -> Optional[Dict]:
+        self._last_ast_decompiler = None
         try:
-            self._execute_radare2_command(f's {addr}')
             for cmd in ('pdgj', 'pddj', 'pdcj'):
-                raw = self._execute_radare2_command(cmd, timeout=45)
+                raw = self._execute_radare2_command(f'{cmd} @ {addr}')
                 if not raw or not raw.strip():
                     continue
                 lowered = raw.strip().lower()
@@ -382,28 +485,47 @@ class RadareMixin:
                 if isinstance(data, dict) and any(
                     k in data for k in ('code', 'ops', 'nodes', 'instructions', 'functions')
                 ):
+                    self._last_ast_decompiler = cmd[:-1]
                     return data
                 if isinstance(data, list) and data:
+                    self._last_ast_decompiler = cmd[:-1]
                     return {'ops': data}
         except Exception:
             pass
         return None
     def _get_decompiled_code(self, addr: str) -> Tuple[str, str]:
+        cache = self.__dict__.setdefault('_decompile_cache', {})
+        key = self._normalize_addr(addr) or str(addr)
+        if key in cache:
+            return cache[key]
         try:
-            self._execute_radare2_command(f's {addr}')
             for decompiler in self._decompiler_chain:
-                code = self._execute_radare2_command(decompiler, timeout=45)
+                code = self._execute_radare2_command(f'{decompiler} @ {addr}')
                 if code and len(code.strip()) > 5:
                     lowered = code.lower()
                     if 'command not found' in lowered or 'unknown command' in lowered:
                         continue
+                    cache[key] = (code, decompiler)
                     return code, decompiler
-            return "", "none"
+            cache[key] = ("", "none")
+            return cache[key]
         except Exception as e:
             logger.error(f"Error decompiling {addr}: {e}")
             return "", "error"
     def _get_decompiled_code_and_ast(self, addr: str):
+        """Decompile ONCE. pdgj already carries the C text in its 'code'
+        field, so a second pdg pass is only needed when the AST came from a
+        different decompiler than the preferred one."""
+        key = self._normalize_addr(addr) or str(addr)
+        cache = self.__dict__.setdefault('_decompile_cache', {})
         ast = self._get_decompiled_ast(addr)
+        used = getattr(self, '_last_ast_decompiler', None)
+        chain = self._decompiler_chain or []
+        if (isinstance(ast, dict) and isinstance(ast.get('code'), str)
+                and len(ast['code'].strip()) > 5
+                and used and chain and used == chain[0]):
+            cache[key] = (ast['code'], used)
+            return ast['code'], ast, used
         code, decompiler_used = self._get_decompiled_code(addr)
         return code, ast, decompiler_used
     def _normalize_aflj_function(self, f: Dict) -> Dict:
@@ -422,7 +544,9 @@ class RadareMixin:
             return self._functions_cache
         if getattr(self, 'profile', {}).get('language') == 'dotnet':
             try:
-                managed = parse_dotnet_assembly(self.binary_path)
+                managed = parse_dotnet_assembly(
+                    self.binary_path,
+                    max_methods=getattr(self, 'dotnet_max_methods', 10000))
             except DotNetParseError as e:
                 self._managed_analysis = {'error': str(e)}
                 logger.warning(
@@ -555,8 +679,12 @@ class RadareMixin:
             if d == 'pdf':
                 continue
             try:
-                self._execute_radare2_command(f's {addr}')
-                code = self._execute_radare2_command(d, timeout=45)
+                cached = self.__dict__.get('_decompile_cache', {}).get(
+                    self._normalize_addr(addr) or str(addr))
+                if cached and cached[1] == d and cached[0]:
+                    code = cached[0]   # reuse the primary pass
+                else:
+                    code = self._execute_radare2_command(f'{d} @ {addr}')
                 if not code or len(code.strip()) < 5:
                     continue
                 if 'command not found' in code.lower():
@@ -643,7 +771,7 @@ class RadareMixin:
         n_from_callrefs = 0
         n_from_pdf = 0
         try:
-            raw = self._execute_radare2_command('agCj', timeout=60)
+            raw = self._execute_radare2_command('agCj')
             if (raw and raw.strip()
                     and not raw.strip().startswith('ERROR')
                     and 'Invalid' not in raw[:80]):
@@ -909,10 +1037,18 @@ class RadareMixin:
         target = self._normalize_addr(addr)
         if not target:
             return None
-        for f in self._functions_cache:
-            if self._normalize_addr(f.get('addr')) == target:
-                return f.get('name')
-        return None
+        idx = self.__dict__.get('_fn_name_index')
+        if idx is None or idx[0] is not self._functions_cache \
+                or idx[1] != len(self._functions_cache):
+            table = {}
+            for f in self._functions_cache:
+                if isinstance(f, dict):
+                    key = self._normalize_addr(f.get('addr'))
+                    if key and key not in table:
+                        table[key] = f.get('name')
+            idx = (self._functions_cache, len(self._functions_cache), table)
+            self._fn_name_index = idx
+        return idx[2].get(target)
     def _shortest_path(self, src, dst, max_depth: int = 12) -> List[str]:
         """BFS shortest path in the call graph. Returns [] if unreachable."""
         if not self._call_graph:
@@ -1372,7 +1508,9 @@ class RadareMixin:
             return {
                 'name': os.path.basename(self.binary_path),
                 'path': self.binary_path,
-                'size': self._execute_radare2_command('is'),
+                # Was `is` (full symbol dump: megabytes on 18k-function binaries).
+                'size': (os.path.getsize(self.binary_path)
+                         if os.path.exists(self.binary_path) else 0),
                 'architecture': self._execute_radare2_command('iI'),
                 'info': self._execute_radare2_command('i'),
             }
