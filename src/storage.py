@@ -131,9 +131,13 @@ class ReportStore:
         if not rpath.exists():
             return None
         try:
-            return json.loads(rpath.read_text(encoding='utf-8'))
-        except Exception:
+            data = json.loads(rpath.read_text(encoding='utf-8'))
+        except Exception as e:
+            _log.warning("corrupt report %s: %s", rpath, e)
             return None
+        if isinstance(data, dict):
+            data.setdefault('schema_version', 1)   # pre-versioning reports
+        return data
     def history(self, limit: int = 20) -> List[dict]:
         with self._connect() as con:
             con.row_factory = sqlite3.Row
