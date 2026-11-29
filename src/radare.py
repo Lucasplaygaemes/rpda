@@ -309,13 +309,13 @@ class RadareMixin:
             if not has_inno and 'inno setup' in tl:
                 has_inno = True
             if not has_nsis and re.search(
-                    r'\bnullsoft\b|\bnsis\b|nsis error', tl):
+                    r'\bnullsoft install system\b|\bnullsoft\b.*\bnsis\b|nsis error', tl):
                 has_nsis = True
             if not has_go and ('go build id' in tl
                                or 'runtime.gopanic' in tl
                                or 'runtime.main' in tl):
                 has_go = True
-            if not has_rust and ('rustc' in tl
+            if not has_rust and (re.search(r'rustc[ /-]\d|/rustc/[0-9a-f]{8}', tl)
                                  or 'core::panicking' in tl
                                  or 'std::rt::lang_start' in tl):
                 has_rust = True
