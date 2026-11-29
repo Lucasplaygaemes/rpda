@@ -26,6 +26,9 @@ from .decrypt import DecryptMixin
 from .reporting import ReportMixin
 from .re_context import ReContextMixin
 from .storage import ReportStore
+RESULT_SCHEMA_VERSION = 2
+
+
 class ReverseEngineerAnalyzer(
         RadareMixin, RulesMixin, VulnerabilityMixin,
         ThreatMixin, DecryptMixin, ReportMixin, ReContextMixin):
@@ -325,8 +328,14 @@ class ReverseEngineerAnalyzer(
             analysis_results.get('functions', []))
         return analysis_results
     def __del__(self):
+        # Only release the r2 process; never run analysis/IO from a
+        # finalizer (interpreter shutdown makes that unreliable). Prefer
+        # the context manager or an explicit quit().
         try:
-            self.quit()
+            r2 = getattr(self, 'r2', None)
+            proc = getattr(r2, 'process', None)
+            if proc is not None and proc.poll() is None:
+                proc.kill()
         except Exception:
             pass
     def __enter__(self):
@@ -865,6 +874,9 @@ class ReverseEngineerAnalyzer(
             except Exception:
                 pass
             analysis_results = {
+                # Bump when the JSON shape changes; readers (--show,
+                # --compare, DB) must tolerate older/missing versions.
+                'schema_version': RESULT_SCHEMA_VERSION,
                 'binary_info': binary_info,
                 'profile': self.profile,
                 're_context': re_context,          # ← NOVO
