@@ -221,6 +221,12 @@ class SignatureDB:
         seen: set = set()
         for artifact, entries in self._artifact_index.items():
             if artifact in text_l:
+                # Short artifacts (<10 chars) must not match inside a larger
+                # word ("lockbit" in "unlockbitmap").
+                if len(artifact) < 10 and not re.search(
+                        r'(?<![a-z0-9])' + re.escape(artifact) + r'(?![a-z0-9])',
+                        text_l):
+                    continue
                 for e in entries:
                     key = (e['family'], artifact)
                     if key in seen:
