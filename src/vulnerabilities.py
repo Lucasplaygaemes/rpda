@@ -250,7 +250,9 @@ class VulnerabilityMixin:
             vaddr = s.get('vaddr')
             if isinstance(vaddr, int) and max_vaddr and vaddr >= max_vaddr:
                 continue
-            if isinstance(vaddr, int) and _in_exec(vaddr):
+            # Delphi/packers/shellcode keep real strings in executable
+            # sections: only drop short ones (likely opcode noise).
+            if isinstance(vaddr, int) and _in_exec(vaddr) and len(text) < 8:
                 continue
             if not self._is_plausible_string(text):
                 continue
@@ -548,15 +550,75 @@ class VulnerabilityMixin:
     def _has_format_specifiers_in_binary(self) -> bool:
         self._init_strings_cache()
         return bool(self._strings_with_n)
+    @staticmethod
+    def _split_brace_segments(line: str):
+        """Split a code line into ('text', s) / ('open',) / ('close',)
+        events in source order, ignoring braces inside string/char literals."""
+        events, buf, quote, i = [], [], None, 0
+        while i < len(line):
+            ch = line[i]
+            if quote:
+                buf.append(ch)
+                if ch == '\\' and i + 1 < len(line):
+                    buf.append(line[i + 1])
+                    i += 1
+                elif ch == quote:
+                    quote = None
+            elif ch in ('"', "'"):
+                quote = ch
+                buf.append(ch)
+            elif ch in '{}':
+                if buf:
+                    events.append(('text', ''.join(buf)))
+                    buf = []
+                events.append(('open',) if ch == '{' else ('close',))
+            else:
+                buf.append(ch)
+            i += 1
+        if buf:
+            events.append(('text', ''.join(buf)))
+        return events
+
+    @staticmethod
+    def _free_path_reaches(blocks, free_blk, cur_blk) -> bool:
+        """Can control flow from a free() in `free_blk` to code in `cur_blk`?
+
+        The old linear scan treated `if (a) { free(p); } else { use(p); }`
+        and `if (x) { free(p); return; } use(p);` as use-after-free."""
+        def chain(b):
+            out = []
+            while b is not None:
+                out.append(b)
+                b = blocks[b]['parent']
+            return out
+        cur_chain = chain(cur_blk)
+        if free_blk in cur_chain:
+            return True                       # still inside (or nested in) it
+        if blocks[free_blk]['jump']:
+            return False                      # block ends in return/goto/break
+        free_anc = set(chain(free_blk))
+        for b in cur_chain:                   # use sits in the `else` arm
+            if blocks[b]['sibling_of'] in free_anc:
+                return False
+        return True
+
     def _detect_memory_safety(self, function_name, code_lines, layout=None):
         if layout is None:
             layout = {}
         vulns = []
-        freed = {}
+        freed = {}          # var -> line number of the free
+        freed_blk = {}      # var -> block id of the free
         reassigned = set()
         free_funcs = ('free', 'cfree', 'kfree', 'g_free', 'operator delete')
-        for i, line in enumerate(code_lines):
-            for cname, args in self._extract_calls_from_line(line):
+        blocks = {0: {'parent': None, 'sibling_of': None, 'jump': False}}
+        stack = [0]
+        last_jump = {0: False}
+        pending_else = None
+        next_id = 1
+        jump_rx = re.compile(r'\b(return|goto|break|continue)\b')
+
+        def analyze(seg, i, line, blk):
+            for cname, args in self._extract_calls_from_line(seg):
                 if cname.lower() not in free_funcs:
                     continue
                 for arg in args:
@@ -564,7 +626,9 @@ class VulnerabilityMixin:
                     if not m:
                         continue
                     var = m.group(1)
-                    if var in freed and var not in reassigned:
+                    if (var in freed and var not in reassigned
+                            and self._free_path_reaches(
+                                blocks, freed_blk[var], blk)):
                         v = Vulnerability(
                             type=VulnerabilityType.DOUBLE_FREE,
                             function_name=function_name,
@@ -579,24 +643,28 @@ class VulnerabilityMixin:
                         vulns.append(v)
                     else:
                         freed[var] = i + 1
+                        freed_blk[var] = blk
                         reassigned.discard(var)
             for var in list(freed.keys()):
                 if re.match(r'^\s*(?:[A-Za-z_]\w*[\s\*]+)?' + re.escape(var) +
-                            r'\s*(?:=|\+=|-=|\*=|/=)\s*[^=]', line):
+                            r'\s*(?:=|\+=|-=|\*=|/=)\s*[^=]', seg):
                     reassigned.add(var)
-            for var, freed_line in freed.items():
+            for var, freed_line in list(freed.items()):
                 if var in reassigned or freed_line == i + 1:
                     continue
                 is_refree = False
-                for cname, args in self._extract_calls_from_line(line):
+                for cname, args in self._extract_calls_from_line(seg):
                     if cname.lower() in free_funcs:
                         if any(re.search(r'\b' + re.escape(var) + r'\b', a) for a in args):
                             is_refree = True
                             break
                 if is_refree:
                     continue
-                if re.search(r'\b' + re.escape(var) + r'\b', line):
+                if re.search(r'\b' + re.escape(var) + r'\b', seg):
                     if line.strip().startswith(('//', '/*', '*')):
+                        continue
+                    if not self._free_path_reaches(
+                            blocks, freed_blk[var], blk):
                         continue
                     v = Vulnerability(
                         type=VulnerabilityType.USE_AFTER_FREE,
@@ -611,6 +679,30 @@ class VulnerabilityMixin:
                     v.severity = self._compute_severity(v.type, v.confidence, None)
                     vulns.append(v)
                     reassigned.add(var)
+
+        for i, line in enumerate(code_lines):
+            for ev in self._split_brace_segments(line):
+                if ev[0] == 'open':
+                    blocks[next_id] = {'parent': stack[-1],
+                                       'sibling_of': pending_else,
+                                       'jump': False}
+                    last_jump[next_id] = False
+                    stack.append(next_id)
+                    next_id += 1
+                    pending_else = None
+                elif ev[0] == 'close':
+                    if len(stack) > 1:
+                        closed = stack.pop()
+                        blocks[closed]['jump'] = last_jump.get(closed, False)
+                        pending_else = closed
+                else:
+                    seg = ev[1]
+                    if seg.strip():
+                        if pending_else is not None and not re.match(
+                                r'^\s*else\b', seg):
+                            pending_else = None   # `}` not followed by else
+                        last_jump[stack[-1]] = bool(jump_rx.search(seg))
+                    analyze(seg, i, line, stack[-1])
         return vulns
     def _extract_function_signature(self, code_lines):
         for line in code_lines[:20]:
