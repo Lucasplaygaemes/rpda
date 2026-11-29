@@ -127,4 +127,7 @@ def compute_interest_scores(analysis_results: Dict, analyzer) -> List[Dict]:
             })
 
     scores.sort(key=lambda x: -x['score'])
-    return scores[:_MAX_RANKED]
+    limit = getattr(analyzer, 'max_ranked', _MAX_RANKED)
+    if not isinstance(limit, int) or limit < 1:
+        limit = _MAX_RANKED
+    return scores[:limit]
