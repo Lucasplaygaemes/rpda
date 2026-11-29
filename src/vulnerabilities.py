@@ -75,6 +75,9 @@ class VulnerabilityMixin:
         lang = self.profile.get('language', 'c') if getattr(self, 'profile', None) else 'c'
         
         if lang == 'dotnet':
+            # CIL disassembly writes `System.IO.File::ReadAllText` and
+            # `callvirt ...::Start`; the patterns below expect `file.read`.
+            line_l = line_l.replace('::', '.').replace('/', '.')
             is_serial = 'serialport' in line_l or 'serial port' in line_l
             if is_serial and c in (
                     'open', 'close', 'read', 'write', 'readline', 'writeline',
@@ -251,15 +254,17 @@ class VulnerabilityMixin:
                 continue
             if not self._is_plausible_string(text):
                 continue
-            if '%' in text and len(text) < 8:
-                continue
-            if '%' in text and any(ord(c) > 127 for c in text):
-                continue
-            if re.search(r'(Version|Culture|PublicKeyToken|Assembly)', text):
-                continue
-            if re.search(r'(please|usage:|example|parameter|command.?line|specify)',
-                         text, re.IGNORECASE):
-                continue
+            # Noise filters apply only to *behavioral* matches. They used to
+            # run first and silently discarded known-malware artifacts whose
+            # text happened to contain e.g. "example" or "Assembly".
+            noisy = (
+                ('%' in text and len(text) < 8)
+                or ('%' in text and any(ord(c) > 127 for c in text))
+                or bool(re.search(r'(Version|Culture|PublicKeyToken|Assembly)', text))
+                or bool(re.search(
+                    r'(please|usage:|example|parameter|command.?line|specify)',
+                    text, re.IGNORECASE))
+            )
             vaddr_h = hex(vaddr) if isinstance(vaddr, int) else vaddr
             managed_refs = managed_string_refs.get(text, [])
             fam_hits = sig_db.match_artifacts(text) if sig_db else []
@@ -301,6 +306,8 @@ class VulnerabilityMixin:
                         finding['path_to_entry'] = path_info
                     findings.append(finding)
                 continue
+            if noisy:
+                continue
             for kind, spec in behavioral.items():
                 matched = False
                 for rx in spec.get('regex', []):
@@ -337,8 +344,10 @@ class VulnerabilityMixin:
                     finding['path_to_entry'] = path_info
                 findings.append(finding)
                 break
-        # Cap to prevent JSON/report inflation on large binaries
+        # Cap to prevent JSON/report inflation on large binaries; known
+        # malware artifacts are kept ahead of generic behavioral strings.
         if len(findings) > 200:
+            findings.sort(key=lambda f: f.get('kind') != 'known_malware')
             logger.info(
                 f"interesting_strings capped at 200 (had {len(findings)})")
             findings = findings[:200]
