@@ -171,9 +171,9 @@ def _signal_iocs(threat, reasons, is_installer, lang) -> Dict:
     if is_installer:
         notes.append("Cap: +5 (installer payload leaks strings)")
     elif lang == 'dotnet':
-        notes.append("Cap: +15 (.NET framework)")
+        notes.append("Cap: +8 (.NET framework)")
     else:
-        notes.append("Cap: +25 (native)")
+        notes.append("Cap: +10 (native)")
     if any(r.startswith('IOCs') for r in reasons):
         notes.append("Contributed to score")
     else:
