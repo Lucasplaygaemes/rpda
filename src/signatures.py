@@ -207,6 +207,16 @@ class SignatureDB:
         if not text or not self._artifact_index:
             return []
         text_l = text.lower()
+        # Fast reject: one regex pass instead of N substring scans. Most
+        # strings match nothing, so the full loop below rarely runs.
+        rx = getattr(self, '_artifact_prefilter', None)
+        if rx is None or getattr(self, '_artifact_prefilter_n', -1) != len(self._artifact_index):
+            keys = sorted(self._artifact_index, key=len, reverse=True)
+            rx = re.compile('|'.join(re.escape(k) for k in keys)) if keys else False
+            self._artifact_prefilter = rx
+            self._artifact_prefilter_n = len(self._artifact_index)
+        if rx is not False and not rx.search(text_l):
+            return []
         hits: List[Dict] = []
         seen: set = set()
         for artifact, entries in self._artifact_index.items():
