@@ -1730,6 +1730,7 @@ if _TEXTUAL_OK:
                 chain = self.session['chain'] or {}
                 mode = self.session.get('mode') or 'auto'
                 entry_chain = self.session.get('entry_chain') or []
+                tree.root.add_leaf("RESUME", data={'type': 'resume'})
                 if mode in ('explore', 'analytic') and entry_chain:
                     flow_node = tree.root.add("EXECUTION FLOW", expand=True)
                     for i, hop in enumerate(entry_chain):
@@ -1891,7 +1892,7 @@ if _TEXTUAL_OK:
             if not isinstance(data, dict):
                 return
             node_type = data.get('type')
-            if node_type not in ('ranking', 'chain_step'):
+            if node_type not in ('ranking', 'chain_step', 'resume'):
                 return
             self._push_history(data)
             self.selected = data
@@ -1899,6 +1900,8 @@ if _TEXTUAL_OK:
                 self._show_ranking(data)
             elif node_type == 'chain_step':
                 self._show_chain_step(data)
+            elif node_type == 'resume':
+                self._show_resume(data)
         def on_tree_node_highlighted(self, event: Tree.NodeHighlighted):
             if getattr(self, '_building_tree', False):
                 return
@@ -1906,13 +1909,15 @@ if _TEXTUAL_OK:
             if not isinstance(data, dict):
                 return
             node_type = data.get('type')
-            if node_type not in ('ranking', 'chain_step'):
+            if node_type not in ('ranking', 'chain_step', 'resume'):
                 return
             self.selected = data
             if node_type == 'ranking':
                 self._show_ranking(data)
             elif node_type == 'chain_step':
                 self._show_chain_step(data)
+            elif node_type == 'resume':
+                self._show_resume(data)
         # ----------------------------------------------------------
         # Rendering
         # ----------------------------------------------------------
@@ -2016,6 +2021,10 @@ if _TEXTUAL_OK:
             if self._panes_visible.get('hex'):
                 self._render_hex_sidebar(None)
         def _update_detail_default(self):
+            md = self._default_detail_md()
+            md.append("\n*Select an item from the tree.*")
+            self.query_one("#detail-md", Markdown).update("\n".join(md))
+        def _default_detail_md(self) -> List[str]:
             md = [f"### {self.session['binary_name']}"]
             md.append(f"**Path**: `{self.session['binary_path']}`")
             md.append(f"**SHA256**: `{self.session['sha256']}`")
@@ -2075,8 +2084,44 @@ if _TEXTUAL_OK:
                 md.append("\n**Top signals**:")
                 for r in self.session['reasons'][:5]:
                     md.append(f"- {r}")
-            md.append("\n*Select an item from the tree.*")
+            return md
+        # ----------------------------------------------------------
+        # RESUME — everything the TUI shows + everything the log prints
+        # ----------------------------------------------------------
+        def _resume_report_text(self) -> str:
+            """The full text report printed in the terminal log. Cached."""
+            cached = getattr(self, '_resume_text_cache', None)
+            if cached is not None and cached[0] == id(self.raw):
+                return cached[1]
+            try:
+                if self.analyzer is not None:
+                    text = self.analyzer.generate_detailed_report(self.raw)
+                else:
+                    # Opened from the DB (--show --tui): no live analyzer.
+                    # The report only needs `mitigations` and two helpers.
+                    from .reporting import ReportMixin
+                    shim = object.__new__(
+                        type('_ReportShim', (ReportMixin,), {}))
+                    shim.mitigations = self.raw.get('mitigations') or {}
+                    text = shim.generate_detailed_report(self.raw)
+            except Exception as e:
+                text = f"(full report unavailable: {type(e).__name__}: {e})"
+            self._resume_text_cache = (id(self.raw), text)
+            return text
+        def _show_resume(self, data: Optional[Dict] = None):
+            md = self._default_detail_md()
+            md.append("\n---\n")
+            md.append("## Full report (same text printed in the rpda log)")
+            md.append("")
+            report = self._resume_report_text().replace('```', "'''")
+            md.append("```text")
+            md.append(report)
+            md.append("```")
             self.query_one("#detail-md", Markdown).update("\n".join(md))
+            if self._panes_visible.get('asm'):
+                self._render_disasm_for(None)
+            if self._panes_visible.get('hex'):
+                self._render_hex_sidebar(None)
         # ----------------------------------------------------------
         # P5 + P7 — _update_ioc_pane (MITRE at the top + refresh)
         # ----------------------------------------------------------
@@ -2283,6 +2328,8 @@ if _TEXTUAL_OK:
                 self._show_ranking(item)
             elif item.get('type') == 'chain_step':
                 self._show_chain_step(item)
+            elif item.get('type') == 'resume':
+                self._show_resume(item)
             addr = item.get('address')
             if self._panes_visible.get('asm'):
                 self._render_disasm_for(addr)
