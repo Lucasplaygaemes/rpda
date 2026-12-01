@@ -181,6 +181,24 @@ def main():
                         help="Search saved IOCs and exit")
     parser.add_argument("--search-family", metavar="FAMILY",
                         help="Search saved samples by family and exit")
+    dg = parser.add_argument_group("dynamic verification (Valgrind)")
+    dg.add_argument("--dynamic-verify", action="store_true",
+                    help="run the binary under Valgrind (sandboxed) and attach evidence to findings")
+    dg.add_argument("--dynamic-sandbox", default="auto",
+                    choices=["auto", "bwrap", "firejail", "docker", "none"])
+    dg.add_argument("--dynamic-unsafe", action="store_true",
+                    help="allow running with NO sandbox (never for suspicious samples)")
+    dg.add_argument("--dynamic-allow-malware", action="store_true",
+                    help="allow executing suspicious samples (sandbox required)")
+    dg.add_argument("--dynamic-yes", action="store_true", help="skip confirmation prompt")
+    dg.add_argument("--dynamic-timeout", type=int, default=60)
+    dg.add_argument("--dynamic-input", action="append", default=[], metavar="FILE",
+                    help="seed input file (repeatable); use @@ in --dynamic-args as its path")
+    dg.add_argument("--dynamic-args", default="", help="extra argv (shlex-split, @@ = input file)")
+    dg.add_argument("--dynamic-no-mutations", action="store_true")
+    dg.add_argument("--dynamic-max-scenarios", type=int, default=8)
+    dg.add_argument("--dynamic-image", default="rpda-valgrind", help="docker image with valgrind")
+    dg.add_argument("--dynamic-base", default=None, help="override load base (hex)")
     parser.add_argument("--run-tag", "-x", default=None,
                         help="Tag for this run (e.g. 'baseline', 'exp'). "
                              "Output files: analysis-<tag>[-N].{json,txt}")
@@ -388,6 +406,24 @@ def main():
                                 else 'explore')
                 results = analyzer.reanalyze_for_mode(results, mode=resolved)
                 effective_mode = resolved
+            if args.dynamic_verify:
+                import shlex
+                from .dynamic import DynamicConfig
+                dcfg = DynamicConfig(
+                    sandbox=args.dynamic_sandbox, allow_unsafe=args.dynamic_unsafe,
+                    allow_malware=args.dynamic_allow_malware, assume_yes=args.dynamic_yes,
+                    timeout=args.dynamic_timeout, inputs=args.dynamic_input,
+                    args=shlex.split(args.dynamic_args),
+                    mutations=not args.dynamic_no_mutations,
+                    max_scenarios=args.dynamic_max_scenarios,
+                    docker_image=args.dynamic_image,
+                    base_override=int(args.dynamic_base, 16) if args.dynamic_base else None)
+                def _ask(msg):
+                    try:
+                        return input(msg + " [y/N] ").strip().lower() in ("y", "yes", "s", "sim")
+                    except EOFError:
+                        return False
+                analyzer.run_dynamic_verification(results, dcfg, confirm=_ask)
             print("\n" + "=" * 80)
             print(analyzer.generate_detailed_report(results))
             # NEW: launch TUI early (before file saves clutter the screen)

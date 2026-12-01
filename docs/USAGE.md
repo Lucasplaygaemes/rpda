@@ -137,7 +137,27 @@ python rpda.py --search <query> | --search-ioc <value> | --search-family <name>
 | `--llm-audit`         | flag | off                        | Second pass to find _other_ vulnerabilities        |
 | `--llm-audit-only`    | flag | off                        | Only audit (skip verification)                     |
 
-### 2.15 Environment variables
+### 2.15 Dynamic verification (Valgrind, ELF only)
+
+| Flag                        | Type  | Default       | Description |
+| --------------------------- | ----- | ------------- | ----------- |
+| `--dynamic-verify`          | flag  | off           | Run the binary under Valgrind and attach evidence to findings |
+| `--dynamic-sandbox`         | str   | `auto`        | `auto`, `bwrap`, `firejail`, `docker`, `none` (auto picks the first installed) |
+| `--dynamic-unsafe`          | flag  | off           | Allow running with NO sandbox (refused for suspicious samples regardless) |
+| `--dynamic-allow-malware`   | flag  | off           | Allow executing samples with a SUSPICIOUS or worse verdict (sandbox required) |
+| `--dynamic-yes`             | flag  | off           | Skip the `[y/N]` confirmation |
+| `--dynamic-timeout`         | int   | `60`          | Seconds per Valgrind run (process group is killed on expiry) |
+| `--dynamic-input`           | file  | _(none)_      | Seed input file; repeatable. Use `@@` in `--dynamic-args` as its path |
+| `--dynamic-args`            | str   | _(empty)_     | Extra argv (shlex-split) |
+| `--dynamic-no-mutations`    | flag  | off           | Disable the built-in input mutations |
+| `--dynamic-max-scenarios`   | int   | `8`           | Cap on scenarios run |
+| `--dynamic-image`           | str   | `rpda-valgrind` | Docker image containing valgrind |
+| `--dynamic-base`            | hex   | _(auto)_      | Force the load base used to map runtime addresses |
+
+Example: `python rpda.py ./t --dynamic-verify --dynamic-args "u"`.
+Details, states and limits: [DYNAMIC_ANALYSIS.md](DYNAMIC_ANALYSIS.md).
+
+### 2.16 Environment variables
 
 | Variable             | Default                    | Equivalent flag    |
 | -------------------- | -------------------------- | ------------------ |
@@ -258,6 +278,8 @@ Inside:
 - `O` open in external editor, `I` import edits back
 - `S`/`X`/`R`/`E` export to txt/c/r2/ghidra
 - `H`/`J` history back/forward, `q` quit
+- **RESUME** leaf (above the entry chain): everything the TUI shows plus the
+  sections that otherwise only appear in the printed log, for re-reading
 
 ### 4.3 Editor round-trip
 
@@ -354,7 +376,25 @@ python rpda.py \
   /tmp/sample.exe -o ./out
 ```
 
-### 4.12 Ghidra export (bookmarks)
+### 4.12 Dynamic verification
+
+```bash
+sudo apt install valgrind bubblewrap
+python rpda.py ./target --dynamic-verify --dynamic-input seed.bin --dynamic-args "@@"
+```
+
+Read the `DYNAMIC VERIFICATION` section and the `Dynamic:` line under each
+finding. `CONFIRMED` means a Valgrind error of a compatible kind occurred inside
+that function. `NOT_REACHED` / `REACHED_CLEAN` are coverage facts for the inputs
+you used, not proof of safety.
+
+### 4.13 Regression corpus
+
+```bash
+python tools/corpus.py --help     # see corpus/README.md
+```
+
+### 4.14 Ghidra export (bookmarks)
 
 ```bash
 python rpda.py --ghidra /tmp/sample.exe -o ./out

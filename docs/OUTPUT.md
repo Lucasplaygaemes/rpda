@@ -63,6 +63,13 @@ Same artifacts as above, plus:
 | `batch_summary.md`   | Markdown table                                    |
 | `<sample>/`          | Per-sample directory (same as single-file mode)   |
 
+### 1.8b With `--dynamic-verify`
+
+No extra files. Results are in the printed report (`DYNAMIC VERIFICATION`
+section + a `Dynamic:` line per finding) and in the result dict under
+`dynamic`, and per finding as `dynamic_status`, `dynamic_evidence`, `triage`.
+Temporary Valgrind artifacts are deleted after the run.
+
 ### 1.9 From TUI (annotations exports)
 
 Press `S`/`X`/`R`/`E` inside the TUI to save:
@@ -194,6 +201,7 @@ Sections in order:
 9. **SUPPRESSED FINDINGS** — what was filtered and why
 10. **START HERE** — top functions by interest
 11. **THREAT CLASSIFICATION** — full report
+11b. **DYNAMIC VERIFICATION** — only with `--dynamic-verify`
 12. **FUNCTIONS WITH VULNERABILITIES** — non-suppressed findings
 13. **INTERESTING STRINGS** — with path and refs, deduped
 
@@ -344,6 +352,32 @@ Key top-level fields:
   "timestamp": "2026-11-14 21:59:14"
 }
 ```
+
+---
+
+### 5.1 Dynamic verification fields
+
+```json
+{
+  "dynamic": {
+    "status": "DONE",               // DONE | NOT_RUN | UNSUPPORTED
+    "reason": "",
+    "sandbox": "bwrap",
+    "scenarios": ["no-input", "long:argv"],
+    "runs": [{"scenario": "no-input", "tool": "memcheck", "ok": true}],
+    "base": 0, "error_base": 1081344, "main_object": "...",
+    "counts": {"CONFIRMED": 1, "NOT_REACHED": 4},
+    "unattributed": [{"kind": "InvalidRead", "what": "...", "fn": "..."}]
+  }
+}
+```
+
+Each vulnerability gains `dynamic_status` (CONFIRMED, ERROR_OTHER,
+REACHED_CLEAN, FUNCTION_REACHED, NOT_REACHED, NOT_RUN, UNSUPPORTED),
+`dynamic_evidence` (list of strings) and `triage` (`T1-runtime-evidence`,
+`T2-reachable`, `T3-not-exercised`, `T4-unverified`). The static score is never
+modified; confidence is raised to at least 0.90 only for `CONFIRMED`, with an
+explanatory entry in `context_notes`.
 
 ---
 

@@ -17,6 +17,8 @@ Requirements:
 | r2ghidra           | latest            | Optional; installed by `install.sh --full` |
 | r2dec              | latest            | Optional (installed by the base installer) |
 | Local LLM endpoint | OpenAI-compatible | Optional (`-L` mode)                        |
+| `valgrind`         | ≥ 3.18            | Optional (`--dynamic-verify`, ELF only)     |
+| `bubblewrap` / `firejail` / `docker` | any | Optional sandbox for `--dynamic-verify` (at least one recommended) |
 
 ---
 
@@ -51,6 +53,27 @@ The local LLM endpoint is not installed by either mode; configure one
 separately if you want to use `-L`. Full mode installs r2ghidra for the
 Radare2 version built by the installer; it does not install the separate
 Ghidra desktop application.
+
+### Dynamic verification prerequisites (optional)
+
+```bash
+sudo apt install valgrind bubblewrap     # firejail or docker also work
+```
+
+Without a sandbox, `--dynamic-verify` refuses to run unless you pass
+`--dynamic-unsafe`. For docker, build/pull an image that contains valgrind and
+pass `--dynamic-image NAME`. Linux only. See `docs/DYNAMIC_ANALYSIS.md`.
+
+### Running the test suite
+
+From the repository root (not from inside `tests/`):
+
+```bash
+python -m unittest discover -s tests -t .
+```
+
+`dnfile` and `dncil` are needed for the .NET tests; tests that need
+valgrind+gcc are skipped when those are missing.
 
 ---
 
@@ -194,6 +217,9 @@ rpda/
 │   ├── ARCHITECTURE.md
 │   ├── OUTPUT.md
 │   └── GUIDE.md
+├── tools/
+│   └── corpus.py                # corpus regression runner
+├── tests/                       # python -m unittest discover -s tests -t .
 ├── signatures/
 │   ├── malware_families.yaml    # 37+ families with artifacts
 │   ├── malware_families.json
@@ -212,6 +238,7 @@ rpda/
     ├── config.py                # logging + ~/.rpda/config.json
     ├── constants.py             # sinks, patterns, playbooks
     ├── decrypt.py               # auto-decrypt
+    ├── dynamic.py               # Valgrind dynamic verification (sandboxed)
     ├── explain.py               # --explain mode
     ├── models.py                # dataclasses
     ├── pe.py                    # pure-Python PE parser

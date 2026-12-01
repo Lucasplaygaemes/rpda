@@ -25,13 +25,14 @@ from .threat import ThreatMixin
 from .decrypt import DecryptMixin
 from .reporting import ReportMixin
 from .re_context import ReContextMixin
+from .dynamic import DynamicMixin
 from .storage import ReportStore
 RESULT_SCHEMA_VERSION = 2
 
 
 class ReverseEngineerAnalyzer(
         RadareMixin, RulesMixin, VulnerabilityMixin,
-        ThreatMixin, DecryptMixin, ReportMixin, ReContextMixin):
+        ThreatMixin, DecryptMixin, ReportMixin, ReContextMixin, DynamicMixin):
     def __init__(self, binary_path: str, output_dir: str = "./analysis_output",
                  rules_dir: Optional[str] = None,
                  signatures_dir: Optional[str] = None,

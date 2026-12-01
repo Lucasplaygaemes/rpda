@@ -35,6 +35,9 @@ class Vulnerability:
     severity: float = 0.0
     suppressed_by: Optional[str] = None
     occurrences: int = 1
+    dynamic_status: Optional[str] = None
+    dynamic_evidence: List[str] = field(default_factory=list)
+    triage: Optional[str] = None
 @dataclass
 class FunctionAnalysis:
     name: str

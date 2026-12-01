@@ -1099,6 +1099,23 @@ int main(int argc, char **argv) {{
             f for f in funcs
             if any(not v.suppressed_by for v in f.vulnerabilities)
         ]
+        dyn = analysis_results.get('dynamic')
+        if dyn:
+            r.append("DYNAMIC VERIFICATION:")
+            r.append("-" * 60)
+            r.append(f"  Status: {dyn.get('status')}  Sandbox: {dyn.get('sandbox')}"
+                     + (f"  Base: 0x{dyn['base']:x}" if dyn.get('base') is not None else ""))
+            if dyn.get('reason'):
+                r.append(f"  Reason: {dyn['reason']}")
+            if dyn.get('scenarios'):
+                r.append(f"  Scenarios: {', '.join(dyn['scenarios'])}")
+            if dyn.get('counts'):
+                r.append("  Findings: " + ", ".join(f"{k}={v}" for k, v in sorted(dyn['counts'].items())))
+            for u in dyn.get('unattributed', [])[:15]:
+                r.append(f"  [unattributed] {u['kind']}: {u['what']} (fn={u.get('fn') or '?'}, scenario={u['scenario']})")
+            r.append("  NOTE: REACHED_CLEAN/NOT_REACHED are coverage facts for the inputs used,")
+            r.append("  not proof of safety. The static threat score is unchanged.")
+            r.append("")
         if vuln_funcs:
             r.append("FUNCTIONS WITH VULNERABILITIES:")
             r.append("-" * 60)
@@ -1122,6 +1139,10 @@ int main(int argc, char **argv) {{
                         r.append(f"      Flow: {v.taint_flow}")
                     if v.context_notes:
                         r.append(f"      Notes: {'; '.join(v.context_notes)}")
+                    if getattr(v, 'dynamic_status', None):
+                        ev = (v.dynamic_evidence or [''])[0]
+                        r.append(f"      Dynamic: {v.dynamic_status} [{v.triage}]"
+                                 + (f" - {ev}" if ev else ""))
                 r.append("")
         else:
             r.append("No vulnerabilities found.")

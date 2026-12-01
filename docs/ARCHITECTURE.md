@@ -58,6 +58,10 @@ How RPDA analyzes a binary, in enough detail to reason about false positives, tu
 │  Pass 7 — function interest ranking                            │
 │    └─ START HERE list for analyst                              │
 │                                                                │
+│  Optional dynamic verification (--dynamic-verify)              │
+│    └─ Valgrind callgrind+memcheck in sandbox -> per-finding    │
+│       runtime evidence (static score untouched)                │
+│                                                                │
 │  Output                                                        │
 │    ├─ /analysis-N.json / .txt                                  │
 │    ├─ /resume-N.txt                                            │
@@ -616,6 +620,39 @@ Recovered strings surface in `resume.txt`, `analysis_*.txt`, YARA (`$decrypted_*
 
 ---
 
+## 14b. Dynamic verification
+
+`src/dynamic.py` (`DynamicMixin.run_dynamic_verification`). Runs after static
+analysis and before reporting; it only annotates findings.
+
+1. **Policy** (`check_safety`): ELF/Linux only; sandbox required unless
+   `--dynamic-unsafe`; suspicious verdicts require `--dynamic-allow-malware`
+   and a real sandbox; confirmation prompt unless `--dynamic-yes`.
+2. **Execution**: binary copied to a 0700 temp dir; wrapped by
+   `sandbox_prefix` (bwrap/firejail/docker: no network, writable workdir only);
+   setrlimit (CPU, FSIZE, NOFILE, CORE); process-group kill on timeout; output
+   to size-capped files.
+3. **Scenarios** (`build_scenarios`): no input, seeds (`@@`), light mutations,
+   deduplicated and capped.
+4. **Per scenario**: callgrind (`--dump-instr=yes`, uncompressed) for coverage,
+   memcheck (`--xml=yes`) for errors. XML parser tolerates truncation.
+5. **Address mapping**: callgrind addresses are object-relative in the
+   Valgrind build used; memcheck frame ips are absolute. `calibrate_base` and
+   `calibrate_error_base` vote on the load base; if ambiguous the result is
+   `NOT_RUN` rather than a guess.
+6. **Correlation** (`determine_status`): only frames in the main object are
+   attributed to a finding; `KIND_COMPAT` maps vulnerability types to memcheck
+   kinds (use-after-free requires a "free'd" block). Call sites come from
+   `axtj @ sym.imp.<api>` restricted to the function range.
+7. **Result**: `results['dynamic']`, per-finding `dynamic_status`,
+   `dynamic_evidence`, `triage`; unattributed errors are listed separately.
+
+Design rule: dynamic evidence never multiplies or alters `threat_analysis`.
+Coverage is function/call-site level, so absence of a hit is never treated as
+contradiction of a static finding. See `docs/DYNAMIC_ANALYSIS.md`.
+
+---
+
 ## 15. Storage and history
 
 `ReportStore` (`src/storage.py`) — SQLite at `~/.rpda/db.sqlite`:
@@ -741,6 +778,8 @@ ASCII markers only (`[+]`, `[ ]`, `[!]`) for maximum terminal compatibility.
 | YARA / harnesses / Ghidra | `reporting.py` — `_generate_yara_rule`, `_generate_fuzz_harnesses`, `_export_ghidra_script` |
 | Delta | `reporting.py` — `_finding_identity`, `compare_analyses` |
 | Batch | `batch.py` — `run_batch_mode` |
+| Dynamic verification | `dynamic.py` — `DynamicMixin`, `check_safety`, `parse_memcheck_xml`, `parse_callgrind`, `determine_status` |
+| Corpus regression | `tools/corpus.py` |
 | CLI | `cli.py` — `main` |
 | Entry point | `rpda.py` |
 
