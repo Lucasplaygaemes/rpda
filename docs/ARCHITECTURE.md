@@ -59,7 +59,8 @@ How RPDA analyzes a binary, in enough detail to reason about false positives, tu
 │    └─ START HERE list for analyst                              │
 │                                                                │
 │  Optional dynamic verification (--dynamic-verify)              │
-│    └─ Valgrind callgrind+memcheck in sandbox -> per-finding    │
+│    └─ ELF: Valgrind in sandbox; PE: Speakeasy emulation        │
+│       -> per-finding runtime evidence                          │
 │       runtime evidence (static score untouched)                │
 │                                                                │
 │  Output                                                        │
@@ -647,6 +648,21 @@ analysis and before reporting; it only annotates findings.
 7. **Result**: `results['dynamic']`, per-finding `dynamic_status`,
    `dynamic_evidence`, `triage`; unattributed errors are listed separately.
 
+### Emulation backend (PE)
+
+`select_backend` picks the backend (ELF→valgrind, PE→emulate; .NET unsupported).
+`dynamic_emu.py` runs Speakeasy in a worker subprocess (`python -m <pkg>.dynamic_emu`,
+rlimits, SIGALRM + outer kill, optional bwrap/firejail) which dumps the report as JSON.
+`parse_speakeasy_report` is tolerant of schema differences; `determine_status_emu` maps API
+calls observed per function (address = runtime pc − (loaded base − ImageBase)) to the same
+states. Behavioural types (command/code exec, injection) can reach `CONFIRMED`; memory types
+cap at `REACHED_CLEAN`. Only API calls are recorded, so `NOT_REACHED` is weaker than with Valgrind.
+
+### VULNERABILITY ASSESSMENT
+
+`vulnreport.py` builds one structure (`build`) rendered as text (report) and Markdown (TUI
+`VULNERABILITIES` leaf). `mdformat.py` turns the full text report into Markdown for the RESUME tab.
+
 Design rule: dynamic evidence never multiplies or alters `threat_analysis`.
 Coverage is function/call-site level, so absence of a hit is never treated as
 contradiction of a static finding. See `docs/DYNAMIC_ANALYSIS.md`.
@@ -779,6 +795,9 @@ ASCII markers only (`[+]`, `[ ]`, `[!]`) for maximum terminal compatibility.
 | Delta | `reporting.py` — `_finding_identity`, `compare_analyses` |
 | Batch | `batch.py` — `run_batch_mode` |
 | Dynamic verification | `dynamic.py` — `DynamicMixin`, `check_safety`, `parse_memcheck_xml`, `parse_callgrind`, `determine_status` |
+| Emulation backend | `dynamic_emu.py` — `parse_speakeasy_report`, `determine_status_emu`, `_worker` |
+| Vulnerability section | `vulnreport.py` — `build`, `render_text`, `render_markdown` |
+| Report → Markdown | `mdformat.py` — `report_to_markdown` |
 | Corpus regression | `tools/corpus.py` |
 | CLI | `cli.py` — `main` |
 | Entry point | `rpda.py` |

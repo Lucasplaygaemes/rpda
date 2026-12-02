@@ -1,0 +1,68 @@
+# Verificação dinâmica (Valgrind) — rpda
+
+Executa o binário (ELF) sob Valgrind, dentro de um sandbox, e anexa **evidência de runtime** aos achados estáticos.
+Nunca altera o score estático (`threat_analysis`); só preenche `dynamic_status`, `dynamic_evidence`, `triage` em cada `Vulnerability`
+e sobe a confiança para ≥0.90 quando há erro de memória compatível dentro da função.
+
+## Uso
+    python rpda.py ./alvo --dynamic-verify [--dynamic-sandbox auto|bwrap|firejail|docker|none]
+        [--dynamic-input seed.bin ...] [--dynamic-args "-f @@"] [--dynamic-timeout 60]
+        [--dynamic-yes] [--dynamic-unsafe] [--dynamic-allow-malware]
+        [--dynamic-backend auto|valgrind|emulate] [--dynamic-no-mutations] [--dynamic-max-scenarios 8] [--dynamic-image rpda-valgrind] [--dynamic-base 0x...]
+
+## Portas de segurança
+- Valgrind: só ELF nativo em Linux; Mach-O → `UNSUPPORTED`. PE → emulação (sem execução nativa); .NET → `UNSUPPORTED`.
+- Sem sandbox disponível → recusa, a menos que `--dynamic-unsafe`.
+- Veredito SUSPICIOUS/POSSIBLY_INFECTED/LIKELY_MALWARE → exige `--dynamic-allow-malware` **e** sandbox real (nunca roda sem sandbox).
+- Pergunta confirmação antes de executar (`--dynamic-yes` pula).
+- Sandboxes: bwrap (ro-bind /, sem rede, só o workdir é gravável), firejail (net=none, seccomp, caps drop), docker (network none, read-only, memória/cpu/pids). Docker exige imagem com valgrind.
+- O binário é copiado para um workdir 0700 temporário; ambiente mínimo; setrlimit (CPU, FSIZE, NOFILE, CORE=0); timeout mata o grupo de processos inteiro; stdout/stderr vão para arquivos limitados por FSIZE.
+
+## Como funciona
+1. Cenários: sem entrada; seeds (`--dynamic-input`, `@@` = caminho do arquivo); mutações leves (vazio, longo, `%s%n`, inteiros limite, truncado); deduplicados e limitados.
+2. Por cenário: **callgrind** (`--dump-instr=yes`, posições/strings sem compressão) → cobertura; **memcheck** (`--xml=yes`) → erros estruturados (XML, tolera arquivo truncado).
+3. Endereços: o callgrind reporta endereços relativos ao objeto neste Valgrind; o XML do memcheck, absolutos (PIE ≈ 0x108000). A base é calibrada por votação (`calibrate_base`, `calibrate_error_base`); se ambígua → `NOT_RUN` em vez de chute. `--dynamic-base` força.
+4. Correlação por achado (apenas frames do objeto principal; libc não é atribuída ao achado):
+
+| Estado | Significado |
+|---|---|
+| CONFIRMED | erro de memcheck de tipo compatível dentro da função (UAF exige bloco "free'd") |
+| ERROR_OTHER | erro de outro tipo na função |
+| REACHED_CLEAN | call site da API suspeita (xrefs do r2) executou sem erro — evidência **fraca** |
+| FUNCTION_REACHED | função executou; call site não provado |
+| NOT_REACHED | não exercitada pelos cenários — não diz nada sobre exploração |
+| NOT_RUN / UNSUPPORTED | não rodou (motivo no relatório) |
+
+Triagem: T1 evidência de runtime · T2 alcançável · T3 não exercitado · T4 não verificado. Erros sem função correspondente aparecem como `[unattributed]`.
+
+## Limites conhecidos
+Cobertura depende das entradas; ausência de erro ≠ segurança; Valgrind não vê overflow dentro de objeto de pilha sem redzone; binários estáticos/stripped reduzem a precisão de xrefs; RLIMIT_AS não é usado (Valgrind precisa de espaço de endereços grande).
+
+## Testes
+`tests/test_dynamic.py` (12) e `tests/test_dynamic_emu.py` (parser Speakeasy, estados, gates, seção, markdown): parsers, calibração, estados, portas de segurança, comandos de sandbox, cenários, kill por timeout e fluxo ponta a ponta com gcc+valgrind reais (PIE).
+
+## Windows / PE: backend de emulação (Speakeasy)
+`--dynamic-backend auto` escolhe: ELF → Valgrind; PE → emulação. O PE **não é executado nativamente**: é emulado
+(Speakeasy/Unicorn) num processo worker separado (rlimits, timeout, bwrap/firejail se existirem). Instalação:
+`pip install speakeasy-emulator`. .NET gerenciado → `UNSUPPORTED` (use a análise estática com CIL).
+
+Mesmos estados, com semântica própria:
+
+| Estado | Na emulação |
+|---|---|
+| CONFIRMED | achado comportamental (COMMAND_INJECTION, CODE_EXECUTION, INJECTION, SHELLCODE) cuja API suspeita foi realmente chamada pela função |
+| REACHED_CLEAN | achado de memória cuja API suspeita executou (a emulação não detecta corrupção: evidência fraca) |
+| FUNCTION_REACHED | a função chamou APIs, mas não a suspeita |
+| NOT_REACHED | nenhuma chamada de API da função foi observada (só APIs são registradas, não cobertura de instruções: mais fraco que no Valgrind) |
+| ERROR_OTHER | falha do emulador dentro da função (pode ser limitação do emulador) |
+
+O relatório mostra também um resumo comportamental: categorias de API (rede, registro, processo, injeção, persistência, anti-debug...),
+APIs mais chamadas, eventos de rede/arquivo/registro e falhas do emulador. O endereço é mapeado por `base carregada − ImageBase`.
+Limitações: o emulador cobre parte da API do Windows; malware que depende de rede real ou de anti-emulação pode parar cedo
+(o relatório marca `partial`); não há detecção de bugs de memória; o worker nunca foi validado aqui contra o Speakeasy real
+(parser e correlação são testados com relatórios sintéticos).
+
+## Seção VULNERABILITY ASSESSMENT
+Seção própria só de vulnerabilidades (relatório de texto, aba **VULNERABILITIES** da TUI e `OUTPUT`): quantidade estática,
+**como foi verificado** (Valgrind, emulação ou não executado + motivo), sandbox/isolamento, cenários, base, contagem por tipo e
+por resultado, tabela por achado (resultado, triagem, evidência, linha estática), erros não atribuídos e guia de leitura.

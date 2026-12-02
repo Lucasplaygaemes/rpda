@@ -70,8 +70,10 @@ OpenAI-compatible endpoint: Colibri, Ollama, llama.cpp, vLLM).
 - Runs native **ELF** binaries under Valgrind (memcheck + callgrind) inside a
   sandbox (bwrap / firejail / docker) and attaches runtime evidence to static
   findings: `CONFIRMED`, `REACHED_CLEAN`, `FUNCTION_REACHED`, `NOT_REACHED`, ...
+- **PE files are emulated** (Speakeasy), never executed natively; same states. .NET is `UNSUPPORTED`.
 - Never changes the static score; safety gates for suspicious samples.
-- PE/.NET binaries report `UNSUPPORTED` (see [docs/DYNAMIC_ANALYSIS.md](docs/DYNAMIC_ANALYSIS.md)).
+- Dedicated **VULNERABILITY ASSESSMENT** section (report + TUI) says how each finding was verified.
+- See [docs/DYNAMIC_ANALYSIS.md](docs/DYNAMIC_ANALYSIS.md).
 
 **Artifacts**
 
@@ -80,8 +82,8 @@ OpenAI-compatible endpoint: Colibri, Ollama, llama.cpp, vLLM).
 - `<name>_<sha12>/analysis-N.json` / `.txt` — full structured + human
   report (with `TOOLCHAIN FINGERPRINT`, `ENTRY POINTS`, `RESOURCES`,
   `HASHES`, `ATTACK CHAIN`, `WHY THIS VERDICT?`, `START HERE`)
-- `--tui` — interactive explorer (includes a **RESUME** tab with the full report)
-- `--dynamic-verify` — Valgrind runtime evidence per finding (ELF only)
+- `--tui` — interactive explorer (includes a formatted **RESUME** tab with the full report and a **VULNERABILITIES** tab)
+- `--dynamic-verify` — runtime evidence per finding: Valgrind (ELF) or emulation (PE)
 - `--explain` — reasoning chain
 - `--gen-harnesses` — C fuzzing harness per high-confidence finding
 - `--gen-yara` — YARA rule with `meta` populated from threat signals

@@ -18,6 +18,7 @@ Requirements:
 | r2dec              | latest            | Optional (installed by the base installer) |
 | Local LLM endpoint | OpenAI-compatible | Optional (`-L` mode)                        |
 | `valgrind`         | ≥ 3.18            | Optional (`--dynamic-verify`, ELF only)     |
+| `speakeasy-emulator` | latest        | Optional (`--dynamic-verify` on PE files)    |
 | `bubblewrap` / `firejail` / `docker` | any | Optional sandbox for `--dynamic-verify` (at least one recommended) |
 
 ---
@@ -62,7 +63,8 @@ sudo apt install valgrind bubblewrap     # firejail or docker also work
 
 Without a sandbox, `--dynamic-verify` refuses to run unless you pass
 `--dynamic-unsafe`. For docker, build/pull an image that contains valgrind and
-pass `--dynamic-image NAME`. Linux only. See `docs/DYNAMIC_ANALYSIS.md`.
+pass `--dynamic-image NAME`. Linux only. For Windows PE emulation: `pip install speakeasy-emulator`.
+See `docs/DYNAMIC_ANALYSIS.md`.
 
 ### Running the test suite
 
@@ -238,7 +240,10 @@ rpda/
     ├── config.py                # logging + ~/.rpda/config.json
     ├── constants.py             # sinks, patterns, playbooks
     ├── decrypt.py               # auto-decrypt
-    ├── dynamic.py               # Valgrind dynamic verification (sandboxed)
+    ├── dynamic.py               # dynamic verification (Valgrind, sandboxed) + backend choice
+    ├── dynamic_emu.py           # PE emulation backend (Speakeasy worker + parsers)
+    ├── vulnreport.py            # VULNERABILITY ASSESSMENT section
+    ├── mdformat.py              # report text -> Markdown (TUI RESUME)
     ├── explain.py               # --explain mode
     ├── models.py                # dataclasses
     ├── pe.py                    # pure-Python PE parser

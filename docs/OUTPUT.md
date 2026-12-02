@@ -65,7 +65,7 @@ Same artifacts as above, plus:
 
 ### 1.8b With `--dynamic-verify`
 
-No extra files. Results are in the printed report (`DYNAMIC VERIFICATION`
+No extra files. Results are in the printed report (`VULNERABILITY ASSESSMENT`
 section + a `Dynamic:` line per finding) and in the result dict under
 `dynamic`, and per finding as `dynamic_status`, `dynamic_evidence`, `triage`.
 Temporary Valgrind artifacts are deleted after the run.
@@ -201,7 +201,7 @@ Sections in order:
 9. **SUPPRESSED FINDINGS** — what was filtered and why
 10. **START HERE** — top functions by interest
 11. **THREAT CLASSIFICATION** — full report
-11b. **DYNAMIC VERIFICATION** — only with `--dynamic-verify`
+11b. **VULNERABILITY ASSESSMENT** — static count, how findings were verified (Valgrind / emulation / not run), isolation, per-finding result table
 12. **FUNCTIONS WITH VULNERABILITIES** — non-suppressed findings
 13. **INTERESTING STRINGS** — with path and refs, deduped
 
@@ -361,6 +361,10 @@ Key top-level fields:
 {
   "dynamic": {
     "status": "DONE",               // DONE | NOT_RUN | UNSUPPORTED
+    "backend": "valgrind",          // valgrind | emulate | none
+    "engine": "speakeasy",          // emulate only
+    "isolation": "...",             // emulate only
+    "emulation": {"api_calls": 0, "categories": {}, "top_apis": [], "network": [], "files": [], "registry": [], "errors": []},
     "reason": "",
     "sandbox": "bwrap",
     "scenarios": ["no-input", "long:argv"],

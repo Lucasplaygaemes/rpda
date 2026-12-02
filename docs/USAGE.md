@@ -137,11 +137,12 @@ python rpda.py --search <query> | --search-ioc <value> | --search-family <name>
 | `--llm-audit`         | flag | off                        | Second pass to find _other_ vulnerabilities        |
 | `--llm-audit-only`    | flag | off                        | Only audit (skip verification)                     |
 
-### 2.15 Dynamic verification (Valgrind, ELF only)
+### 2.15 Dynamic verification (Valgrind for ELF, emulation for PE)
 
 | Flag                        | Type  | Default       | Description |
 | --------------------------- | ----- | ------------- | ----------- |
 | `--dynamic-verify`          | flag  | off           | Run the binary under Valgrind and attach evidence to findings |
+| `--dynamic-backend`         | str   | `auto`        | `auto` (ELF→valgrind, PE→emulation), `valgrind`, `emulate` |
 | `--dynamic-sandbox`         | str   | `auto`        | `auto`, `bwrap`, `firejail`, `docker`, `none` (auto picks the first installed) |
 | `--dynamic-unsafe`          | flag  | off           | Allow running with NO sandbox (refused for suspicious samples regardless) |
 | `--dynamic-allow-malware`   | flag  | off           | Allow executing samples with a SUSPICIOUS or worse verdict (sandbox required) |
@@ -154,7 +155,8 @@ python rpda.py --search <query> | --search-ioc <value> | --search-family <name>
 | `--dynamic-image`           | str   | `rpda-valgrind` | Docker image containing valgrind |
 | `--dynamic-base`            | hex   | _(auto)_      | Force the load base used to map runtime addresses |
 
-Example: `python rpda.py ./t --dynamic-verify --dynamic-args "u"`.
+Examples: `python rpda.py ./t --dynamic-verify --dynamic-args "u"` (ELF);
+`python rpda.py ./sample.exe --dynamic-verify --dynamic-yes` (PE, emulated).
 Details, states and limits: [DYNAMIC_ANALYSIS.md](DYNAMIC_ANALYSIS.md).
 
 ### 2.16 Environment variables
@@ -278,8 +280,11 @@ Inside:
 - `O` open in external editor, `I` import edits back
 - `S`/`X`/`R`/`E` export to txt/c/r2/ghidra
 - `H`/`J` history back/forward, `q` quit
-- **RESUME** leaf (above the entry chain): everything the TUI shows plus the
-  sections that otherwise only appear in the printed log, for re-reading
+- **RESUME** leaf (above the entry chain): the full printed report, same content,
+  rendered as formatted Markdown (headings, key/value, nested lists)
+- **VULNERABILITIES** leaf: how findings were verified (Valgrind/emulation,
+  sandbox, scenarios) and a per-finding result table
+- Function detail shows a *Dynamic verification* block when available
 
 ### 4.3 Editor round-trip
 
