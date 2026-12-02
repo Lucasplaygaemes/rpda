@@ -52,6 +52,7 @@ class DynamicConfig:
     memory_mb: int = 1024               # docker only
     keep_workdir: bool = False
     base_override: Optional[int] = None
+    backend: str = "auto"               # auto | valgrind | emulate
 
 
 @dataclass
@@ -451,6 +452,32 @@ def triage_tier(status: str) -> str:
     return "T4-unverified"
 
 
+def select_backend(cfg: DynamicConfig, binary: str, results: Dict) -> Tuple[Optional[str], str]:
+    """Pick valgrind (ELF) or emulation (PE). Returns (backend|None, reason)."""
+    from . import dynamic_emu as E
+    try:
+        with open(binary, "rb") as fh:
+            magic = fh.read(4)
+    except OSError as e:
+        return None, f"cannot read binary: {e}"
+    lang = ((results.get("profile") or {}).get("language") or "").lower()
+    want = cfg.backend
+    if magic[:2] == b"MZ":
+        if want == "valgrind":
+            return None, "UNSUPPORTED: Valgrind cannot run PE files (use --dynamic-backend emulate)"
+        info = E.pe_info(binary)
+        if info["is_dotnet"] or lang == "dotnet":
+            return None, "UNSUPPORTED: managed .NET assemblies cannot be emulated by Speakeasy"
+        if not info["valid"]:
+            return None, "UNSUPPORTED: malformed PE header"
+        if not E.emulator_available():
+            return None, "emulator not installed: pip install speakeasy-emulator"
+        return "emulate", ""
+    if want == "emulate":
+        return None, "UNSUPPORTED: emulation backend only handles PE files"
+    return "valgrind", ""
+
+
 # ----------------------------------------------------------------- mixin
 def _fa(f):
     """Uniform accessors for FunctionAnalysis dataclass or dict."""
@@ -497,6 +524,15 @@ class DynamicMixin:
                          "scenarios": [], "runs": [], "unattributed": [],
                          "base": None, "counts": {}}
         results["dynamic"] = summary
+        backend, bwhy = select_backend(cfg, self.binary_path, results)
+        summary["backend"] = backend or "none"
+        if backend == "emulate":
+            return self._dyn_run_emulation(results, cfg, summary, kind)
+        if backend is None:
+            summary["reason"] = bwhy
+            summary["status"] = "UNSUPPORTED" if bwhy.startswith("UNSUPPORTED") else "NOT_RUN"
+            self._dyn_mark_all(results, summary["status"], bwhy)
+            return summary
         ok, why = check_safety(cfg, self.binary_path, verdict, kind)
         if not ok:
             summary["reason"] = why
@@ -539,6 +575,100 @@ class DynamicMixin:
             else:
                 summary["workdir"] = work
         return summary
+
+    _emu_runner: Optional[Callable] = None   # tests may inject: (path, cfg, work, kind) -> dict
+
+    def _dyn_run_emulation(self, results: Dict, cfg: DynamicConfig, summary: Dict, kind: str):
+        from . import dynamic_emu as E
+        emu_kind = kind if kind in ("bwrap", "firejail") else "none"
+        summary["sandbox"] = emu_kind
+        summary["engine"] = "speakeasy"
+        summary["isolation"] = (
+            f"emulated (not executed natively); worker process isolated with {emu_kind}"
+            if emu_kind != "none" else
+            "emulated (not executed natively); worker process limited by rlimits only")
+        work = tempfile.mkdtemp(prefix="rpda_emu_")
+        try:
+            os.chmod(work, 0o700)
+            target = os.path.join(work, "target.bin")
+            shutil.copy2(self.binary_path, target)
+            runner = self._emu_runner or self._emu_subprocess
+            data = runner(target, cfg, work, emu_kind)
+            summary["runs"] = [{"scenario": "emulation", "tool": "speakeasy",
+                                "ok": bool(data.get("report")), "reason": data.get("error", ""),
+                                "timed_out": data.get("timed_out", False), "exit_code": None}]
+            summary["scenarios"] = ["emulate all entry points"]
+            if not data.get("report"):
+                summary["status"] = "NOT_RUN"
+                summary["reason"] = data.get("error") or "emulator produced no report"
+                self._dyn_mark_all(results, "NOT_RUN", summary["reason"])
+                return summary
+            trace = E.parse_speakeasy_report(data["report"])
+            info = E.pe_info(self.binary_path)
+            loaded = data.get("base")
+            delta = (loaded - info["image_base"]) if (loaded is not None
+                                                      and info["image_base"] is not None) else 0
+            if cfg.base_override is not None and info["image_base"] is not None:
+                delta = cfg.base_override - info["image_base"]
+            summary["base"] = loaded
+            summary["image_base"] = info["image_base"]
+            summary["status"] = "DONE"
+            if data.get("error"):
+                summary["reason"] = "partial: " + data["error"]
+            summary["emulation"] = E.summarize_trace(trace)
+            funcs = results.get("functions") or []
+            if isinstance(funcs, dict):
+                funcs = list(funcs.values())
+            counts: Counter = Counter()
+            for f in funcs:
+                g = _fa(f)
+                lo = _addr(g("address"))
+                if lo is None:
+                    continue
+                hi = lo + max(int(g("size") or 0), 1)
+                for v in (g("vulnerabilities") or []):
+                    suspects = {E.norm_api(a) for a in extract_apis(getattr(v, "line_content", ""))}
+                    st, ev = E.determine_status_emu(v, lo, hi, trace, delta, suspects,
+                                                    vuln_type_key(v))
+                    v.dynamic_status, v.dynamic_evidence = st, ev
+                    v.triage = triage_tier(st)
+                    counts[st] += 1
+                    notes = getattr(v, "context_notes", None)
+                    if notes is not None:
+                        notes.append(f"dynamic (emulation): {st}")
+                    if st == "CONFIRMED":
+                        v.confidence = max(v.confidence, 0.9)
+                        if notes is not None:
+                            notes.append("confidence raised to >=0.90: suspect API observed in emulation")
+            summary["counts"] = dict(counts)
+        finally:
+            if not cfg.keep_workdir:
+                shutil.rmtree(work, ignore_errors=True)
+        return summary
+
+    def _emu_subprocess(self, target: str, cfg: DynamicConfig, work: str, emu_kind: str) -> Dict:
+        import json as _json
+        import sys as _sys
+        out = os.path.join(work, "report.json")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        pkg = os.path.basename(os.path.dirname(os.path.abspath(__file__)))
+        inner = [_sys.executable, "-m", f"{pkg}.dynamic_emu", target, out, str(max(5, cfg.timeout - 5))]
+        cmd = sandbox_prefix(emu_kind, work, cfg, inner)
+        code, timed, err = run_command(cmd, root, None, cfg, os.path.join(work, "emu.out"),
+                                       os.path.join(work, "emu.err"))
+        data: Dict = {"timed_out": timed}
+        try:
+            with open(out) as fh:
+                data.update(_json.load(fh))
+        except (OSError, ValueError):
+            tail = ""
+            try:
+                with open(os.path.join(work, "emu.err"), errors="replace") as fh:
+                    tail = fh.read()[-300:]
+            except OSError:
+                pass
+            data["error"] = err or ("timeout" if timed else f"worker failed (exit {code}) {tail}".strip())
+        return data
 
     # -- one scenario: callgrind (coverage) then memcheck (errors)
     def _dyn_run_scenario(self, sc: Scenario, target: str, sdir: str, kind: str,

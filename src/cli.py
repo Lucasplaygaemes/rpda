@@ -184,6 +184,8 @@ def main():
     dg = parser.add_argument_group("dynamic verification (Valgrind)")
     dg.add_argument("--dynamic-verify", action="store_true",
                     help="run the binary under Valgrind (sandboxed) and attach evidence to findings")
+    dg.add_argument("--dynamic-backend", default="auto", choices=["auto", "valgrind", "emulate"],
+                    help="auto: ELF->valgrind, PE->emulation (speakeasy)")
     dg.add_argument("--dynamic-sandbox", default="auto",
                     choices=["auto", "bwrap", "firejail", "docker", "none"])
     dg.add_argument("--dynamic-unsafe", action="store_true",
@@ -410,7 +412,7 @@ def main():
                 import shlex
                 from .dynamic import DynamicConfig
                 dcfg = DynamicConfig(
-                    sandbox=args.dynamic_sandbox, allow_unsafe=args.dynamic_unsafe,
+                    sandbox=args.dynamic_sandbox, backend=args.dynamic_backend, allow_unsafe=args.dynamic_unsafe,
                     allow_malware=args.dynamic_allow_malware, assume_yes=args.dynamic_yes,
                     timeout=args.dynamic_timeout, inputs=args.dynamic_input,
                     args=shlex.split(args.dynamic_args),
