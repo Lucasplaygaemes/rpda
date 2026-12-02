@@ -1731,6 +1731,10 @@ if _TEXTUAL_OK:
                 mode = self.session.get('mode') or 'auto'
                 entry_chain = self.session.get('entry_chain') or []
                 tree.root.add_leaf("RESUME", data={'type': 'resume'})
+                _dyn = self.raw.get('dynamic') or {}
+                _vl = "VULNERABILITIES" + (
+                    f" [{_dyn.get('backend', '?')}:{_dyn.get('status', '?')}]" if _dyn else "")
+                tree.root.add_leaf(_vl, data={'type': 'vulns'})
                 if mode in ('explore', 'analytic') and entry_chain:
                     flow_node = tree.root.add("EXECUTION FLOW", expand=True)
                     for i, hop in enumerate(entry_chain):
@@ -1892,7 +1896,7 @@ if _TEXTUAL_OK:
             if not isinstance(data, dict):
                 return
             node_type = data.get('type')
-            if node_type not in ('ranking', 'chain_step', 'resume'):
+            if node_type not in ('ranking', 'chain_step', 'resume', 'vulns'):
                 return
             self._push_history(data)
             self.selected = data
@@ -1902,6 +1906,8 @@ if _TEXTUAL_OK:
                 self._show_chain_step(data)
             elif node_type == 'resume':
                 self._show_resume(data)
+            elif node_type == 'vulns':
+                self._show_vulns(data)
         def on_tree_node_highlighted(self, event: Tree.NodeHighlighted):
             if getattr(self, '_building_tree', False):
                 return
@@ -1909,7 +1915,7 @@ if _TEXTUAL_OK:
             if not isinstance(data, dict):
                 return
             node_type = data.get('type')
-            if node_type not in ('ranking', 'chain_step', 'resume'):
+            if node_type not in ('ranking', 'chain_step', 'resume', 'vulns'):
                 return
             self.selected = data
             if node_type == 'ranking':
@@ -1918,6 +1924,8 @@ if _TEXTUAL_OK:
                 self._show_chain_step(data)
             elif node_type == 'resume':
                 self._show_resume(data)
+            elif node_type == 'vulns':
+                self._show_vulns(data)
         # ----------------------------------------------------------
         # Rendering
         # ----------------------------------------------------------
@@ -1966,6 +1974,19 @@ if _TEXTUAL_OK:
                 md.append("**Why interesting**:")
                 for r in data['reasons']:
                     md.append(f"- {r}")
+            if fn:
+                _dv = [v for v in (fn.get('vulnerabilities') or [])
+                       if isinstance(v, dict) and not v.get('suppressed_by')
+                       and v.get('dynamic_status')]
+                if _dv:
+                    _d = self.raw.get('dynamic') or {}
+                    md.append(f"**Dynamic verification** "
+                              f"({_d.get('backend', '?')}, sandbox "
+                              f"{_d.get('sandbox', '?')}):")
+                    for v in _dv[:8]:
+                        ev = (v.get('dynamic_evidence') or [''])[0]
+                        md.append(f"- **{v['dynamic_status']}** "
+                                  f"[{v.get('triage')}] {v.get('type')} — {ev}")
             if fn:
                 code = fn.get('code_lines') or []
                 decompiler = fn.get('decompiler_used', '?')
@@ -2109,14 +2130,24 @@ if _TEXTUAL_OK:
             self._resume_text_cache = (id(self.raw), text)
             return text
         def _show_resume(self, data: Optional[Dict] = None):
+            from .mdformat import report_to_markdown
             md = self._default_detail_md()
             md.append("\n---\n")
-            md.append("## Full report (same text printed in the rpda log)")
+            md.append("# Full report")
+            md.append("*Same content as the report printed in the rpda log.*")
             md.append("")
-            report = self._resume_report_text().replace('```', "'''")
-            md.append("```text")
-            md.append(report)
-            md.append("```")
+            md.append(report_to_markdown(self._resume_report_text()))
+            self.query_one("#detail-md", Markdown).update("\n".join(md))
+            if self._panes_visible.get('asm'):
+                self._render_disasm_for(None)
+            if self._panes_visible.get('hex'):
+                self._render_hex_sidebar(None)
+        def _show_vulns(self, data: Optional[Dict] = None):
+            from .vulnreport import render_markdown
+            try:
+                md = render_markdown(self.raw)
+            except Exception as e:
+                md = [f"*(vulnerability section unavailable: {type(e).__name__}: {e})*"]
             self.query_one("#detail-md", Markdown).update("\n".join(md))
             if self._panes_visible.get('asm'):
                 self._render_disasm_for(None)
@@ -2330,6 +2361,8 @@ if _TEXTUAL_OK:
                 self._show_chain_step(item)
             elif item.get('type') == 'resume':
                 self._show_resume(item)
+            elif item.get('type') == 'vulns':
+                self._show_vulns(item)
             addr = item.get('address')
             if self._panes_visible.get('asm'):
                 self._render_disasm_for(addr)
