@@ -428,7 +428,8 @@ if _TEXTUAL_OK:
                         "- `[` / `]` prev/next pane | `Tab`/`Shift+Tab` cycle focus\n"
                         "- Arrows / PgUp / PgDn / Home / End scroll focused ASM/HEX\n\n"
                         "**Workspaces** (multiple binaries in one session)\n"
-                        "- `Ctrl+W` new | `Ctrl+]`/`Alt+.` next\n"
+                        "- `Ctrl+W` new (options dialog, runs in background) | "
+                        "`Ctrl+O` background jobs | `Ctrl+]`/`Alt+.` next\n"
                         "- `Alt+1..9` jump directly | `Alt+X` close | "
                         "`Ctrl+L` reload analyzer\n\n"
                         "**Layout**\n"
@@ -506,6 +507,160 @@ if _TEXTUAL_OK:
             self.dismiss(None)
         def on_input_submitted(self, event: Input.Submitted):
             self.dismiss(event.value)
+    class NewWorkspaceScreen(ModalScreen):
+        """Pick a binary + options for a background analysis."""
+        can_focus = True
+        BINDINGS = [Binding('escape', 'cancel', 'Cancel'),
+                    Binding('ctrl+s', 'start', 'Start')]
+        CSS = """
+        NewWorkspaceScreen { align: center middle; background: $surface; }
+        #nw-box { background: $surface; border: thick $primary; padding: 1 2;
+                  width: 86%; height: 90%; }
+        #nw-title { background: $primary; color: $text; padding: 0 1; width: 100%; }
+        .nw-label { margin-top: 1; color: $text-muted; }
+        """
+        def __init__(self, defaults: Optional[Dict] = None):
+            super().__init__()
+            self._defaults = defaults or {}
+        def compose(self) -> ComposeResult:
+            from textual.widgets import Button, Checkbox, Select
+            from .jobs import BACKENDS, FLAG_SPECS, LIMITS, MODES
+            d = self._defaults
+            with VerticalScroll(id="nw-box"):
+                yield Static("[b]New workspace — background analysis[/b]",
+                             id="nw-title")
+                yield Static("Binary path", classes="nw-label")
+                yield Input(placeholder="/path/to/binary", id="nw-path")
+                yield Static("Options (the analysis runs in a separate "
+                             "process; the UI stays responsive)",
+                             classes="nw-label")
+                for spec in FLAG_SPECS:
+                    yield Checkbox(spec['label'], False,
+                                   id=f"nw-{spec['key']}")
+                yield Static("Mode", classes="nw-label")
+                yield Select([(m, m) for m in MODES],
+                             value=d.get('mode', 'auto'),
+                             allow_blank=False, id="nw-mode")
+                yield Static("Limits profile", classes="nw-label")
+                yield Select([(m, m) for m in LIMITS], value='default',
+                             allow_blank=False, id="nw-limits")
+                yield Static("Max functions (0 = use profile)",
+                             classes="nw-label")
+                yield Input(value="0", id="nw-maxfn")
+                yield Static("Dynamic backend (used only if dynamic is "
+                             "checked)", classes="nw-label")
+                yield Select([(m, m) for m in BACKENDS], value='auto',
+                             allow_blank=False, id="nw-backend")
+                yield Static("Dynamic: extra argv for the target "
+                             "(@@ = input file)", classes="nw-label")
+                yield Input(placeholder="-f @@", id="nw-dargs")
+                yield Static("Dynamic: seed input files "
+                             "(space separated)", classes="nw-label")
+                yield Input(placeholder="seed1.bin seed2.bin", id="nw-dinputs")
+                yield Static("Extra rpda arguments (typed, as on the command "
+                             "line)", classes="nw-label")
+                yield Input(placeholder="--rules ./rules --decrypt-max 40",
+                            id="nw-extra")
+                yield Static("Ctrl+S or the button starts; Esc cancels. "
+                             "Dynamic verification runs the sample under "
+                             "Valgrind/emulation with the safety gates of "
+                             "the CLI.", classes="dim-hint")
+                yield Button("Start analysis", id="nw-start", variant="primary")
+                yield Button("Cancel", id="nw-cancel")
+        def on_mount(self):
+            self.query_one("#nw-path", Input).focus()
+        def action_cancel(self):
+            self.dismiss(None)
+        def on_button_pressed(self, event):
+            if event.button.id == "nw-start":
+                self.action_start()
+            else:
+                self.dismiss(None)
+        def action_start(self):
+            from textual.widgets import Checkbox, Select
+            from .jobs import FLAG_SPECS
+            path = self.query_one("#nw-path", Input).value.strip()
+            selected = [sp['key'] for sp in FLAG_SPECS
+                        if self.query_one(f"#nw-{sp['key']}", Checkbox).value]
+            self.dismiss({
+                'path': path,
+                'selected': selected,
+                'choices': {
+                    'mode': self.query_one("#nw-mode", Select).value,
+                    'limits': self.query_one("#nw-limits", Select).value,
+                    'max_functions':
+                        self.query_one("#nw-maxfn", Input).value,
+                    'dynamic_backend':
+                        self.query_one("#nw-backend", Select).value,
+                    'dynamic_args':
+                        self.query_one("#nw-dargs", Input).value,
+                    'dynamic_inputs':
+                        self.query_one("#nw-dinputs", Input).value,
+                },
+                'extra': self.query_one("#nw-extra", Input).value,
+            })
+    class JobsScreen(ModalScreen):
+        """Background analyses: status, log tail, cancel."""
+        can_focus = True
+        BINDINGS = [Binding('escape', 'close', 'Close'),
+                    Binding('q', 'close', 'Close'),
+                    Binding('c', 'cancel_job', 'Cancel job'),
+                    Binding('[', 'prev_job', 'Prev'),
+                    Binding(']', 'next_job', 'Next')]
+        CSS = """
+        JobsScreen { align: center middle; background: $surface; }
+        #jobs-box { background: $surface; border: thick $primary; padding: 1 2;
+                    width: 90%; height: 85%; }
+        """
+        def __init__(self, manager):
+            super().__init__()
+            self._mgr = manager
+            self._idx = max(len(manager.jobs) - 1, 0)
+        def compose(self) -> ComposeResult:
+            yield VerticalScroll(Static("", id="jobs-text"), id="jobs-box")
+        def on_mount(self):
+            self._draw()
+            self.set_interval(1.0, self._draw)
+        def _draw(self):
+            jobs = self._mgr.jobs
+            if not jobs:
+                txt = "[b]Background analyses[/b]\n\nNo jobs yet. Ctrl+W starts one."
+            else:
+                self._idx = min(self._idx, len(jobs) - 1)
+                lines = ["[b]Background analyses[/b]  ([ ] switch, c cancel, "
+                         "Esc = keep working; the new workspace opens "
+                         "automatically when the analysis finishes)", ""]
+                for i, j in enumerate(jobs):
+                    mark = ">" if i == self._idx else " "
+                    lines.append(
+                        f"{mark} {i + 1}. {escape(j.name)}  "
+                        f"[b]{j.status()}[/b]  {j.elapsed():.0f}s  "
+                        f"{escape(' '.join(j.options)) or '(default options)'}")
+                j = jobs[self._idx]
+                lines += ["", f"Log: {escape(j.log_path)}"]
+                if j.result_note:
+                    lines.append(f"[b]Result:[/b] {escape(j.result_note)}")
+                for w in j.warnings:
+                    lines.append(f"[yellow]{escape(w)}[/yellow]")
+                lines.append("")
+                lines += [escape(x) for x in j.tail(18)]
+                txt = "\n".join(lines)
+            try:
+                self.query_one("#jobs-text", Static).update(txt)
+            except Exception:
+                pass
+        def action_close(self):
+            self.dismiss(None)
+        def action_cancel_job(self):
+            if self._mgr.jobs:
+                self._mgr.jobs[self._idx].cancel()
+            self._draw()
+        def action_prev_job(self):
+            self._idx = max(0, self._idx - 1)
+            self._draw()
+        def action_next_job(self):
+            self._idx = min(len(self._mgr.jobs) - 1, self._idx + 1)
+            self._draw()
     # ------------------------------------------------------------------
     class WorkTimeReportScreen(ModalScreen):
         can_focus = True
@@ -1009,6 +1164,7 @@ if _TEXTUAL_OK:
             Binding('H', 'history_back', '< Back'),
             Binding('J', 'history_forward', 'Fwd >'),
             # Workspaces
+            Binding('ctrl+o', 'jobs', 'Jobs', show=False, priority=True),
             Binding('ctrl+w', 'new_workspace', 'New WS',
                     priority=True, show=False),
             Binding('ctrl+]', 'next_workspace', 'Next WS',
@@ -1411,20 +1567,144 @@ if _TEXTUAL_OK:
             self._top_bar_base = self._build_top_bar_base()
             self._update_top_bar_clock()
         def action_new_workspace(self):
-            def on_close(value):
-                if not value:
+            def on_close(spec):
+                if not spec:
                     return
-                path = value.strip()
-                if not path or not os.path.exists(path):
-                    self.notify(f"Path not found: {path}")
-                    return
-                self._create_workspace_from_path(path)
-            self.push_screen(
-                PromptScreen(
-                    "New workspace — binary path",
-                    "/path/to/binary.exe", ""),
-                on_close,
-            )
+                self._start_background_analysis(spec)
+            try:
+                self.push_screen(
+                    NewWorkspaceScreen(
+                        {'mode': self.session.get('mode', 'auto')
+                         if self.session.get('mode') in
+                         ('auto', 'malware', 'explore', 'analytic')
+                         else 'auto'}),
+                    on_close,
+                )
+            except Exception as e:
+                self._log_ui_error('new workspace dialog', e)
+        def _log_ui_error(self, where: str, exc: BaseException):
+            import traceback
+            try:
+                from .config import logger
+                logger.error(f"TUI error in {where}: "
+                             f"{traceback.format_exc()}")
+            except Exception:
+                pass
+            self.notify(f"Error in {where}: {type(exc).__name__}: {exc} "
+                        f"(details in reverse_analysis.log)")
+        def action_jobs(self):
+            mgr = getattr(self, '_job_mgr', None)
+            if mgr is None:
+                from .jobs import JobManager
+                mgr = self._job_mgr = JobManager()
+            self.push_screen(JobsScreen(mgr))
+        def _start_background_analysis(self, spec: Dict):
+            from .jobs import AnalysisJob, JobManager, build_command, \
+                project_root
+            path = (spec.get('path') or '').strip()
+            if not path or not os.path.isfile(path):
+                self.notify(f"File not found: {path or '(empty)'}")
+                return
+            try:
+                self._start_background_analysis_inner(spec, path)
+            except Exception as e:
+                self._log_ui_error('starting background analysis', e)
+        def _start_background_analysis_inner(self, spec: Dict, path: str):
+            from .jobs import AnalysisJob, JobManager, build_command, \
+                project_root
+            cfg = dict(self._analysis_config)
+            out_dir = cfg.get('output_dir') or './analysis_output'
+            cmd, warns = build_command(
+                path, spec.get('selected') or [], spec.get('choices') or {},
+                spec.get('extra') or '', out_dir)
+            if getattr(self, '_job_mgr', None) is None:
+                self._job_mgr = JobManager()
+            log = os.path.join(
+                out_dir, 'jobs',
+                f"{Path(path).name}-{time.strftime('%Y%m%d-%H%M%S')}.log")
+            job = AnalysisJob(
+                path=path, cmd=cmd, cwd=project_root(), log_path=log,
+                mode=(spec.get('choices') or {}).get('mode') or 'auto',
+                options=list(spec.get('selected') or []), warnings=warns)
+            ok, why = self._job_mgr.add(job)
+            if not ok:
+                self.notify(why)
+                return
+            for w in warns:
+                self.notify(w)
+            self.notify(f"Analyzing {job.name} in background "
+                        f"(Ctrl+O shows progress)")
+            if not getattr(self, '_job_timer', None):
+                self._job_timer = self.set_interval(1.0, self._poll_jobs)
+            self._update_job_subtitle()
+            try:
+                self.push_screen(JobsScreen(self._job_mgr))
+            except Exception as e:
+                self._log_ui_error('opening jobs panel', e)
+        def _update_job_subtitle(self):
+            mgr = getattr(self, '_job_mgr', None)
+            n = len(mgr.running()) if mgr else 0
+            try:
+                self.sub_title = f"{n} background analysis" + \
+                    ("" if n == 1 else "es") if n else ""
+            except Exception:
+                pass
+        def _poll_jobs(self):
+            try:
+                self._poll_jobs_inner()
+            except Exception as e:
+                self._log_ui_error('background job poll', e)
+        def _poll_jobs_inner(self):
+            from .config import logger
+            mgr = getattr(self, '_job_mgr', None)
+            if mgr is None:
+                return
+            for job in mgr.reap():
+                st = job.status()
+                logger.info(f"[bg-job] {job.name} finished: {st}")
+                if st == 'cancelled':
+                    job.result_note = "cancelled"
+                    self.notify(f"Cancelled: {job.name}")
+                    continue
+                sha = job.sha256()
+                results = None
+                rpath = None
+                try:
+                    from .storage import ReportStore
+                    store = ReportStore()
+                    if sha:
+                        rpath = store.reports_dir / f"{sha}.json"
+                        fresh = (rpath.exists() and
+                                 rpath.stat().st_mtime >= job.started - 2)
+                        if st == 'done' or fresh:
+                            results = store.load(sha)
+                        logger.info(f"[bg-job] report {rpath} fresh={fresh} "
+                                    f"loaded={bool(results)}")
+                except Exception as e:
+                    logger.error(f"[bg-job] load failed: {e}")
+                    job.result_note = f"could not load report: {e}"
+                if not results:
+                    tail = (job.tail(1) or ['?'])[0][:120]
+                    why = (f"exit {st}; no fresh saved report at {rpath}"
+                           if st != 'done' else
+                           f"finished but no saved report at {rpath}")
+                    job.result_note = f"{why}. Last log line: {tail}"
+                    self.notify(f"Analysis of {job.name} produced no "
+                                f"workspace: {job.result_note} "
+                                f"(log: {job.log_path})", timeout=30)
+                    continue
+                job.result_note = ("opened as workspace" if st == 'done' else
+                                   f"opened (process exit was {st}, "
+                                   "report found)")
+                self._ws_analysis_running = False
+                try:
+                    if isinstance(self.screen, JobsScreen):
+                        self.pop_screen()
+                except Exception:
+                    pass
+                self._finish_workspace_creation(
+                    job.path, job.mode, None, results, None)
+            self._update_job_subtitle()
         def _create_workspace_from_path(self, path: str):
             """Phase 1 runs the (minutes-long) analysis in a thread so the
             UI stays responsive; phase 2 touches widgets on the UI thread."""
@@ -1469,12 +1749,13 @@ if _TEXTUAL_OK:
                     raise error
                 if results.get('error'):
                     self.notify(f"Analysis error: {results['error']}")
-                    analyzer.quit()
+                    if analyzer is not None:
+                        analyzer.quit()
                     return
                 session = _prepare_session(results, analyzer)
                 session['mode'] = mode
                 free_gb = _detect_free_ram_gb()
-                hot = free_gb >= 1.5
+                hot = free_gb >= 1.5 and analyzer is not None
                 # Save current state before adding
                 self._record_time_for_active_workspace()
                 self._save_workspace_state(
@@ -1499,7 +1780,7 @@ if _TEXTUAL_OK:
                     stack_ratio_idx=self._stack_ratio_idx,
                     active_since=None,
                 )
-                if not hot:
+                if not hot and analyzer is not None:
                     analyzer.quit()
                 self._workspaces.append(ws)
                 self._persist_workspaces()
@@ -1509,7 +1790,7 @@ if _TEXTUAL_OK:
                 self.notify(
                     f"Workspace added: {ws.binary_name} ({mode_str})")
             except Exception as e:
-                self.notify(f"Workspace creation failed: {e}")
+                self._log_ui_error('workspace creation', e)
         def action_next_workspace(self):
             if len(self._workspaces) < 2:
                 self.notify("Only one workspace")
@@ -2371,13 +2652,22 @@ if _TEXTUAL_OK:
         # ----------------------------------------------------------
         # Basic actions
         # ----------------------------------------------------------
+        def _stop_background_jobs(self):
+            mgr = getattr(self, '_job_mgr', None)
+            if mgr is not None:
+                try:
+                    mgr.cancel_all()
+                except Exception:
+                    pass
         def action_quit(self):
             self._record_tui_time()
             self._persist_workspaces()
+            self._stop_background_jobs()
             self.exit()
         def action_quit_force(self):
             self._record_tui_time()
             self._persist_workspaces()
+            self._stop_background_jobs()
             self.exit()
         def action_help(self):
             self.push_screen(HelpScreen())
