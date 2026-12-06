@@ -398,6 +398,24 @@ def main():
                 print(f"Error: {results['error']}")
                 sys.exit(1)
             sha = ((results.get('re_context') or {}).get('hashes') or {}).get('sha256')
+            if not sha:
+                # re_context hashes come from the PE parser only; ELF/Mach-O
+                # binaries have none. Fall back to hashing the file itself so
+                # the report is saved and can be reopened (--show, TUI jobs).
+                try:
+                    import hashlib
+                    _h = hashlib.sha256()
+                    with open(args.binary_path, 'rb') as _fh:
+                        for _chunk in iter(lambda: _fh.read(1 << 20), b''):
+                            _h.update(_chunk)
+                    sha = _h.hexdigest()
+                    _rc = results.setdefault('re_context', {})
+                    if isinstance(_rc, dict):
+                        _rc.setdefault('hashes', {})
+                        if isinstance(_rc['hashes'], dict):
+                            _rc['hashes'].setdefault('sha256', sha)
+                except OSError:
+                    sha = None
             if effective_mode == 'auto':
                 verdict = (results.get('threat_analysis') or {}).get('verdict', 'NORMAL')
                 resolved = _resolve_mode('auto', sha)
