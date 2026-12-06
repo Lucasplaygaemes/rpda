@@ -796,6 +796,7 @@ ASCII markers only (`[+]`, `[ ]`, `[!]`) for maximum terminal compatibility.
 | Batch | `batch.py` — `run_batch_mode` |
 | Dynamic verification | `dynamic.py` — `DynamicMixin`, `check_safety`, `parse_memcheck_xml`, `parse_callgrind`, `determine_status` |
 | Emulation backend | `dynamic_emu.py` — `parse_speakeasy_report`, `determine_status_emu`, `_worker` |
+| Background analyses (TUI) | `jobs.py` — `build_command`, `AnalysisJob`, `JobManager`; `tui.py` — `NewWorkspaceScreen`, `JobsScreen` |
 | Vulnerability section | `vulnreport.py` — `build`, `render_text`, `render_markdown` |
 | Report → Markdown | `mdformat.py` — `report_to_markdown` |
 | Corpus regression | `tools/corpus.py` |

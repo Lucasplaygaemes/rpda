@@ -286,6 +286,18 @@ Inside:
   sandbox, scenarios) and a per-finding result table
 - Function detail shows a *Dynamic verification* block when available
 
+### 4.2b New workspace in the background
+
+`Ctrl+W` opens a dialog: binary path, check-boxes (dynamic verification, explain, YARA, harnesses, Ghidra,
+LLM, skip threat/playbooks/decrypt/attack chain, do not suppress), mode, limits profile, max functions,
+dynamic backend/argv/seed files, and a free-text field for any other rpda argument (e.g. `--rules ./rules`).
+Start with the button or `Ctrl+S`. The analysis runs in a **separate process** (the TUI never freezes); the
+sub-title shows how many are running and `Ctrl+O` opens the jobs panel (status, log tail, `[`/`]` switch,
+`c` cancel). When it finishes, the report is loaded as a new workspace. Not allowed in this dialog:
+`--tui --batch --show --history --search* --worktime --no-save --compare --emulate`. Logs go to
+`<output-dir>/jobs/`. Up to 2 analyses run at once; running jobs are cancelled when you quit.
+The new workspace is loaded from the saved report (cold); press `Ctrl+L` to attach a live analyzer.
+
 ### 4.3 Editor round-trip
 
 1. Select a function in TUI

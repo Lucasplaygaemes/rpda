@@ -50,6 +50,20 @@ rerunning system setup:
 ./.venv/bin/python -m pip install pyyaml textual
 ```
 
+`--full` installs **everything RPDA can use**:
+
+| Category | Installed |
+| --- | --- |
+| System (apt/dnf/pacman) | `valgrind`, `bubblewrap`, `gdb`, `libfuzzy` + Python headers (for ssdeep) |
+| Python (`requirements-full.txt`) | `PyYAML`, `textual`, `psutil` |
+| Python, best-effort (`requirements-optional.txt`) | `speakeasy-emulator` (PE emulation), `ssdeep` (a failed build only disables that feature) |
+| Radare2 plugins | `r2ghidra`, `r2dec` |
+
+At the end it prints a verification table (radare2, r2dec/r2ghidra, valgrind, bwrap and whether bwrap can
+really sandbox, r2pipe, dnfile/dncil, PyYAML, textual, psutil, speakeasy, ssdeep). On Ubuntu 24.04+ AppArmor may
+block bwrap's user namespaces; the installer prints the sysctl to allow it but never changes it for you.
+Docker (optional sandbox) is not installed automatically.
+
 The local LLM endpoint is not installed by either mode; configure one
 separately if you want to use `-L`. Full mode installs r2ghidra for the
 Radare2 version built by the installer; it does not install the separate
