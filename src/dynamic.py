@@ -51,6 +51,8 @@ class DynamicConfig:
     docker_image: str = "rpda-valgrind"
     memory_mb: int = 1024               # docker only
     keep_workdir: bool = False
+    emu_deep: bool = True          # emulation: call suspicious functions when the main run stops early
+    emu_max_targets: int = 6
     base_override: Optional[int] = None
     backend: str = "auto"               # auto | valgrind | emulate
 
@@ -577,6 +579,7 @@ class DynamicMixin:
         return summary
 
     _emu_runner: Optional[Callable] = None   # tests may inject: (path, cfg, work, kind) -> dict
+    _emu_deep_runner: Optional[Callable] = None   # (path, cfg, work, kind, targets) -> dict
 
     def _dyn_run_emulation(self, results: Dict, cfg: DynamicConfig, summary: Dict, kind: str):
         from . import dynamic_emu as E
@@ -590,7 +593,8 @@ class DynamicMixin:
         work = tempfile.mkdtemp(prefix="rpda_emu_")
         try:
             os.chmod(work, 0o700)
-            target = os.path.join(work, "target.bin")
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(self.binary_path)) or "target.bin"
+            target = os.path.join(work, safe)       # keep the real name: samples may check it
             shutil.copy2(self.binary_path, target)
             runner = self._emu_runner or self._emu_subprocess
             data = runner(target, cfg, work, emu_kind)
@@ -603,7 +607,52 @@ class DynamicMixin:
                 summary["reason"] = data.get("error") or "emulator produced no report"
                 self._dyn_mark_all(results, "NOT_RUN", summary["reason"])
                 return summary
+            try:    # keep the raw emulator report for schema debugging
+                import json as _j
+                d = os.path.expanduser("~/.rpda"); os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "emu_report.json"), "w") as fh:
+                    _j.dump(data["report"], fh, indent=1, default=str)
+                summary["emu_report_path"] = os.path.join(d, "emu_report.json")
+            except Exception:
+                pass
             trace = E.parse_speakeasy_report(data["report"])
+            source = "report"
+            if not trace.calls and data.get("log"):
+                logtrace = E.parse_speakeasy_log(data["log"])
+                if logtrace.calls:
+                    trace, source = logtrace, "log"
+                    trace.errors = trace.errors or []
+            warn0 = E.coverage_warning(trace)
+            deep_info: List[Dict] = []
+            if warn0 and cfg.emu_deep and source == "report":
+                targets = E.select_call_targets(results.get("functions") or [], cfg.emu_max_targets)
+                if targets:
+                    try:
+                        dd = (self._emu_deep_runner or self._emu_deep_subprocess)(
+                            target, cfg, work, emu_kind, targets)
+                    except Exception as e:      # a deep-pass failure never breaks the main result
+                        dd = {"passes": [], "error": f"{type(e).__name__}: {e}"}
+                    segs = E.split_deep_log(dd.get("log", ""))
+                    for ps in dd.get("passes", []):
+                        if ps.get("report"):
+                            sub = E.parse_speakeasy_report(ps["report"])
+                            src = "report"
+                            if not sub.calls and segs.get(ps["label"]):
+                                lt = E.parse_speakeasy_log(segs[ps["label"]])
+                                if lt.calls:
+                                    sub, src = lt, "log"
+                            info_d = E.merge_trace(trace, sub, ps["label"])
+                            info_d["source"] = src
+                            if not sub.calls:
+                                info_d["diag"] = E.deep_diag(ps["report"]) + (
+                                    f"; call error: {ps['error']}" if ps.get("error") else "")
+                            deep_info.append(info_d)
+                        else:
+                            deep_info.append({"label": ps.get("label", "?"), "api_calls": 0, "fault": False,
+                                              "ok": False, "error": (ps.get("error") or "no report")[:120]})
+                    if not dd.get("passes") and dd.get("error"):
+                        deep_info.append({"label": "deep", "api_calls": 0, "fault": False,
+                                          "ok": False, "error": dd["error"][:120]})
             info = E.pe_info(self.binary_path)
             loaded = data.get("base")
             delta = (loaded - info["image_base"]) if (loaded is not None
@@ -616,6 +665,28 @@ class DynamicMixin:
             if data.get("error"):
                 summary["reason"] = "partial: " + data["error"]
             summary["emulation"] = E.summarize_trace(trace)
+            summary["emulation"]["source"] = source
+            if deep_info:
+                good = [d for d in deep_info if d["ok"]]
+                extra = sum(d["api_calls"] for d in good)
+                summary["emulation"]["deep_passes"] = deep_info
+                summary["emulation"]["coverage_warning"] = (
+                    f"{warn0}; deep pass: {len(good)}/{len(deep_info)} function(s) called directly, "
+                    f"+{extra} API call(s)")
+            cap = (((results.get("re_context") or {}).get("program_identity") or {})
+                   .get("capability_evidence") or {})
+            summary["emulation"]["cross_check"] = E.cross_check(cap, trace)
+            if source == "log":
+                summary["emulation"]["note"] = ("JSON report schema not recognised "
+                    "(keys: %s); trace rebuilt from the emulator log"
+                    % ", ".join(sorted(map(str, (data["report"] or {}).keys()))[:12]))
+            elif not trace.calls:
+                rep = data["report"] or {}
+                first = (rep.get("runs") or rep.get("entry_points") or [None])[0]
+                fk = sorted(map(str, first.keys()))[:14] if isinstance(first, dict) else []
+                summary["emulation"]["note"] = (
+                    "no API calls recorded (report keys: %s; first run keys: %s)"
+                    % (", ".join(sorted(map(str, rep.keys()))[:12]), ", ".join(fk) or "n/a"))
             funcs = results.get("functions") or []
             if isinstance(funcs, dict):
                 funcs = list(funcs.values())
@@ -646,17 +717,60 @@ class DynamicMixin:
                 shutil.rmtree(work, ignore_errors=True)
         return summary
 
+    def _emu_deep_subprocess(self, target: str, cfg: DynamicConfig, work: str, emu_kind: str,
+                             targets: List[int]) -> Dict:
+        import json as _json
+        import sys as _sys
+        tfile = os.path.join(work, "targets.json")
+        out = os.path.join(work, "deep.json")
+        with open(tfile, "w") as fh:
+            _json.dump([int(x) for x in targets], fh)
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dynamic_emu.py")
+        inner = [_sys.executable, "-I", script, target, out, str(max(5, cfg.timeout - 5)), tfile]
+        cmd = sandbox_prefix(emu_kind, work, cfg, inner)
+        run_command(cmd, work, None, cfg, os.path.join(work, "deep.out"), os.path.join(work, "deep.err"))
+        logtxt = ""
+        for fn in ("deep.err", "deep.out"):
+            try:
+                with open(os.path.join(work, fn), errors="replace") as fh:
+                    logtxt += fh.read(600000) + "\n"
+            except OSError:
+                pass
+        try:
+            with open(out) as fh:
+                res = _json.load(fh)
+        except (OSError, ValueError):
+            return {"passes": [], "error": "deep pass produced no result", "log": logtxt}
+        res["log"] = logtxt
+        try:    # raw deep reports next to the main one, for schema debugging
+            d = os.path.expanduser("~/.rpda"); os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "emu_deep.json"), "w") as fh:
+                _json.dump({k: v for k, v in res.items() if k != "log"}, fh, indent=1, default=str)
+        except Exception:
+            pass
+        return res
+
     def _emu_subprocess(self, target: str, cfg: DynamicConfig, work: str, emu_kind: str) -> Dict:
         import json as _json
         import sys as _sys
         out = os.path.join(work, "report.json")
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        pkg = os.path.basename(os.path.dirname(os.path.abspath(__file__)))
-        inner = [_sys.executable, "-m", f"{pkg}.dynamic_emu", target, out, str(max(5, cfg.timeout - 5))]
+        # Run the worker as a standalone script in isolated mode (-I): importing
+        # the rpda package would open reverse_analysis.log (read-only inside the
+        # sandbox) and put src/ on sys.path where it could shadow modules.
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dynamic_emu.py")
+        inner = [_sys.executable, "-I", script, target, out, str(max(5, cfg.timeout - 5))]
         cmd = sandbox_prefix(emu_kind, work, cfg, inner)
-        code, timed, err = run_command(cmd, root, None, cfg, os.path.join(work, "emu.out"),
+        code, timed, err = run_command(cmd, work, None, cfg, os.path.join(work, "emu.out"),
                                        os.path.join(work, "emu.err"))
         data: Dict = {"timed_out": timed}
+        logtxt = ""
+        for fn in ("emu.err", "emu.out"):
+            try:
+                with open(os.path.join(work, fn), errors="replace") as fh:
+                    logtxt += fh.read(400000) + "\n"
+            except OSError:
+                pass
+        data["log"] = logtxt
         try:
             with open(out) as fh:
                 data.update(_json.load(fh))
@@ -664,7 +778,8 @@ class DynamicMixin:
             tail = ""
             try:
                 with open(os.path.join(work, "emu.err"), errors="replace") as fh:
-                    tail = fh.read()[-300:]
+                    lines = [l.strip() for l in fh.read().splitlines() if l.strip()]
+                    tail = lines[-1][:200] if lines else ""
             except OSError:
                 pass
             data["error"] = err or ("timeout" if timed else f"worker failed (exit {code}) {tail}".strip())
