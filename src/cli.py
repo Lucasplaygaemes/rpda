@@ -198,6 +198,8 @@ def main():
                     help="seed input file (repeatable); use @@ in --dynamic-args as its path")
     dg.add_argument("--dynamic-args", default="", help="extra argv (shlex-split, @@ = input file)")
     dg.add_argument("--dynamic-no-mutations", action="store_true")
+    dg.add_argument("--dynamic-no-deep", action="store_true",
+                    help="Emulation: do not call suspicious functions directly after an early stop")
     dg.add_argument("--dynamic-max-scenarios", type=int, default=8)
     dg.add_argument("--dynamic-image", default="rpda-valgrind", help="docker image with valgrind")
     dg.add_argument("--dynamic-base", default=None, help="override load base (hex)")
@@ -436,6 +438,7 @@ def main():
                     args=shlex.split(args.dynamic_args),
                     mutations=not args.dynamic_no_mutations,
                     max_scenarios=args.dynamic_max_scenarios,
+                    emu_deep=not args.dynamic_no_deep,
                     docker_image=args.dynamic_image,
                     base_override=int(args.dynamic_base, 16) if args.dynamic_base else None)
                 def _ask(msg):
