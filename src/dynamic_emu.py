@@ -129,6 +129,53 @@ class EmuTrace:
     registry: List[str] = field(default_factory=list)
     network: List[str] = field(default_factory=list)
     base: Optional[int] = None
+    events: List[Dict] = field(default_factory=list)     # non-API events (process_create, mem_alloc...)
+    extras: Dict[str, List[str]] = field(default_factory=dict)  # dynamic_code, dropped_files, accesses...
+
+
+def _compact(d, limit: int = 160) -> str:
+    """Short, schema-agnostic one-line view of an event/record."""
+    if isinstance(d, dict):
+        parts = []
+        for k, v in d.items():
+            if k in ("pos", "tick", "tid", "pid") and not isinstance(v, (str, int)):
+                continue
+            if isinstance(v, (dict, list)):
+                v = _compact(v, 60)
+            parts.append(f"{k}={v}")
+        out = ", ".join(parts)
+    elif isinstance(d, list):
+        out = "[" + ", ".join(_compact(x, 40) for x in d[:4]) + ("…" if len(d) > 4 else "") + "]"
+    else:
+        out = str(d)
+    return out if len(out) <= limit else out[:limit - 1] + "…"
+
+
+_EXTRA_KEYS = ("dynamic_code", "dropped_files", "accesses", "memory", "coverage")
+
+
+def _collect_run_extras(ep: Dict, t: "EmuTrace", label: str) -> None:
+    for e in ep.get("events") or []:
+        if isinstance(e, dict) and e.get("event") not in (None, "api"):
+            d = {k: v for k, v in e.items() if k not in ("event", "pos")}
+            pc = _event_pc(e)
+            t.events.append({"kind": str(e["event"]), "pc": pc, "detail": _compact(d), "ep": label,
+                             "fields": {k: str(v)[:120] for k, v in d.items()
+                                        if not isinstance(v, (dict, list))}})
+    for key in _EXTRA_KEYS:
+        v = ep.get(key)
+        if not v:
+            continue
+        items = []
+        if isinstance(v, list):
+            items = [_compact(x) for x in v]
+        elif isinstance(v, dict):
+            for k2, v2 in v.items():
+                if v2:
+                    items.append(f"{k2}: " + (f"{len(v2)} item(s) " + _compact(v2[:3], 120)
+                                              if isinstance(v2, list) else _compact(v2, 120)))
+        if items:
+            t.extras.setdefault(key, []).extend(f"[{label}] {x}" for x in items)
 
 
 def _int(x) -> Optional[int]:
@@ -144,18 +191,77 @@ def _s(x) -> str:
     return x if isinstance(x, str) else json.dumps(x, default=str)
 
 
+_PC_KEYS = ("pc", "address", "addr", "caller", "ip")
+_NAME_KEYS = ("api_name", "api", "name_of_api")
+_ARG_KEYS = ("args", "arguments", "params")
+_RET_KEYS = ("ret_val", "ret", "return_value", "retval")
+
+
+def _first(d: Dict, keys):
+    for k in keys:
+        if k in d:
+            return d[k]
+    return None
+
+
+def _fmt_arg(x) -> str:
+    if isinstance(x, dict) and ("display" in x or "value" in x):
+        v = x.get("display", x.get("value"))
+        if isinstance(v, (dict, list)):
+            v = _compact(v, 200)
+        return (f"{x['name']}={v}" if x.get("name") else str(v))[:200]
+    return _s(x)[:200]
+
+
+def _event_pc(d: Dict):
+    pc = _int(_first(d, _PC_KEYS))
+    if pc is None and isinstance(d.get("pos"), dict):
+        pc = _int(d["pos"].get("pc"))
+    return pc
+
+
+def _walk_api_records(obj, t: "EmuTrace", ep: str, depth: int = 0) -> None:
+    """Schema-independent: any dict with an API-name key and a pc-like key."""
+    if depth > 8:
+        return
+    if isinstance(obj, dict):
+        name = _first(obj, _NAME_KEYS)
+        pc = _event_pc(obj)
+        if isinstance(name, str) and name and pc is not None:
+            args = _first(obj, _ARG_KEYS) or []
+            if not isinstance(args, list):
+                args = [args]
+            ret = _first(obj, _RET_KEYS)
+            t.calls.append(ApiCall(pc, name, [_fmt_arg(x) for x in args][:8],
+                                   None if ret is None else _s(ret), ep))
+            return
+        label = ep
+        if "ep_type" in obj or "start_addr" in obj or "start_address" in obj:
+            label = (f"{obj.get('ep_type') or obj.get('type', '?')}@"
+                     f"{obj.get('start_addr') or obj.get('start_address', '?')}")
+        for v in obj.values():
+            _walk_api_records(v, t, label, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_api_records(v, t, ep, depth + 1)
+
+
 def parse_speakeasy_report(report: Dict) -> EmuTrace:
     """Tolerant parser for the Speakeasy report (schema differs by version)."""
     t = EmuTrace()
     if not isinstance(report, dict):
         return t
-    eps = report.get("entry_points") or []
+    eps = report.get("entry_points") or report.get("runs") or []
     t.entry_points = len(eps)
     for ep in eps:
         if not isinstance(ep, dict):
             continue
-        label = f"{ep.get('ep_type', '?')}@{ep.get('start_addr', '?')}"
-        t.instr_count += _int(ep.get("instr_count")) or 0
+        label = (f"{ep.get('ep_type') or ep.get('type', '?')}@"
+                 f"{ep.get('start_addr') or ep.get('start_address', '?')}")
+        t.instr_count += _int(ep.get("instr_count") or ep.get("instruction_count")) or 0
+        if not ep.get("apis") and isinstance(ep.get("events"), list):
+            _walk_api_records(ep["events"], t, label)
+        _collect_run_extras(ep, t, label)
         for a in ep.get("apis") or []:
             pc = _int(a.get("pc"))
             if pc is None:
@@ -182,7 +288,110 @@ def parse_speakeasy_report(report: Dict) -> EmuTrace:
             for dn in net.get("dns") or []:
                 if isinstance(dn, dict):
                     t.network.append(f"dns {dn.get('query', '?')}")
+    if not t.calls:
+        # Unknown schema: harvest any record that looks like an API call.
+        _walk_api_records(report, t, "?")
+        if not t.entry_points:
+            t.entry_points = 1 if t.calls else 0
     return t
+
+
+# Behaviour rules: (id, severity, title, api regex, optional arg regex)
+_BEHAVIOR_RULES = [
+    ("PROC_ELEVATED", "high", "Launches a process requesting elevation (runas)",
+     r"shellexecute|createprocess|winexec", r"\brunas\b"),
+    ("INJECTION", "high", "Process/thread injection primitives",
+     r"writeprocessmemory|createremotethread|queueuserapc|setthreadcontext|ntmapviewofsection|"
+     r"ntunmapviewofsection|rtlcreateuserthread", None),
+    ("EXEC_MEMORY", "high", "Allocates/changes memory as executable",
+     r"virtualalloc|virtualprotect|ntallocatevirtualmemory|ntprotectvirtualmemory", r"execute"),
+    ("DOWNLOAD", "high", "Downloads content from the network",
+     r"urldownloadtofile|internetopenurl|internetreadfile|httpsendrequest|winhttpsendrequest", None),
+    ("PERSISTENCE", "high", "Creates services/scheduled persistence or Run keys",
+     r"createservice|regsetvalue|regcreatekey", r"run|service|schedule|\.exe"),
+    ("PROC_CREATE", "medium", "Starts another process",
+     r"shellexecute|createprocess|winexec|ntcreateuserprocess", None),
+    ("NETWORK", "medium", "Network activity",
+     r"wsastartup|^connect$|^send$|^recv$|internetopen|internetconnect|gethostbyname|getaddrinfo|"
+     r"winhttpopen|winhttpconnect|socket$", None),
+    ("ANTI_DEBUG", "medium", "Anti-debugging / analysis checks",
+     r"isdebuggerpresent|checkremotedebuggerpresent|ntqueryinformationprocess|outputdebugstring|"
+     r"ntsetinformationthread", None),
+    ("FILE_DROP", "medium", "Creates/overwrites files for writing",
+     r"^createfile[aw]?$", r"generic_write|file_append_data|create_always|create_new|truncate_existing"),
+    ("FILE_DROP", "medium", "Copies/moves files to an executable name",
+     r"movefile|copyfile", r"\.(exe|dll|bat|ps1|vbs|sys)\b"),
+    ("DYN_RESOLVE", "low", "Resolves APIs dynamically at runtime",
+     r"^getprocaddress$|^ldrgetprocedureaddress$", None),
+]
+
+
+def detect_behaviors(t: "EmuTrace") -> List[Dict]:
+    """Rule-based behaviour flags over the emulated trace. Heuristics, not verdicts."""
+    out: Dict[str, Dict] = {}
+
+    def add(bid, sev, title, ev):
+        e = out.setdefault(bid, {"id": bid, "severity": sev, "title": title, "evidence": []})
+        if ev not in e["evidence"] and len(e["evidence"]) < 6:
+            e["evidence"].append(ev)
+
+    for c in t.calls:
+        name = norm_api(c.api)
+        blob = " ".join(c.args).lower()
+        for bid, sev, title, rx_api, rx_arg in _BEHAVIOR_RULES:
+            if re.search(rx_api, name) and (rx_arg is None or re.search(rx_arg, blob)):
+                add(bid, sev, title, f"{c.pc:#x} {c.api}({'; '.join(c.args)[:140]})")
+    for e in t.events:
+        if e["kind"] == "process_create":
+            add("PROC_CREATE", "medium", "Starts another process", f"process_create: {e['detail'][:160]}")
+    if t.extras.get("dynamic_code"):
+        add("DYNAMIC_CODE", "high", "Executes code generated at runtime", t.extras["dynamic_code"][0][:160])
+    if t.extras.get("dropped_files"):
+        add("FILE_DROP", "high", "Drops files to disk", t.extras["dropped_files"][0][:160])
+    for r in t.registry[:3]:
+        if re.search(r"\\run|services|winlogon", r, re.I):
+            add("PERSISTENCE", "high", "Creates services/scheduled persistence or Run keys", f"registry: {r[:140]}")
+    order = {"high": 0, "medium": 1, "low": 2}
+    return sorted(out.values(), key=lambda b: (order[b["severity"]], b["id"]))
+
+
+def _faults(t: "EmuTrace") -> List[Dict]:
+    """Emulator faults, enriched with the matching 'exception' event (instruction, code, eip)."""
+    exc = [e for e in t.events if e["kind"] == "exception"]
+    out = []
+    for i, err in enumerate(t.errors):
+        err = dict(err)
+        if exc and not err.get("instr"):
+            f = exc[min(i, len(exc) - 1)]["fields"]
+            err["instr"] = f.get("instruction", "")
+            err["code"] = f.get("exception_code", "")
+            err["handler"] = f.get("handler_address", "")
+        out.append(err)
+    if not out:
+        for e in exc:
+            f = e["fields"]
+            out.append({"type": "exception", "instr": f.get("instruction", ""),
+                        "code": f.get("exception_code", ""), "handler": f.get("handler_address", ""),
+                        "pc": e.get("pc")})
+    return out
+
+
+def coverage_warning(t: "EmuTrace") -> str:
+    """One-line warning when emulation stopped on a fault (empty string if it ended normally)."""
+    faults = _faults(t)
+    if not faults:
+        return ""
+    f = faults[0]
+    where = ""
+    for e in t.events:
+        if e["kind"] == "exception":
+            m = re.search(r"eip=(0x[0-9a-fA-F]+)", e["detail"])
+            if m:
+                where = m.group(1)
+            break
+    where = where or (f"{f['pc']:#x}" if isinstance(f.get("pc"), int) else "?")
+    return (f"INCOMPLETE COVERAGE: emulation stopped at {where} ({f.get('type')}) after "
+            f"{len(t.calls)} API call(s); later behaviour was NOT observed")
 
 
 def summarize_trace(t: EmuTrace) -> Dict:
@@ -196,9 +405,41 @@ def summarize_trace(t: EmuTrace) -> Dict:
     return {"api_calls": len(t.calls), "entry_points": t.entry_points,
             "instructions": t.instr_count,
             "categories": dict(cats),
-            "top_apis": apis.most_common(12),
-            "errors": t.errors[:10], "files": t.files[:20],
+            "top_apis": apis.most_common(60),
+            "timeline": [{"pc": c.pc, "api": c.api, "args": c.args[:6], "ret": c.ret}
+                         for c in t.calls[:80]],
+            "behaviors": detect_behaviors(t),
+            "coverage_warning": coverage_warning(t),
+            "events": t.events[:30],
+            "event_counts": dict(Counter(e["kind"] for e in t.events)),
+            "extras": {k: v[:10] for k, v in t.extras.items()},
+            "errors": _faults(t)[:10], "files": t.files[:20],
             "registry": t.registry[:20], "network": t.network[:20]}
+
+
+_LOG_API = re.compile(r"(0x[0-9a-fA-F]+): '([A-Za-z0-9_.@$?]+)\((.*)\)' -> (\S+)")
+_LOG_EXEC = re.compile(r"\* exec: (\S+)")
+
+
+def parse_speakeasy_log(text: str) -> EmuTrace:
+    """Fallback: rebuild the API trace from Speakeasy's own log lines, e.g.
+    0x4039b8: 'shell32.ShellExecuteA(hwnd: 0x0, lpFile: "x")' -> 0x21
+    Independent of the JSON report schema."""
+    t = EmuTrace()
+    ep = "?"
+    for line in (text or "").splitlines():
+        m = _LOG_EXEC.search(line)
+        if m:
+            ep = m.group(1)
+            t.entry_points += 1
+            continue
+        m = _LOG_API.search(line)
+        if not m:
+            continue
+        pc = int(m.group(1), 16)
+        t.calls.append(ApiCall(pc, m.group(2), [m.group(3)[:200]] if m.group(3) else [],
+                               m.group(4), ep))
+    return t
 
 
 # --------------------------------------------------------------- correlation
@@ -233,9 +474,247 @@ def determine_status_emu(vuln, func_lo: int, func_hi: int, trace: Optional[EmuTr
 
 
 # --------------------------------------------------------------- worker
+def _to_plain(r):
+    """Normalise whatever a Speakeasy version returns into plain dict/list."""
+    if isinstance(r, (bytes, bytearray)):
+        r = r.decode("utf-8", "replace")
+    if isinstance(r, str):
+        try:
+            return json.loads(r)
+        except ValueError:
+            return None
+    if isinstance(r, (dict, list)):
+        return r
+    for name in ("model_dump", "to_dict", "dict", "as_dict"):
+        fn = getattr(r, name, None)
+        if callable(fn):
+            try:
+                return _to_plain(fn())
+            except Exception:
+                continue
+    try:
+        return json.loads(json.dumps(vars(r), default=str))
+    except Exception:
+        return None
+
+
+def _extract_report(se):
+    for name in ("get_json_report", "get_report"):
+        fn = getattr(se, name, None)
+        if not callable(fn):
+            continue
+        try:
+            d = _to_plain(fn())
+        except Exception:
+            continue
+        if d:
+            return d
+    return None
+
+
+def _call_supported(fn, *args, **kwargs):
+    """Call fn with only the keyword arguments its signature accepts, so the
+    worker survives Speakeasy API differences between versions."""
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters
+        if not any(p.kind == p.VAR_KEYWORD for p in params.values()):
+            kwargs = {k: v for k, v in kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        pass
+    return fn(*args, **kwargs)
+
+
+# ------------------------------------------------ deep pass + static/dynamic cross-check
+_MAIN_RX = re.compile(r"(^|[._])(w?main|w?winmain|dllmain|_?start)$", re.I)
+
+
+def _addr_of(x) -> Optional[int]:
+    if isinstance(x, dict):
+        x = x.get("address", x.get("addr"))
+    else:
+        x = getattr(x, "address", None)
+    return _int(x)
+
+
+def _field(f, name, default=None):
+    return f.get(name, default) if isinstance(f, dict) else getattr(f, name, default)
+
+
+def select_call_targets(functions, limit: int = 6) -> List[int]:
+    """Functions worth calling directly when the normal run stopped early: main-like
+    entries first, then the functions that call the most distinct suspicious imports."""
+    sus = [r[3] for r in _BEHAVIOR_RULES if r[0] in
+           ("INJECTION", "DOWNLOAD", "PERSISTENCE", "PROC_CREATE", "PROC_ELEVATED", "NETWORK")]
+    rx = re.compile("|".join(f"(?:{x})" for x in sus))
+    scored = []
+    for f in functions or []:
+        addr = _addr_of(f)
+        if not addr:
+            continue
+        name = str(_field(f, "name", "") or "")
+        callees = {norm_api(str(c)) for c in ((_field(f, "calls", []) or [])
+                                              + (_field(f, "imports", []) or []))}
+        hits = sum(1 for c in callees if c and rx.search(c))
+        is_main = bool(_MAIN_RX.search(name))
+        if hits or is_main:
+            scored.append((0 if is_main else 1, -hits, addr))
+    scored.sort()
+    out: List[int] = []
+    for _m, _h, a in scored:
+        if a not in out:
+            out.append(a)
+        if len(out) >= max(1, limit):
+            break
+    if len(out) < limit:       # fill up with the busiest application functions (not CRT/library)
+        rest = []
+        for f in functions or []:
+            a = _addr_of(f)
+            if not a or a in out or _field(f, "origin", "unknown") in ("crt", "framework", "library"):
+                continue
+            if not _field(f, "reachable", True):
+                continue
+            n = len(_field(f, "calls", []) or []) + len(_field(f, "imports", []) or [])
+            if n:
+                rest.append((-n, a))
+        rest.sort()
+        out += [a for _n, a in rest[:limit - len(out)]]
+    return out
+
+
+def merge_trace(main: "EmuTrace", sub: "EmuTrace", label: str) -> Dict:
+    """Fold a deep-pass trace into the main trace; returns a small per-pass summary."""
+    for c in sub.calls:
+        c.ep = label
+    main.calls.extend(sub.calls)
+    for e in sub.events:
+        e["ep"] = label
+    main.events.extend(sub.events)
+    for k, v in sub.extras.items():
+        main.extras.setdefault(k, []).extend(v)
+    main.errors.extend(sub.errors)
+    main.entry_points += max(1, sub.entry_points)
+    main.instr_count += sub.instr_count
+    main.files += sub.files; main.registry += sub.registry; main.network += sub.network
+    return {"label": label, "api_calls": len(sub.calls),
+            "fault": bool(_faults(sub)), "ok": True, "error": ""}
+
+
+def cross_check(capabilities: Dict[str, List[str]], t: "EmuTrace") -> Dict:
+    """Imported capability families (static) vs APIs actually observed in emulation."""
+    seen = {norm_api(c.api) for c in t.calls}
+    rows = []
+    for fam, apis in sorted((capabilities or {}).items()):
+        imported = sorted({str(a) for a in apis})
+        obs = [a for a in imported if norm_api(a) in seen]
+        rows.append({"family": fam, "imported": len(imported), "observed": obs,
+                     "missing": [a for a in imported if a not in obs]})
+    resolved = []
+    for c in t.calls:
+        if norm_api(c.api) in ("getprocaddress", "ldrgetprocedureaddress"):
+            for a in c.args:
+                m = re.match(r"lpProcName=(.+)$", a)
+                if m and not m.group(1).startswith("0x") and m.group(1) not in resolved:
+                    resolved.append(m.group(1))
+    total_i = sum(r["imported"] for r in rows)
+    total_o = sum(len(r["observed"]) for r in rows)
+    return {"families": rows, "imported_total": total_i, "observed_total": total_o,
+            "resolved_at_runtime": resolved[:40]}
+
+
+def split_deep_log(text: str) -> Dict[str, str]:
+    """stderr of the deep worker -> {label: log segment} using the RPDA-TARGET markers."""
+    out: Dict[str, List[str]] = {}
+    cur = None
+    for line in (text or "").splitlines():
+        m = re.match(r"RPDA-TARGET (\S+)", line)
+        if m:
+            cur = m.group(1); out[cur] = []
+        elif cur is not None:
+            out[cur].append(line)
+    return {k: "\n".join(v) for k, v in out.items()}
+
+
+def deep_diag(report) -> str:
+    """Why did a deep pass see nothing? Short, schema-agnostic summary of its report."""
+    if not isinstance(report, dict):
+        return "no report"
+    runs = report.get("runs") or report.get("entry_points") or []
+    kinds = Counter()
+    for r in runs if isinstance(runs, list) else []:
+        for e in (r.get("events") or []) if isinstance(r, dict) else []:
+            if isinstance(e, dict):
+                kinds[str(e.get("event", "?"))] += 1
+    first = runs[0] if isinstance(runs, list) and runs and isinstance(runs[0], dict) else {}
+    return (f"report has {len(runs) if isinstance(runs, list) else '?'} run(s), events={dict(kinds) or '{}'}, "
+            f"api_call_count={first.get('api_call_count', '?')}, ret={first.get('return_value', '?')}, "
+            f"errors={report.get('errors') or []}")[:300]
+
+
+def _worker_deep(path: str, out: str, timeout: int, targets_path: str) -> int:
+    """Fresh emulator per target: load the image and call the function directly."""
+    import signal
+    import logging
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format="%(asctime)s - %(levelname)s - %(message)s")
+    result = {"ok": False, "error": "", "passes": []}
+    try:
+        with open(targets_path) as fh:
+            targets = [int(x) for x in json.load(fh)][:12]
+    except Exception as e:
+        result["error"] = f"bad targets: {e}"
+        targets = []
+    per = max(3, int(timeout) // max(1, len(targets)))
+    image_base = pe_info(path).get("image_base")
+
+    def _alarm(*_a):
+        raise TimeoutError("emulation timeout")
+    try:
+        signal.signal(signal.SIGALRM, _alarm)
+    except (ValueError, AttributeError):
+        pass
+    try:
+        import speakeasy  # type: ignore
+    except BaseException as e:
+        result["error"] = f"{type(e).__name__}: {e}"
+        targets = []
+    for addr in targets:
+        ps = {"label": f"call@{addr:#x}", "ok": False, "error": "", "report": None, "base": None}
+        se = None
+        try:
+            sys.stderr.write(f"RPDA-TARGET {ps['label']}\n"); sys.stderr.flush()
+            signal.alarm(per)
+            se = _call_supported(speakeasy.Speakeasy, logger=None)
+            module = se.load_module(path)
+            base = int(module.get_base())
+            ps["base"] = base
+            target = addr + ((base - image_base) if image_base is not None else 0)
+            _call_supported(se.call, target, [])
+            ps["ok"] = True
+        except BaseException as e:
+            ps["error"] = f"{type(e).__name__}: {e}"
+        try:
+            signal.alarm(0)
+        except Exception:
+            pass
+        try:
+            if se is not None:
+                ps["report"] = _extract_report(se)
+        except BaseException as e:
+            ps["error"] = (ps["error"] + f"; report: {type(e).__name__}: {e}").strip("; ")
+        result["passes"].append(ps)
+    result["ok"] = any(p["report"] for p in result["passes"])
+    with open(out, "w") as fh:
+        json.dump(result, fh, default=str)
+    return 0 if result["ok"] else 2
+
+
 def _worker(path: str, out: str, timeout: int) -> int:
     """Run inside a subprocess: emulate and dump the report as JSON."""
     import signal
+    import logging
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format="%(asctime)s - %(levelname)s - %(message)s")
     result = {"ok": False, "error": "", "report": None, "base": None}
     se = None
     module = None
@@ -249,13 +728,13 @@ def _worker(path: str, out: str, timeout: int) -> int:
         pass
     try:
         import speakeasy  # type: ignore
-        se = speakeasy.Speakeasy(logger=None)
+        se = _call_supported(speakeasy.Speakeasy, logger=None)
         module = se.load_module(path)
         try:
             result["base"] = int(module.get_base())
         except Exception:
             pass
-        se.run_module(module, all_entrypoints=True)
+        _call_supported(se.run_module, module, all_entrypoints=True)
         result["ok"] = True
     except BaseException as e:  # keep partial report on any failure
         result["error"] = f"{type(e).__name__}: {e}"
@@ -265,7 +744,7 @@ def _worker(path: str, out: str, timeout: int) -> int:
         pass
     try:
         if se is not None:
-            result["report"] = se.get_report()
+            result["report"] = _extract_report(se)
     except BaseException as e:
         result["error"] = (result["error"] + f"; report: {type(e).__name__}: {e}").strip("; ")
     with open(out, "w") as fh:
@@ -274,4 +753,9 @@ def _worker(path: str, out: str, timeout: int) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 5:
+        sys.exit(_worker_deep(sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]))
+    if len(sys.argv) != 4:
+        sys.stderr.write("internal worker: dynamic_emu.py <pe-file> <out.json> <timeout> [targets.json]\n")
+        sys.exit(64)
     sys.exit(_worker(sys.argv[1], sys.argv[2], int(sys.argv[3])))
