@@ -655,6 +655,8 @@ class DynamicMixin:
                                           "ok": False, "error": dd["error"][:120]})
             info = E.pe_info(self.binary_path)
             loaded = data.get("base")
+            if loaded is None and isinstance(data.get("report"), dict):
+                loaded = E._int(data["report"].get("image_base"))
             delta = (loaded - info["image_base"]) if (loaded is not None
                                                       and info["image_base"] is not None) else 0
             if cfg.base_override is not None and info["image_base"] is not None:
