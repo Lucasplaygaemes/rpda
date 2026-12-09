@@ -622,6 +622,32 @@ def cross_check(capabilities: Dict[str, List[str]], t: "EmuTrace") -> Dict:
             "resolved_at_runtime": resolved[:40]}
 
 
+def module_base(module, se=None, image_base: Optional[int] = None) -> Optional[int]:
+    """Loaded base of a Speakeasy module across versions (get_base(), .base, .image_base...),
+    falling back to the report's image_base and finally the PE's preferred ImageBase."""
+    for name in ("get_base", "get_image_base"):
+        fn = getattr(module, name, None)
+        if callable(fn):
+            try:
+                v = _int(fn())
+                if v:
+                    return v
+            except Exception:
+                pass
+    for name in ("base", "image_base", "ImageBase", "load_address"):
+        v = _int(getattr(module, name, None)) if not callable(getattr(module, name, None)) else None
+        if v:
+            return v
+    if se is not None:
+        try:
+            v = _int((_extract_report(se) or {}).get("image_base"))
+            if v:
+                return v
+        except Exception:
+            pass
+    return image_base
+
+
 def split_deep_log(text: str) -> Dict[str, str]:
     """stderr of the deep worker -> {label: log segment} using the RPDA-TARGET markers."""
     out: Dict[str, List[str]] = {}
@@ -686,7 +712,7 @@ def _worker_deep(path: str, out: str, timeout: int, targets_path: str) -> int:
             signal.alarm(per)
             se = _call_supported(speakeasy.Speakeasy, logger=None)
             module = se.load_module(path)
-            base = int(module.get_base())
+            base = module_base(module, se, image_base)
             ps["base"] = base
             target = addr + ((base - image_base) if image_base is not None else 0)
             _call_supported(se.call, target, [])
@@ -730,10 +756,7 @@ def _worker(path: str, out: str, timeout: int) -> int:
         import speakeasy  # type: ignore
         se = _call_supported(speakeasy.Speakeasy, logger=None)
         module = se.load_module(path)
-        try:
-            result["base"] = int(module.get_base())
-        except Exception:
-            pass
+        result["base"] = module_base(module, None, pe_info(path).get("image_base"))
         _call_supported(se.run_module, module, all_entrypoints=True)
         result["ok"] = True
     except BaseException as e:  # keep partial report on any failure
