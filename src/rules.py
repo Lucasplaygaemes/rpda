@@ -226,7 +226,7 @@ class RulesMixin:
             signals.add('packing')
         ov_size = threat.get('overlay_size', 0) or 0
         ov_kind = threat.get('overlay_kind', 'none') or 'none'
-        if ov_kind in ('authenticode', 'inno_setup', 'nsis', 'zip', 'manifest'):
+        if ov_kind in ('authenticode', 'inno_setup', 'nsis', 'zip', 'manifest', 'autoit'):
             signals.add('overlay_benign')
         elif ov_size > 0:
             signals.add('overlay')
@@ -303,15 +303,39 @@ class RulesMixin:
             if isinstance(confidence_range, (list, tuple)) and len(confidence_range) == 2:
                 lo, hi = float(confidence_range[0]), float(confidence_range[1])
                 confidence = round(max(lo, min(hi, confidence)), 2)
+            capped_reason = None
+            if not str(pb.get('name', '')).startswith('legit_'):
+                confidence, capped_reason = self._cap_playbook_confidence(confidence, threat)
             matches.append(PlaybookMatch(
                 name=pb.get('name', '?'),
                 category=pb.get('category', 'Unknown'),
                 description=pb.get('description', ''),
                 confidence=confidence,
                 matched_signals=matched_required + boost_names,
+                capped_reason=capped_reason,
             ))
         matches.sort(key=lambda m: m.confidence, reverse=True)
         return matches
+    @staticmethod
+    def _cap_playbook_confidence(confidence: float, threat: Dict) -> Tuple[float, Optional[str]]:
+        """A malware-family label must not claim more confidence than the verdict behind it.
+
+        Cap by static score and by evidence_support (independent hard-evidence categories)."""
+        try:
+            score = float(threat.get('score', 0) or 0)
+            support = int(threat.get('evidence_support', 0) or 0)
+        except (TypeError, ValueError):
+            return confidence, None
+        cap, why = 0.95, []
+        if support < 2:
+            cap = min(cap, 0.60); why.append(f"evidence_support={support}")
+        if score < 40:
+            cap = min(cap, 0.65); why.append(f"score {score:.0f}<40")
+        if score < 21:
+            cap = min(cap, 0.50); why.append(f"score {score:.0f}<21")
+        if confidence > cap:
+            return round(cap, 2), "limited by " + ", ".join(dict.fromkeys(why))
+        return confidence, None
     def _eval_requires_all(self, req, signals: Set[str]) -> Tuple[bool, List[str]]:
         matched: List[str] = []
         if not isinstance(req, list):

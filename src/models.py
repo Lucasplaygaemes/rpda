@@ -71,6 +71,7 @@ class PlaybookMatch:
     confidence: float
     matched_signals: List[str] = field(default_factory=list)
     confidence_range: Optional[Tuple[float, float]] = None
+    capped_reason: Optional[str] = None
 @dataclass
 class DecryptedString:
     encrypted_addr: str
