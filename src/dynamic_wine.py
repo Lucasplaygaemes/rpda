@@ -181,13 +181,14 @@ def parse_relay_file(path: str, image_base: Optional[int], image_size: Optional[
 
 
 def build_inner_command(target: str, workdir: str, timeout: int, channels: str = DEFAULT_CHANNELS,
-                        wine: Optional[str] = None) -> List[str]:
+                        wine: Optional[str] = None, display: Optional[str] = None) -> List[str]:
     """The command run INSIDE the sandbox: init a private prefix, cut the Z: host mapping,
     then run the sample with relay tracing. Everything stays under `workdir`."""
     wine = wine or wine_binary() or "wine"
     prefix = f"{workdir}/prefix"
     q = shlex.quote
     script = (
+        (f"export DISPLAY={q(display)}; " if display else "") +
         f"export HOME={q(workdir + '/home')} WINEPREFIX={q(prefix)} "
         f"XDG_RUNTIME_DIR={q(workdir + '/run')} XDG_CACHE_HOME={q(workdir + '/cache')} "
         f"XDG_DATA_HOME={q(workdir + '/data')} XDG_CONFIG_HOME={q(workdir + '/config')} "
@@ -202,7 +203,86 @@ def build_inner_command(target: str, workdir: str, timeout: int, channels: str =
         f"cd {q(workdir)}; "
         f"WINEDEBUG={q(channels)} timeout -k 3 {int(timeout)} {q(wine)} {q(target)}"
     )
+    if display:
+        # interactive mode: DISPLAY points at a nested X server (Xephyr) started by rpda
+        return ["sh", "-c", script]
     return ["xvfb-run", "-a", "sh", "-c", script]
+
+
+# ------------------------------------------------------------- stale wine / GUI mode
+_STALE_NAMES = ("wineserver", "winedevice.exe", "wineboot.exe", "wine-preloader", "wine64-preloader")
+
+
+def running_wine_processes(proc: str = "/proc") -> List[Tuple[int, str]]:
+    """Wine processes already running on this machine (they can break a fresh run)."""
+    import os
+    out: List[Tuple[int, str]] = []
+    try:
+        entries = os.listdir(proc)
+    except OSError:
+        return out
+    for e in entries:
+        if not e.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc, e, "comm")) as fh:
+                name = fh.read().strip()
+        except OSError:
+            continue
+        if any(name.startswith(n[:15]) for n in _STALE_NAMES):
+            out.append((int(e), name))
+    return sorted(out)
+
+
+def stale_wine_note(procs: List[Tuple[int, str]]) -> str:
+    if not procs:
+        return ""
+    names = ", ".join(f"{n}({p})" for p, n in procs[:4]) + (" ..." if len(procs) > 4 else "")
+    return (f"{len(procs)} Wine process(es) already running on this machine ({names}); stale Wine "
+            f"processes can make the run fail or show nothing: stop them with 'pkill wineserver' "
+            f"and run again")
+
+
+def xephyr_binary() -> Optional[str]:
+    return shutil.which("Xephyr")
+
+
+def host_display_available(env: Optional[Dict[str, str]] = None) -> bool:
+    import os
+    env = os.environ if env is None else env
+    return bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+
+
+def gui_available(env: Optional[Dict[str, str]] = None) -> Tuple[bool, str]:
+    if not xephyr_binary():
+        return False, "Xephyr not installed (nested X server for the interactive mode; apt install xserver-xephyr)"
+    if not host_display_available(env):
+        return False, "no graphical session (DISPLAY/WAYLAND_DISPLAY unset); the interactive mode needs one"
+    return True, ""
+
+
+X11_DIR = "/tmp/.X11-unix"
+
+
+def pick_display(sockdir: Optional[str] = None, start: int = 90, exists=None) -> int:
+    import os
+    sockdir = sockdir or X11_DIR
+    exists = exists or os.path.exists
+    for n in range(start, start + 100):
+        if not exists(f"{sockdir}/X{n}") and not exists(f"/tmp/.X{n}-lock"):
+            return n
+    raise RuntimeError("no free X display number")
+
+
+def gui_bwrap_args(display_num: int, sockdir: Optional[str] = None) -> List[str]:
+    """Expose ONLY the nested server's socket inside the sandbox (never the user's real X/Wayland)."""
+    sock = f"{sockdir or X11_DIR}/X{display_num}"
+    return ["--ro-bind", sock, sock]
+
+
+def xephyr_command(display_num: int, size: str = "1024x768") -> List[str]:
+    return [xephyr_binary() or "Xephyr", f":{display_num}", "-screen", size, "-nolisten", "tcp",
+            "-title", "rpda sandbox (Wine) - close this window to end the run", "-no-host-grab"]
 
 
 def wine_cross_notes(stats: Dict, trace: EmuTrace) -> List[str]:

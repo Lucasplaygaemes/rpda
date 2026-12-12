@@ -27,6 +27,8 @@ FLAG_SPECS: List[Dict] = [
      "flags": ["--dynamic-no-mutations"], "group": "dynamic", "needs": "dynamic"},
     {"key": "dyn_wine", "label": "   also run under sandboxed Wine (real execution, PE)",
      "flags": ["--dynamic-wine"], "group": "dynamic", "needs": "dynamic"},
+    {"key": "dyn_wine_gui", "label": "   Wine with a visible window (interactive, GUI programs)",
+     "flags": ["--dynamic-wine-gui"], "group": "dynamic", "needs": "dynamic"},
     {"key": "show_all", "label": "Show all data (no truncation in reports)",
      "flags": ["--show-all-data"], "group": "report"},
     {"key": "explain", "label": "Explain verdict (printed to the job log)",
