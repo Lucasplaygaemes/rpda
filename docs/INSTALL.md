@@ -20,6 +20,10 @@ Requirements:
 | `valgrind`         | ≥ 3.18            | Optional (`--dynamic-verify`, ELF only)     |
 | `speakeasy-emulator` | latest        | Optional (`--dynamic-verify` on PE files)    |
 | `bubblewrap` / `firejail` / `docker` | any | Optional sandbox for `--dynamic-verify` (at least one recommended) |
+| `wine` (+ `wine32` on Debian/Ubuntu) | any | Optional (`--dynamic-wine`, real execution of PE files; bubblewrap required) |
+| `xvfb` + `xauth` | any | Optional (headless display for the Wine backend) |
+| `Xephyr` | any | Optional (`--dynamic-wine-gui`, interactive Wine window; needs a graphical session) |
+| `autoit-ripper` | latest | Optional (extracts the script of AutoIt-compiled executables) |
 
 ---
 
@@ -54,13 +58,15 @@ rerunning system setup:
 
 | Category | Installed |
 | --- | --- |
-| System (apt/dnf/pacman) | `valgrind`, `bubblewrap`, `gdb`, `libfuzzy` + Python headers (for ssdeep) |
+| System (apt/dnf/pacman) | `valgrind`, `bubblewrap`, `gdb`, `wine`, `xvfb`, `xauth`, `Xephyr`, `libfuzzy` + Python headers (for ssdeep) |
 | Python (`requirements-full.txt`) | `PyYAML`, `textual`, `psutil` |
-| Python, best-effort (`requirements-optional.txt`) | `speakeasy-emulator` (PE emulation), `ssdeep` (a failed build only disables that feature) |
+| Python, best-effort (`requirements-optional.txt`) | `speakeasy-emulator` (PE emulation), `autoit-ripper` (AutoIt scripts), `ssdeep` (a failed build only disables that feature) |
 | Radare2 plugins | `r2ghidra`, `r2dec` |
 
 At the end it prints a verification table (radare2, r2dec/r2ghidra, valgrind, bwrap and whether bwrap can
-really sandbox, r2pipe, dnfile/dncil, PyYAML, textual, psutil, speakeasy, ssdeep). On Ubuntu 24.04+ AppArmor may
+really sandbox, r2pipe, dnfile/dncil, PyYAML, textual, psutil, speakeasy, wine, xvfb-run + xauth, Xephyr, autoit-ripper, ssdeep).
+On Debian/Ubuntu, 32-bit programs also need `sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install wine32`
+(the installer prints this hint). On Ubuntu 24.04+ AppArmor may
 block bwrap's user namespaces; the installer prints the sysctl to allow it but never changes it for you.
 Docker (optional sandbox) is not installed automatically.
 
@@ -79,6 +85,20 @@ Without a sandbox, `--dynamic-verify` refuses to run unless you pass
 `--dynamic-unsafe`. For docker, build/pull an image that contains valgrind and
 pass `--dynamic-image NAME`. Linux only. For Windows PE emulation: `pip install speakeasy-emulator`.
 See `docs/DYNAMIC_ANALYSIS.md`.
+
+For the **Wine backend** (`--dynamic-wine`, real execution of PE files inside bubblewrap):
+
+```bash
+sudo apt install wine xvfb xauth bubblewrap          # + wine32 for 32-bit programs (see above)
+sudo apt install xserver-xephyr                      # only for --dynamic-wine-gui (interactive window)
+pip install autoit-ripper                            # optional: AutoIt script extraction
+```
+
+Wine problems are almost always environmental. If the report says Wine is broken, or shows no calls: stop old Wine
+processes (`pkill wineserver`), make sure only one Wine installation is first in `PATH` (check with
+`which -a wine wineserver`; set `RPDA_WINE=/usr/bin/wine` to force one) and that `wine32` is installed.
+Always run rpda inside its virtual environment (`./rpda`, or `source .venv/bin/activate`): outside it
+`r2pipe` and `speakeasy` are missing and the emulation silently disappears.
 
 ### Running the test suite
 
@@ -256,6 +276,9 @@ rpda/
     ├── decrypt.py               # auto-decrypt
     ├── dynamic.py               # dynamic verification (Valgrind, sandboxed) + backend choice
     ├── dynamic_emu.py           # PE emulation backend (Speakeasy worker + parsers)
+    ├── dynamic_wine.py          # sandboxed Wine backend (relay parser, GUI helpers)
+    ├── embedded.py              # embedded script extraction + analysis (AutoIt)
+    ├── crossref.py              # static x script x emulation x wine table
     ├── vulnreport.py            # VULNERABILITY ASSESSMENT section
     ├── mdformat.py              # report text -> Markdown (TUI RESUME)
     ├── explain.py               # --explain mode
@@ -320,6 +343,10 @@ Create `~/.rpda/config.json` to set persistent preferences:
 | `~/.rpda/db.sqlite`        | History, IOCs, FTS5 string index                    |
 | `~/.rpda/reports/*.json`   | Per-binary reports (from `--save`)                  |
 | `~/.rpda/annotations.json` | Analyst annotations (comments, names, tags, vars)   |
+| `~/.rpda/emu_report.json`  | Raw Speakeasy report of the last emulation          |
+| `~/.rpda/emu_deep.json`    | Raw data of the last emulation deep pass            |
+| `~/.rpda/wine_last.log`    | First 20 MB of the last Wine relay log              |
+| `~/.rpda/embedded/<sha16>/`| Scripts extracted from embedded-script executables  |
 
 Nothing else outside `~/.rpda/` and the analysis output directory is
 modified.
@@ -398,6 +425,9 @@ export RPDA_LLM_MAX_LINES=300
 
 # Editor (TUI)
 export RPDA_EDITOR="/caminho/para/a2"
+
+# Wine backend: force a specific wine binary (default: first `wine` in PATH)
+export RPDA_WINE="/usr/bin/wine"
 ```
 
 Precedence: **flags > config file > env vars > defaults** (for editor);

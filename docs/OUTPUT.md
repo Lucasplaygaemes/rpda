@@ -65,10 +65,17 @@ Same artifacts as above, plus:
 
 ### 1.8b With `--dynamic-verify`
 
-No extra files. Results are in the printed report (`VULNERABILITY ASSESSMENT`
+Results are in the printed report (`VULNERABILITY ASSESSMENT`
 section + a `Dynamic:` line per finding) and in the result dict under
 `dynamic`, and per finding as `dynamic_status`, `dynamic_evidence`, `triage`.
-Temporary Valgrind artifacts are deleted after the run.
+Temporary Valgrind artifacts are deleted after the run. Debug copies of the raw data are kept in `~/.rpda/`:
+
+| File | Description |
+| ---- | ----------- |
+| `~/.rpda/emu_report.json` | Raw Speakeasy report of the last emulation |
+| `~/.rpda/emu_deep.json`   | Raw data of the emulation deep pass |
+| `~/.rpda/wine_last.log`   | First 20 MB of the last Wine relay log |
+| `~/.rpda/embedded/<sha16>/` | Scripts extracted from embedded-script executables (AutoIt) |
 
 ### 1.9 From TUI (annotations exports)
 
@@ -115,6 +122,8 @@ Crypto   : SHA256 (full implementation)
 Likely family:
   - Firmware / Diagnostic Tool (0.85) — Serial/firmware tool
       signals: serial_io, overlay_benign
+  (for non-legit_* families the confidence is capped by the score/evidence; a note says so:
+      note: confidence limited by evidence_support=1, score 39<40 (weak evidence for a family label))
 URLs     : 3
 IPs      : 2
 Domains  : 3
@@ -201,9 +210,52 @@ Sections in order:
 9. **SUPPRESSED FINDINGS** — what was filtered and why
 10. **START HERE** — top functions by interest
 11. **THREAT CLASSIFICATION** — full report
-11b. **VULNERABILITY ASSESSMENT** — static count, how findings were verified (Valgrind / emulation / not run), isolation, per-finding result table
+11a. **EMBEDDED SCRIPT** — for AutoIt-compiled executables: kind, extraction result, script behaviours and IOCs (see 3.1)
+11b. **VULNERABILITY ASSESSMENT** — static count, how findings were verified (Valgrind / emulation / Wine / not run), isolation, per-finding result table; for PE: emulation block, `WINE EXECUTION`, `CROSS-REFERENCE` (see 3.2)
 12. **FUNCTIONS WITH VULNERABILITIES** — non-suppressed findings
 13. **INTERESTING STRINGS** — with path and refs, deduped
+
+### 3.1 EMBEDDED SCRIPT
+
+```
+EMBEDDED SCRIPT:
+------------------------------------------------------------
+  Kind        : autoit (marker AU3!EA06 at file offset 0x6f2a0)
+  Extraction  : <result of autoit-ripper: how many scripts were extracted, or why not>
+  Script      : <name> (<n> lines, <n> chars)
+  Saved to    : ~/.rpda/embedded/<sha16>/...
+  Script behaviours (heuristic, review manually):
+    [HIGH] DOWNLOAD: <title> (<n> site(s))
+        <evidence line>            (3 per behaviour; all of them with --show-all-data)
+  !! <combined pattern, e.g. dropper-like flow>
+  URLs      : ...                  (first 8; all with --show-all-data)
+  Note        : Imported capability evidence in this report describes the AutoIt interpreter runtime ...
+```
+
+`Kind : autoit (no script marker found)` means AutoIt runtime strings exist but the compiled-script marker was not
+found (the script may be encrypted, stripped or stored in a form the scan misses). The overlay kind `autoit` in the
+threat section means the script is appended to the PE.
+
+### 3.2 Dynamic sections of a PE
+
+- **Emulation**: API call count, `INCOMPLETE COVERAGE` line (where the emulator stopped and why, deep-pass results),
+  `STATIC vs DYNAMIC` per capability family, `SUSPICIOUS BEHAVIOURS` with evidence, top APIs, call timeline,
+  emulator events, faults. Not observed ≠ absent.
+- **WINE EXECUTION**: `wine used:` (binary and version), isolation, relay statistics (`total` calls vs calls `issued by
+  the sample`, threads, timeout/exit code; exit 124 = ended by the timeout), notes (`!!` lines: Wine broken, stale Wine
+  processes, probed for Wine, unimplemented functionality), prefix-init output when something failed, and the raw log
+  path. If it prints `WINE IS BROKEN ON THIS MACHINE`, the results are about Wine, not about the sample.
+  `mode: INTERACTIVE` marks a `--dynamic-wine-gui` session.
+- **CROSS-REFERENCE**: one row per capability family:
+
+```
+family         static  script                     emulation    wine
+NETWORK             3  DOWNLOAD,SOCKETS              0/3     0/3
+```
+
+`static` = imported APIs in the family; `script` = ids of the script behaviours mapped to the family; `emulation`/`wine` =
+imported APIs observed / imported. `-` means that source did not run or recorded no calls (not `0`). Insight lines
+call out disagreements (e.g. the script shows a capability that neither dynamic run observed).
 
 ---
 
@@ -323,7 +375,7 @@ Key top-level fields:
     "iocs": {...},
     "anomalous_sections": [...],
     "overlay_size": 8280,
-    "overlay_kind": "authenticode",
+    "overlay_kind": "authenticode",     // authenticode | autoit | executable | nsis | inno_setup | zip | manifest | unknown | none
     "persistence_indicators": [...],
     "anti_debug_indicators": [...],
     "injection_indicators": [...],
@@ -332,6 +384,11 @@ Key top-level fields:
     "mitre_techniques": [...],
     "suspicious_strings": [...]
   },
+  "embedded": {                         // AutoIt-compiled executables; null otherwise
+    "kind": "autoit", "offset": 12345, "extraction": "...",
+    "script": {"behaviors": [...], "iocs": {...}}, "script_full": {...}
+  },
+  "show_all_data": false,
   "attack_chain": {
     "phases": [{"phase": "execution", "label": "Execution", "steps": [...]}, ...],
     "summary": "Execution -> Defense Evasion -> Impact",
@@ -362,7 +419,7 @@ Key top-level fields:
   "dynamic": {
     "status": "DONE",               // DONE | NOT_RUN | UNSUPPORTED
     "backend": "valgrind",          // valgrind | emulate | none
-    "engine": "speakeasy",          // emulate only
+    "engine": "speakeasy",          // emulate only (wine: "wine")
     "isolation": "...",             // emulate only
     "emulation": {"api_calls": 0, "categories": {}, "top_apis": [], "network": [], "files": [], "registry": [], "errors": []},
     "reason": "",
@@ -375,6 +432,11 @@ Key top-level fields:
   }
 }
 ```
+
+For PE files the `dynamic` object also carries (when the corresponding part ran): `emulation` extras (`behaviors`,
+`coverage_warning`, `timeline`, `events`, `extras`, `cross_check`, deep-pass runs with their entry-point labels),
+`wine` (`status`, `stats`, `notes`, `wine_binary`, `wine_broken`, `gui`, `timed_out`, `exit_code`, `cross_check`,
+`log_path`). The cross-reference table is computed from these at render time (`crossref.build`).
 
 Each vulnerability gains `dynamic_status` (CONFIRMED, ERROR_OTHER,
 REACHED_CLEAN, FUNCTION_REACHED, NOT_REACHED, NOT_RUN, UNSUPPORTED),

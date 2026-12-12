@@ -58,9 +58,15 @@ How RPDA analyzes a binary, in enough detail to reason about false positives, tu
 │  Pass 7 — function interest ranking                            │
 │    └─ START HERE list for analyst                              │
 │                                                                │
+│  Embedded script analysis (always, cheap)                      │
+│    └─ AutoIt compiled scripts: extract + static behaviours     │
+│                                                                │
 │  Optional dynamic verification (--dynamic-verify)              │
-│    └─ ELF: Valgrind in sandbox; PE: Speakeasy emulation        │
-│       -> per-finding runtime evidence                          │
+│    ├─ ELF: Valgrind in sandbox                                 │
+│    ├─ PE: Speakeasy emulation (+ deep pass after early stops)  │
+│    ├─ PE: sandboxed Wine real run (--dynamic-wine), optionally │
+│    │      interactive (--dynamic-wine-gui)                     │
+│    └─ cross-reference table: static x script x emu x wine      │
 │       runtime evidence (static score untouched)                │
 │                                                                │
 │  Output                                                        │
@@ -121,8 +127,9 @@ the corresponding code path executes. Likewise, role hints such as
 `network_client_candidate` are suggestions based on imports, not a definitive
 description of the product. Reports and the TUI label these as static evidence
 and preserve the supporting API names. The current PE parser does not yet
-extract version-resource product/company descriptions or Authenticode trust;
-those remain separate future improvements.
+extract the Authenticode signer or validate trust. It does locate the certificate table (PE security
+data directory) and separates it from other overlay data (see 10.9), and it extracts the version-resource
+metadata (product, company, description, versions) when present.
 
 To inspect these values in an analysis JSON, look at:
 
@@ -394,7 +401,11 @@ Type impacts (base):
 2. `aflj` callrefs — modern r2 field
 3. `pdfj` — parses call opcodes per function (universal fallback, capped at 200 functions)
 
-Logs edge counts from each method so you can see which one worked.
+Logs edge counts from each method so you can see which one worked. When a fallback limit is reached
+(`callrefs examined 500/500`, `pdfj examined 200/200`) the report prints a `!! Limit reached` warning: the graph is
+incomplete, so reachability and "not reachable" labels may be wrong. Direct call edges only: callbacks registered
+through function pointers (window procedures, `CreateThread` targets, timers) are not edges, so GUI programs show
+low reachability.
 
 ### 9.2 Reachability
 
@@ -452,11 +463,15 @@ Exports dynamically invoked (Wannacry's `PlayGame`) show:
 `_extract_iocs` filters:
 
 - URLs matching `SIGNATURE_URL_PATTERNS` (OCSP, CRL, XML schema, …) → skip
-- URLs ending with `.crt`/`.pem`/`.cer`/`.p7b` → skip
+- URLs ending with `.crt`/`.pem`/`.cer`/`.p7b`/`.p7c`/`.p7m`/`.crl`/`.der` → skip. Trailing garbage that follows a
+  string in the file (bytes after the NUL, e.g. `...R46.p7c0#`) is removed first (`_clean_url`)
+- URLs on certificate-authority hosts (`CA_INFRA_DOMAINS`: sectigo, ssl.com, digicert, globalsign, entrust, …):
+  these are AIA/CRL/OCSP addresses from an embedded Authenticode signature, not network IOCs → skip
 - Domains in `SIGNATURE_DOMAIN_WHITELIST` → skip
 - Domains shorter than 3 chars in base label → skip
 - Domains in `GENERIC_TOOL_DOMAINS` (`github`, `samfw`, `samsung`, …) → skip
-- IPs that are version-like (`4.0.0.0`), private, loopback, or in a version/publickeytoken context → skip
+- IPs that are version-like (`4.0.0.0`), private, loopback, broadcast/mask-like (two or more `255` octets or a
+  last octet of `255`, e.g. `5.255.255.255`), or in a version/publickeytoken context → skip
 - Strings with `Version=`/`Culture=`/`PublicKeyToken=` → skip
 
 ### 10.4 Persistence / anti-debug / injection with xrefs
@@ -528,10 +543,31 @@ When `profile['framework']` is `nsis` or `inno_setup`:
 
 ### 10.9 Authenticode
 
-`_detect_overlay` returns `(size, kind)`. For `kind == 'authenticode'`:
+`_detect_overlay` returns `(size, kind)`. It reads the PE security data directory (`_pe_security_dir`) to separate
+the certificate table from other trailing data, then classifies the remaining overlay:
+
+| Kind | Meaning |
+| :--- | :--- |
+| `authenticode` | the overlay is only the certificate table |
+| `autoit` | an AutoIt compiled script is appended to the PE (marker GUID / `AU3!EA0x`); 0 points, the behaviour lives in the script (see 10.10) |
+| `executable` / `nsis` / `inno_setup` / `zip` / `manifest` | recognised by magic bytes |
+| `unknown` | anything else (+5 points outside installers) |
+
+For `kind == 'authenticode'`:
 
 - `-15` score if no malicious behavioral signal present
 - Skipped if persistence/injection/high-conf shellcode is present
+
+### 10.10 Embedded scripts
+
+`src/embedded.py` (`analyze_embedded`) runs for every PE. It detects AutoIt compiled scripts (marker GUID
+`a3484bbe986c4aa9994c530a86d6487d` + `AU3!EA04/05/06`), or AutoIt runtime strings (ASCII or UTF-16) when no marker is
+found, and tries to extract the script with `autoit-ripper` (Python API, CLI fallback). The script is saved under
+`~/.rpda/embedded/<sha16>/` and analysed statically: behaviours (DLL injection, download, sockets, persistence,
+process execution, dynamic execution, file drop, registry, `DllCall`, input automation/capture, clipboard, screen
+capture, anti-analysis, crypto, obfuscation), IOCs, and combined patterns (e.g. dropper-like flow). Comments are ignored.
+Result: `results['embedded']`. Because the PE of an interpreter-based program is the *interpreter*, its imports describe
+the interpreter; the report says so and the cross-reference table (see 14b) adds a `script` column.
 
 ---
 
@@ -543,13 +579,19 @@ When `profile['framework']` is `nsis` or `inno_setup`:
 - **New**: `requires_all` (list of `{any_of}`/`{all_of}`) + `min_support`
   - optional `when_absent` + `confidence_range`
 
-`when_absent` allows a playbook to be excluded if a forbidden signal is present. Used by `legit_firmware_tool` and `legit_installer`.
+`when_absent` allows a playbook to be excluded if a forbidden signal is present. Used by `legit_firmware_tool` and
+`legit_installer`.
+
+**Confidence cap.** A malware-family label must not claim more confidence than the verdict behind it
+(`_cap_playbook_confidence`). Non-`legit_*` playbooks are capped by the static score and `evidence_support`:
+`evidence_support < 2` → `0.60`; `score < 40` → `0.65`; `score < 21` → `0.50` (the lowest applies). A capped match
+carries `capped_reason` and the report prints a note. `legit_*` playbooks are never capped.
 
 `_extract_signals_from_threat` is profile-aware. It derives additional signals from the profile:
 
 - `serial_io` (framework `dotnet_serial_io`)
 - `profile_installer` (framework `nsis`/`inno_setup`)
-- `overlay_benign` (overlay kind `authenticode`/`inno`/`nsis`/`zip`/`manifest`)
+- `overlay_benign` (overlay kind `authenticode`/`inno_setup`/`nsis`/`zip`/`manifest`/`autoit`)
 - `profile_dotnet`/`profile_go`/`profile_rust`
 
 ---
@@ -657,6 +699,60 @@ rlimits, SIGALRM + outer kill, optional bwrap/firejail) which dumps the report a
 calls observed per function (address = runtime pc − (loaded base − ImageBase)) to the same
 states. Behavioural types (command/code exec, injection) can reach `CONFIRMED`; memory types
 cap at `REACHED_CLEAN`. Only API calls are recorded, so `NOT_REACHED` is weaker than with Valgrind.
+
+### Emulation details (PE)
+
+- **Schema**: `parse_speakeasy_report` understands the `runs`/`events` layout (api, mem_alloc, mem_free,
+  process_create, file_open/read, module_load, reg_open_key, thread_create, exception) and falls back to the worker
+  log. The raw report is saved to `~/.rpda/emu_report.json`.
+- **Behaviours** (`detect_behaviors`): heuristic rules over the call stream (elevated process creation, injection,
+  executable memory, download, persistence, process creation, network, anti-debug, file drop, anti-VM, dynamic API
+  resolution), each with evidence lines.
+- **Faults and coverage**: an emulator fault ends coverage; the report says where (`INCOMPLETE COVERAGE`). A
+  fault is usually an emulator limit, not a sample bug.
+- **Deep pass**: after an early stop, suspicious/main-like functions chosen from the static call graph
+  (`select_call_targets`, up to 6) are called directly in fresh emulator instances (`_worker_deep`); results are
+  merged (`merge_trace`) with relabelled entry points. `--dynamic-no-deep` disables it. Raw data:
+  `~/.rpda/emu_deep.json`.
+- **Cross-check** (`cross_check`): imported capability APIs (static) against APIs observed at runtime, per family,
+  plus APIs resolved at runtime through `GetProcAddress`.
+
+### Wine backend (PE, real execution)
+
+`src/dynamic_wine.py` + `DynamicMixin._dyn_run_wine`. Primary with `--dynamic-backend wine`, or next to the
+emulation with `--dynamic-wine`.
+
+- Runs inside **bwrap** (read-only root, `--unshare-all`, no network, `--cap-drop ALL`, private tmpfs for `/run/user/<uid>`),
+  under `xvfb-run` (needs `xauth`), with a throw-away `WINEPREFIX` under the workdir, the `Z:` drive removed and
+  `WINEDEBUG=-all,+relay`. docker is not supported for Wine; no sandbox → only with `--dynamic-unsafe`, never for suspicious samples.
+- `parse_relay_file` streams the relay log and keeps only calls whose return address lies inside the PE image
+  (ImageBase..+SizeOfImage), so the Wine/CRT startup noise is dropped (`total` vs `issued by the sample` is reported).
+- rlimits (RLIMIT_FSIZE 2 GB, CPU = timeout + 300 s) are applied outside the sandbox by the caller, since they cannot be
+  raised from inside it. Exit code 124 = ended by the timeout (normal for GUI programs). The raw log (first 20 MB) is
+  kept at `~/.rpda/wine_last.log`.
+- **Health checks**: the prefix-init (`wineboot`) output is inspected; errors such as `import_dll`, `loader_init`,
+  `Unimplemented function` or `failed to start` mean Wine itself is broken (missing `wine32`/i386, mixed
+  installations) and the report says so instead of showing empty results. Wine processes already running on the
+  machine (`wineserver`, `winedevice.exe`) are reported because they can break a fresh run. `RPDA_WINE=/path/to/wine`
+  selects the binary; the report prints `wine used: <path> (<version>)`.
+- Wine is **not a security boundary**: suspicious samples only with `--dynamic-allow-malware`; a disposable VM is the
+  recommended environment for real malware.
+
+### Interactive Wine (`--dynamic-wine-gui`)
+
+Same as the Wine backend, but the sample gets a visible window so a person can use a GUI program. rpda starts
+**Xephyr** (a nested X server shown as one window on the user's session) on a free display number and binds
+**only that server's socket** into the bwrap sandbox: the sample never sees the real X/Wayland session (no keylogging or
+screenshots of other windows, no shared clipboard) and has no network. Requires bwrap, Xephyr and a graphical session.
+The run ends when the window is closed or after `max(--dynamic-timeout, 300)` seconds; Xephyr is always terminated
+afterwards. The trace covers only what the person triggered.
+
+### Cross-reference (`src/crossref.py`)
+
+`build(results)` joins four sources per capability family: static imports, embedded script behaviours (mapped to
+families), emulation and Wine. A source that did not run or recorded no calls shows `-`, not `0`. Insights flag
+cases such as "the script shows X but neither dynamic run observed it". `--show-all-data` lists the observed and
+missing APIs per family.
 
 ### VULNERABILITY ASSESSMENT
 
@@ -795,40 +891,13 @@ ASCII markers only (`[+]`, `[ ]`, `[!]`) for maximum terminal compatibility.
 | Delta | `reporting.py` — `_finding_identity`, `compare_analyses` |
 | Batch | `batch.py` — `run_batch_mode` |
 | Dynamic verification | `dynamic.py` — `DynamicMixin`, `check_safety`, `parse_memcheck_xml`, `parse_callgrind`, `determine_status` |
-| Emulation backend | `dynamic_emu.py` — `parse_speakeasy_report`, `determine_status_emu`, `_worker` |
+| Emulation backend | `dynamic_emu.py` — `parse_speakeasy_report`, `determine_status_emu`, `detect_behaviors`, `cross_check`, `_worker`, `_worker_deep` |
+| Wine backend | `dynamic_wine.py` — `parse_relay_file`, `build_inner_command`, `wine_boot_broken`, `running_wine_processes`, GUI helpers; `dynamic.py` — `_dyn_run_wine` |
+| Embedded scripts | `embedded.py` — `analyze_embedded`, `extract_autoit`, `analyze_script` |
+| Cross-reference table | `crossref.py` — `build`, `render_text`, `render_markdown` |
 | Background analyses (TUI) | `jobs.py` — `build_command`, `AnalysisJob`, `JobManager`; `tui.py` — `NewWorkspaceScreen`, `JobsScreen` |
 | Vulnerability section | `vulnreport.py` — `build`, `render_text`, `render_markdown` |
 | Report → Markdown | `mdformat.py` — `report_to_markdown` |
 | Corpus regression | `tools/corpus.py` |
 | CLI | `cli.py` — `main` |
 | Entry point | `rpda.py` |
-
----
-
-# RPDA — Reverse Programs Deep Analysis
-
-Static analysis, threat classification, and security auditing for binaries — powered by Radare2, with optional local-LLM verification and an interactive TUI.
-
-RPDA is a beginner-friendly, AI-assisted tool for reverse engineering and malware triage. Point it at a binary; get back a navigable map of suspicious functions, behavioral families, decrypted strings, IOCs, attack chain, and ready-to-use YARA rules — in a few minutes. Meant to be used before IDA/Ghidra/radare2, so you know where to point the heavy tools.
-
-No cloud. No data leaves your machine (LLM is local, via any OpenAI-compatible endpoint: Colibri, Ollama, llama.cpp, vLLM).
-
-## What it gives you
-
-### Static analysis
-
-- Profile detection (language + framework): `.NET`, `Go`, `Rust`, `NSIS`, `Inno Setup`, `C/C++`
-- Multi-decompiler chain (Ghidra `pdg` → r2dec `pdd` → `pdc` → `pdf`) with cross-agreement validation
-- Semantic call classification — `File.Open`/`SerialPort.Write`/`malloc` are capacity, not vulnerability
-- Benign-capacity suppression — `FILE_IO`, `SERIAL_IO`, `MEMORY_ALLOC`, `NETWORK_IO`, `CONSOLE_IO` don't create findings by themselves
-- Intraprocedural taint + interprocedural taint up to 3 levels
-- Semantic sink analysis (buffer sizes via `afvj`/`afvd`)
-- UAF / double-free / format string / overflow detection
-- Call graph + reachability filtering + paths-to-entry
-- Signature DB (37 malware families, 9 behavioral patterns)
-
-### Threat classification
-
-- Packer detection (UPX, Themida, VMProtect, …) + entropy + entry-point anomalies
-- Crypto fingerprinting (AES, TEA, MD5, SHA256 grouped, Base64, ChaCha20) — RSA exponent excluded
-- IOC extraction with aggressive false-positive filters (signature URLs, version-like IPs, generic tool domains)

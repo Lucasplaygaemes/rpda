@@ -1,4 +1,4 @@
-# Verificação dinâmica (Valgrind) — rpda
+# Verificação dinâmica (Valgrind, emulação e Wine) — rpda
 
 Executa o binário (ELF) sob Valgrind, dentro de um sandbox, e anexa **evidência de runtime** aos achados estáticos.
 Nunca altera o score estático (`threat_analysis`); só preenche `dynamic_status`, `dynamic_evidence`, `triage` em cada `Vulnerability`
@@ -8,10 +8,12 @@ e sobe a confiança para ≥0.90 quando há erro de memória compatível dentro 
     python rpda.py ./alvo --dynamic-verify [--dynamic-sandbox auto|bwrap|firejail|docker|none]
         [--dynamic-input seed.bin ...] [--dynamic-args "-f @@"] [--dynamic-timeout 60]
         [--dynamic-yes] [--dynamic-unsafe] [--dynamic-allow-malware]
-        [--dynamic-backend auto|valgrind|emulate] [--dynamic-no-mutations] [--dynamic-max-scenarios 8] [--dynamic-image rpda-valgrind] [--dynamic-base 0x...]
+        [--dynamic-backend auto|valgrind|emulate|wine] [--dynamic-no-mutations] [--dynamic-max-scenarios 8] [--dynamic-image rpda-valgrind] [--dynamic-base 0x...]
+        [--dynamic-wine] [--dynamic-wine-gui] [--dynamic-no-deep] [--show-all-data]
 
 ## Portas de segurança
-- Valgrind: só ELF nativo em Linux; Mach-O → `UNSUPPORTED`. PE → emulação (sem execução nativa); .NET → `UNSUPPORTED`.
+- Valgrind: só ELF nativo em Linux; Mach-O → `UNSUPPORTED`. PE → emulação (sem execução nativa) ou, com `--dynamic-wine`, execução real no Wine dentro do sandbox; .NET → `UNSUPPORTED`.
+- Wine (execução real): exige **bwrap** (docker não é suportado; sem sandbox só com `--dynamic-unsafe` e nunca para amostra suspeita). Amostras suspeitas só com `--dynamic-allow-malware`. O Wine **não é uma barreira de segurança**: para malware real use uma VM descartável.
 - Sem sandbox disponível → recusa, a menos que `--dynamic-unsafe`.
 - Veredito SUSPICIOUS/POSSIBLY_INFECTED/LIKELY_MALWARE → exige `--dynamic-allow-malware` **e** sandbox real (nunca roda sem sandbox).
 - Pergunta confirmação antes de executar (`--dynamic-yes` pula).
@@ -58,11 +60,44 @@ Mesmos estados, com semântica própria:
 
 O relatório mostra também um resumo comportamental: categorias de API (rede, registro, processo, injeção, persistência, anti-debug...),
 APIs mais chamadas, eventos de rede/arquivo/registro e falhas do emulador. O endereço é mapeado por `base carregada − ImageBase`.
-Limitações: o emulador cobre parte da API do Windows; malware que depende de rede real ou de anti-emulação pode parar cedo
-(o relatório marca `partial`); não há detecção de bugs de memória; o worker nunca foi validado aqui contra o Speakeasy real
-(parser e correlação são testados com relatórios sintéticos).
+Limitações: o emulador cobre parte da API do Windows; malware que depende de rede real ou de anti-emulação pode parar cedo;
+não há detecção de bugs de memória. O worker foi validado pelo mantenedor em programas reais; o parser e a correlação também
+são testados com relatórios sintéticos.
+
+### O que a emulação reporta
+- **Esquema**: lê o formato `runs`/`events` do Speakeasy (api, mem_alloc, mem_free, process_create, file_open/read, module_load, reg_open_key, thread_create, exception), com fallback para o log do worker. O relatório bruto fica em `~/.rpda/emu_report.json`.
+- **Comportamentos suspeitos** (heurísticos, com evidência): processo elevado, injeção, memória executável, download, persistência, criação de processo, rede, anti-debug, drop de arquivo, anti-VM, resolução dinâmica de API.
+- **Cobertura incompleta**: uma falha do emulador (ex.: `invalid_read`) encerra a cobertura. O relatório diz onde parou e quantas chamadas viu antes; a falha costuma ser limitação do emulador, não bug da amostra.
+- **Passada profunda**: depois de uma parada antecipada, funções suspeitas ou parecidas com `main` (do grafo de chamadas estático, até 6) são chamadas diretamente em emuladores novos, e o resultado é mesclado. `--dynamic-no-deep` desliga. Dados brutos em `~/.rpda/emu_deep.json`.
+- **Estático × dinâmico**: por família de capacidade, APIs importadas × observadas, mais as APIs resolvidas por `GetProcAddress`. "Não observada" não é "ausente".
+
+## Wine: execução real de PE (`--dynamic-wine`, `--dynamic-backend wine`)
+Executa o PE de verdade, dentro do bwrap (raiz somente leitura, sem rede, `--unshare-all`, sem capabilities), sob `xvfb-run`, com um `WINEPREFIX`
+descartável, unidade `Z:` removida e `WINEDEBUG=-all,+relay`. Só as chamadas cujo endereço de retorno está dentro da imagem do PE
+são mantidas; o ruído de inicialização do Wine/CRT é descartado (o relatório mostra "total" × "emitidas pela amostra").
+- Sai com código **124** quando o timeout encerra (normal em programas de GUI); aumente com `--dynamic-timeout`. Log bruto (20 MB iniciais) em `~/.rpda/wine_last.log`.
+- Junto da emulação (`--dynamic-wine`) ou sozinho: se o emulador não estiver instalado, `--dynamic-wine` roda só o Wine.
+- O relatório mostra `wine used: <caminho> (<versão>)`. `RPDA_WINE=/caminho/wine` escolhe o binário.
+- **Verificação de saúde**: a saída da criação do prefixo (`wineboot`) é inspecionada; `import_dll`, `loader_init`, `Unimplemented function` ou `failed to start` significam que o Wine está quebrado (falta `wine32`/i386, instalações misturadas) e o relatório avisa em vez de mostrar resultados vazios. Processos Wine já abertos (`wineserver`, `winedevice.exe`) também são avisados: podem atrapalhar a execução (`pkill wineserver`).
+
+### Modo interativo (`--dynamic-wine-gui`)
+Para programas de GUI. O rpda abre um **Xephyr** (servidor X aninhado, aparece como uma janela na sua sessão) e coloca **somente o socket dele** dentro do sandbox:
+a amostra não enxerga sua sessão real (nem teclas, nem janelas, nem área de transferência) e continua sem rede. Exige bwrap, Xephyr e uma sessão gráfica.
+A execução dura no mínimo 300 s ou até você fechar a janela; o Xephyr é sempre encerrado no fim. O traço cobre só o que você acionou.
+
+## Script embutido e tabela cruzada
+Executáveis compilados em **AutoIt** têm o script extraído (`autoit-ripper`) e analisado estaticamente (`src/embedded.py`); em programas assim os imports descrevem o interpretador, não o programa.
+A tabela **CROSS-REFERENCE** junta, por família de capacidade, imports estáticos × script × emulação × Wine (`-` = fonte que não rodou ou sem chamadas). `--show-all-data` remove os limites de exibição.
+
+## Solução de problemas
+| Sintoma | Causa provável | O que fazer |
+|---|---|---|
+| Wine sem chamadas / "WINE IS BROKEN" | instalação ou estado do Wine | `pkill wineserver`; um só Wine no `PATH` (ou `RPDA_WINE`); `wine32` instalado |
+| "emulator not installed" | rodou fora do venv | `./rpda` ou `source .venv/bin/activate` |
+| `Xephyr not installed` / sem sessão gráfica | modo interativo | `apt install xserver-xephyr`; rodar dentro da sessão gráfica |
+| exit 124 no Wine | timeout (normal em GUI) | `--dynamic-timeout` maior ou `--dynamic-wine-gui` |
 
 ## Seção VULNERABILITY ASSESSMENT
 Seção própria só de vulnerabilidades (relatório de texto, aba **VULNERABILITIES** da TUI e `OUTPUT`): quantidade estática,
-**como foi verificado** (Valgrind, emulação ou não executado + motivo), sandbox/isolamento, cenários, base, contagem por tipo e
+**como foi verificado** (Valgrind, emulação, Wine ou não executado + motivo), sandbox/isolamento, cenários, base, contagem por tipo e
 por resultado, tabela por achado (resultado, triagem, evidência, linha estática), erros não atribuídos e guia de leitura.

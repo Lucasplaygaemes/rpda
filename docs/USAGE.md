@@ -142,12 +142,15 @@ python rpda.py --search <query> | --search-ioc <value> | --search-family <name>
 | Flag                        | Type  | Default       | Description |
 | --------------------------- | ----- | ------------- | ----------- |
 | `--dynamic-verify`          | flag  | off           | Run the binary under Valgrind and attach evidence to findings |
-| `--dynamic-backend`         | str   | `auto`        | `auto` (ELF→valgrind, PE→emulation), `valgrind`, `emulate` |
+| `--dynamic-backend`         | str   | `auto`        | `auto` (ELF→valgrind, PE→emulation), `valgrind`, `emulate`, `wine` (PE: real run under sandboxed Wine) |
 | `--dynamic-sandbox`         | str   | `auto`        | `auto`, `bwrap`, `firejail`, `docker`, `none` (auto picks the first installed) |
 | `--dynamic-unsafe`          | flag  | off           | Allow running with NO sandbox (refused for suspicious samples regardless) |
 | `--dynamic-allow-malware`   | flag  | off           | Allow executing samples with a SUSPICIOUS or worse verdict (sandbox required) |
 | `--dynamic-yes`             | flag  | off           | Skip the `[y/N]` confirmation |
-| `--dynamic-timeout`         | int   | `60`          | Seconds per Valgrind run (process group is killed on expiry) |
+| `--dynamic-timeout`         | int   | `60`          | Seconds per run: Valgrind scenario, emulation or Wine (process group is killed on expiry; a Wine exit code 124 means it was ended by this timeout) |
+| `--dynamic-wine`            | flag  | off           | PE: also EXECUTE the sample under sandboxed Wine (+relay API trace) next to the emulation; works even if the emulator is not installed. Suspicious samples need `--dynamic-allow-malware` |
+| `--dynamic-wine-gui`        | flag  | off           | PE: like `--dynamic-wine`, but with a VISIBLE window (nested X server, Xephyr) so you can interact with GUI programs. Needs bwrap, Xephyr and a graphical session; the run lasts at least 300 s or until you close the window |
+| `--dynamic-no-deep`         | flag  | off           | Emulation: do not call suspicious functions directly after an early stop (deep pass) |
 | `--dynamic-input`           | file  | _(none)_      | Seed input file; repeatable. Use `@@` in `--dynamic-args` as its path |
 | `--dynamic-args`            | str   | _(empty)_     | Extra argv (shlex-split) |
 | `--dynamic-no-mutations`    | flag  | off           | Disable the built-in input mutations |
@@ -156,8 +159,16 @@ python rpda.py --search <query> | --search-ioc <value> | --search-family <name>
 | `--dynamic-base`            | hex   | _(auto)_      | Force the load base used to map runtime addresses |
 
 Examples: `python rpda.py ./t --dynamic-verify --dynamic-args "u"` (ELF);
-`python rpda.py ./sample.exe --dynamic-verify --dynamic-yes` (PE, emulated).
+`python rpda.py ./sample.exe --dynamic-verify --dynamic-yes` (PE, emulated);
+`python rpda.py ./sample.exe --dynamic-verify --dynamic-wine --dynamic-yes` (PE, emulated + real run under Wine);
+`python rpda.py ./app.exe --dynamic-verify --dynamic-wine-gui` (PE, interactive window).
 Details, states and limits: [DYNAMIC_ANALYSIS.md](DYNAMIC_ANALYSIS.md).
+
+### 2.15b Report detail
+
+| Flag              | Type | Default | Description |
+| ----------------- | ---- | ------- | ----------- |
+| `--show-all-data` | flag | off     | Do not truncate data in reports: every extracted script behaviour with evidence, all emulation/Wine events, calls, accesses and per-family API lists in the cross-reference table |
 
 ### 2.16 Environment variables
 
@@ -170,6 +181,7 @@ Details, states and limits: [DYNAMIC_ANALYSIS.md](DYNAMIC_ANALYSIS.md).
 | `RPDA_LLM_TOP`       | `10`                       | `--llm-top`        |
 | `RPDA_LLM_MAX_LINES` | `300`                      | `--llm-max-lines`  |
 | `RPDA_EDITOR`        | _(none)_                   | `--editor`         |
+| `RPDA_WINE`          | first `wine` in `PATH`     | _(none)_ path of the Wine binary used by `--dynamic-wine` |
 
 ---
 
@@ -223,6 +235,9 @@ playbooks:
     min_signals: 2
 ```
 
+Playbook confidence is capped by the verdict behind it: for non-`legit_*` playbooks, `evidence_support < 2`
+limits it to 0.60, a score below 40 to 0.65 and below 21 to 0.50. The report notes when a match was limited.
+
 Fields for new schema:
 
 | Field              | Required | Description                                         |
@@ -245,7 +260,7 @@ Conditions in `requires_all` can be:
 Signals are extracted from threat analysis by `_extract_signals_from_threat`:
 
 `persistence`, `anti_debug`, `injection`, `shellcode`, `crypto`, `packing`,
-`overlay`, `overlay_benign`, `anomalous_sections`, `entrypoint_anomaly`,
+`overlay`, `overlay_benign` (authenticode, installer, zip, manifest and AutoIt overlays), `anomalous_sections`, `entrypoint_anomaly`,
 `network`, `registry`, `file_io`, `mutex`, `known_malware`,
 `antirecovery`, `lateral`, `shell_string`, `serial_io`,
 `profile_installer`, `profile_dotnet`, `profile_go`, `profile_rust`.
@@ -288,7 +303,7 @@ Inside:
 
 ### 4.2b New workspace in the background
 
-`Ctrl+W` opens a dialog: binary path, check-boxes (dynamic verification, explain, YARA, harnesses, Ghidra,
+`Ctrl+W` opens a dialog: binary path, check-boxes (dynamic verification incl. Wine / interactive Wine, show all data, explain, YARA, harnesses, Ghidra,
 LLM, skip threat/playbooks/decrypt/attack chain, do not suppress), mode, limits profile, max functions,
 dynamic backend/argv/seed files, and a free-text field for any other rpda argument (e.g. `--rules ./rules`).
 Start with the button or `Ctrl+S`. The analysis runs in a **separate process** (the TUI never freezes); the
@@ -404,6 +419,30 @@ Read the `DYNAMIC VERIFICATION` section and the `Dynamic:` line under each
 finding. `CONFIRMED` means a Valgrind error of a compatible kind occurred inside
 that function. `NOT_REACHED` / `REACHED_CLEAN` are coverage facts for the inputs
 you used, not proof of safety.
+
+### 4.12b Windows programs: emulation, Wine and the cross-reference table
+
+```bash
+python rpda.py ./sample.exe --dynamic-verify --dynamic-wine --dynamic-yes --dynamic-timeout 120
+```
+
+The report then has: `EMBEDDED SCRIPT` (for AutoIt-compiled programs), the emulation block (API calls, behaviours,
+coverage warning, deep pass), `WINE EXECUTION`, and a `CROSS-REFERENCE` table (static imports × script × emulation ×
+Wine). Read it as coverage, not as proof: `0 observed` is not "absent". For interpreter-based programs (AutoIt) the
+static imports describe the interpreter; weigh the script and dynamic columns. Add `--show-all-data` for the full lists.
+
+If Wine shows no calls: the report prints why (Wine broken, stale Wine processes, timeout). Typical fixes:
+`pkill wineserver`, one Wine only in `PATH` (or `RPDA_WINE=/usr/bin/wine`), `wine32` installed. Run rpda inside its
+virtual environment (`./rpda`).
+
+Interactive GUI programs:
+
+```bash
+python rpda.py ./app.exe --dynamic-verify --dynamic-wine-gui
+```
+
+A window (Xephyr) opens with the program running inside the sandbox; use it normally and close the window to finish.
+The sample cannot see your real desktop, clipboard or network. For real malware use a disposable VM anyway.
 
 ### 4.13 Regression corpus
 
