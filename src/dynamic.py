@@ -51,6 +51,8 @@ class DynamicConfig:
     docker_image: str = "rpda-valgrind"
     memory_mb: int = 1024               # docker only
     keep_workdir: bool = False
+    also_wine: bool = False        # PE: also run the sample under sandboxed Wine (needs --dynamic-allow-malware for suspicious)
+    show_all_data: bool = False    # untruncated dynamic data in reports
     emu_deep: bool = True          # emulation: call suspicious functions when the main run stops early
     emu_max_targets: int = 6
     base_override: Optional[int] = None
@@ -128,11 +130,12 @@ def resolve_sandbox(choice: str) -> str:
 
 
 def sandbox_prefix(kind: str, workdir: str, cfg: DynamicConfig,
-                   inner: List[str]) -> List[str]:
-    """Wrap `inner` so it has no network and can write only inside workdir."""
+                   inner: List[str], extra_bwrap: Optional[List[str]] = None) -> List[str]:
+    """Wrap `inner` so it has no network and can write only inside workdir.
+    `extra_bwrap`: additional bubblewrap options (e.g. private tmpfs mounts)."""
     if kind == "bwrap":
         return ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-                "--tmpfs", "/tmp", "--bind", workdir, workdir,
+                "--tmpfs", "/tmp", "--bind", workdir, workdir] + list(extra_bwrap or []) + [
                 "--unshare-all", "--die-with-parent", "--new-session",
                 "--cap-drop", "ALL"] + inner
     if kind == "firejail":
@@ -472,11 +475,15 @@ def select_backend(cfg: DynamicConfig, binary: str, results: Dict) -> Tuple[Opti
             return None, "UNSUPPORTED: managed .NET assemblies cannot be emulated by Speakeasy"
         if not info["valid"]:
             return None, "UNSUPPORTED: malformed PE header"
+        if want == "wine":
+            from . import dynamic_wine as W
+            okw, whyw = W.wine_available()
+            return ("wine", "") if okw else (None, whyw)
         if not E.emulator_available():
             return None, "emulator not installed: pip install speakeasy-emulator"
         return "emulate", ""
-    if want == "emulate":
-        return None, "UNSUPPORTED: emulation backend only handles PE files"
+    if want in ("emulate", "wine"):
+        return None, f"UNSUPPORTED: the {want} backend only handles PE files"
     return "valgrind", ""
 
 
@@ -528,8 +535,23 @@ class DynamicMixin:
         results["dynamic"] = summary
         backend, bwhy = select_backend(cfg, self.binary_path, results)
         summary["backend"] = backend or "none"
+        if backend == "wine":
+            return self._dyn_run_wine(results, cfg, summary, kind, confirm, primary=True)
         if backend == "emulate":
-            return self._dyn_run_emulation(results, cfg, summary, kind)
+            out = self._dyn_run_emulation(results, cfg, summary, kind)
+            if cfg.also_wine:
+                self._dyn_run_wine(results, cfg, summary, kind, confirm, primary=False)
+            return out
+        if backend is None and cfg.also_wine and not bwhy.startswith("UNSUPPORTED"):
+            # --dynamic-wine must not depend on the emulator being installed
+            from . import dynamic_emu as _E
+            _pi = _E.pe_info(self.binary_path)
+            if _pi["valid"] and not _pi["is_dotnet"]:
+                summary["backend"] = "wine"
+                out = self._dyn_run_wine(results, cfg, summary, kind, confirm, primary=True)
+                if out.get("status") == "DONE":
+                    out["reason"] = f"emulation skipped ({bwhy}); Wine run only"
+                return out
         if backend is None:
             summary["reason"] = bwhy
             summary["status"] = "UNSUPPORTED" if bwhy.startswith("UNSUPPORTED") else "NOT_RUN"
@@ -666,7 +688,7 @@ class DynamicMixin:
             summary["status"] = "DONE"
             if data.get("error"):
                 summary["reason"] = "partial: " + data["error"]
-            summary["emulation"] = E.summarize_trace(trace)
+            summary["emulation"] = E.summarize_trace(trace, full=cfg.show_all_data)
             summary["emulation"]["source"] = source
             if deep_info:
                 good = [d for d in deep_info if d["ok"]]
@@ -689,31 +711,155 @@ class DynamicMixin:
                 summary["emulation"]["note"] = (
                     "no API calls recorded (report keys: %s; first run keys: %s)"
                     % (", ".join(sorted(map(str, rep.keys()))[:12]), ", ".join(fk) or "n/a"))
-            funcs = results.get("functions") or []
-            if isinstance(funcs, dict):
-                funcs = list(funcs.values())
-            counts: Counter = Counter()
-            for f in funcs:
-                g = _fa(f)
-                lo = _addr(g("address"))
-                if lo is None:
-                    continue
-                hi = lo + max(int(g("size") or 0), 1)
-                for v in (g("vulnerabilities") or []):
-                    suspects = {E.norm_api(a) for a in extract_apis(getattr(v, "line_content", ""))}
-                    st, ev = E.determine_status_emu(v, lo, hi, trace, delta, suspects,
-                                                    vuln_type_key(v))
-                    v.dynamic_status, v.dynamic_evidence = st, ev
-                    v.triage = triage_tier(st)
-                    counts[st] += 1
-                    notes = getattr(v, "context_notes", None)
-                    if notes is not None:
-                        notes.append(f"dynamic (emulation): {st}")
-                    if st == "CONFIRMED":
-                        v.confidence = max(v.confidence, 0.9)
-                        if notes is not None:
-                            notes.append("confidence raised to >=0.90: suspect API observed in emulation")
+            counts = self._dyn_correlate_trace(results, E, trace, delta, "emulation")
             summary["counts"] = dict(counts)
+        finally:
+            if not cfg.keep_workdir:
+                shutil.rmtree(work, ignore_errors=True)
+        return summary
+
+    def _dyn_correlate_trace(self, results: Dict, E, trace, delta: int, label: str) -> Counter:
+        """Attach per-finding status/evidence from an API trace (emulation or Wine)."""
+        funcs = results.get("functions") or []
+        if isinstance(funcs, dict):
+            funcs = list(funcs.values())
+        counts: Counter = Counter()
+        for f in funcs:
+            g = _fa(f)
+            lo = _addr(g("address"))
+            if lo is None:
+                continue
+            hi = lo + max(int(g("size") or 0), 1)
+            for v in (g("vulnerabilities") or []):
+                suspects = {E.norm_api(a) for a in extract_apis(getattr(v, "line_content", ""))}
+                st, ev = E.determine_status_emu(v, lo, hi, trace, delta, suspects, vuln_type_key(v))
+                v.dynamic_status, v.dynamic_evidence = st, ev
+                v.triage = triage_tier(st)
+                counts[st] += 1
+                notes = getattr(v, "context_notes", None)
+                if notes is not None:
+                    notes.append(f"dynamic ({label}): {st}")
+                if st == "CONFIRMED":
+                    v.confidence = max(v.confidence, 0.9)
+                    if notes is not None:
+                        notes.append(f"confidence raised to >=0.90: suspect API observed in {label}")
+        return counts
+
+    def _dyn_run_wine(self, results: Dict, cfg: DynamicConfig, summary: Dict, kind: str,
+                      confirm: Optional[Callable[[str], bool]], primary: bool) -> Dict:
+        """Execute the PE under sandboxed Wine and trace API calls (see dynamic_wine)."""
+        import dataclasses
+        from . import dynamic_emu as E
+        from . import dynamic_wine as W
+        verdict = (results.get("threat_analysis") or {}).get("verdict", "NORMAL")
+        blk: Dict = {"status": "NOT_RUN", "reason": ""}
+        summary["wine"] = blk
+
+        def refuse(status: str, why: str):
+            blk["status"], blk["reason"] = status, why
+            if primary:
+                summary["status"], summary["reason"] = status, why
+                self._dyn_mark_all(results, status, why)
+            return summary
+
+        info = E.pe_info(self.binary_path)
+        if not info["valid"] or info["is_dotnet"]:
+            return refuse("UNSUPPORTED", "UNSUPPORTED: Wine backend needs a native PE (no .NET here)")
+        okw, whyw = W.wine_available()
+        if not okw:
+            return refuse("NOT_RUN", whyw)
+        suspicious = verdict in MALWARE_VERDICTS
+        if suspicious and not cfg.allow_malware:
+            return refuse("NOT_RUN", f"verdict is {verdict}; pass --dynamic-allow-malware to execute it "
+                                     f"under Wine (inside the sandbox; a disposable VM is safer for real malware)")
+        if kind == "docker":
+            return refuse("UNSUPPORTED", "UNSUPPORTED: the Wine backend supports bwrap or firejail, not docker")
+        if kind == "none":
+            if suspicious:
+                return refuse("NOT_RUN", "refused: a suspicious sample cannot run under Wine without a sandbox")
+            if not cfg.allow_unsafe:
+                return refuse("NOT_RUN", "no sandbox available for Wine; pass --dynamic-unsafe to run it "
+                                         "directly on this machine (trusted binaries only)")
+        if not cfg.assume_yes and confirm is not None:
+            if not confirm(f"EXECUTE {os.path.basename(self.binary_path)} under Wine (sandbox={kind}, "
+                           f"real execution, Wine is not a security boundary)?"):
+                return refuse("NOT_RUN", "declined by user")
+
+        work = tempfile.mkdtemp(prefix="rpda_wine_")
+        try:
+            os.chmod(work, 0o700)
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(self.binary_path)) or "target.exe"
+            target = os.path.join(work, safe)
+            shutil.copy2(self.binary_path, target)
+            inner = W.build_inner_command(target, work, cfg.timeout, wine=W.wine_binary())
+            cmd = sandbox_prefix(kind, work, cfg, inner, extra_bwrap=W.sandbox_extra_args())
+            # prefix init + sample run; +relay logs are big and wine is CPU-hungry, so lift the
+            # generic caps (applied OUTSIDE the sandbox, they cannot be raised from inside it)
+            c2 = dataclasses.replace(cfg, timeout=cfg.timeout + 150, file_limit_mb=max(cfg.file_limit_mb, 2048),
+                                     cpu_limit=max(cfg.cpu_limit, cfg.timeout + 300))
+            code, timed, err = run_command(cmd, work, None, c2, os.path.join(work, "wine.out"),
+                                           os.path.join(work, "wine.err"))
+            base = cfg.base_override if cfg.base_override is not None else info["image_base"]
+            errf = os.path.join(work, "wine.err")
+            trace, stats, tail = W.parse_relay_file(errf, base, info["image_size"], keep_all=cfg.show_all_data)
+            try:    # keep the start of the raw log + the prefix-init log for debugging
+                d = os.path.expanduser("~/.rpda"); os.makedirs(d, exist_ok=True)
+                lp = os.path.join(d, "wine_last.log")
+                with open(errf, "rb") as src, open(lp, "wb") as dst:
+                    dst.write(src.read(20 << 20))
+                blk["log_path"] = lp
+            except OSError:
+                pass
+            boot_tail = []
+            boot_full = ""
+            try:
+                with open(os.path.join(work, "boot.log"), errors="replace") as fh:
+                    boot_full = fh.read(200000)
+                boot_tail = [l.strip()[:200] for l in boot_full.splitlines() if l.strip()][-6:]
+            except OSError:
+                pass
+            blk.update(E.summarize_trace(trace, full=cfg.show_all_data))
+            blk["status"] = "DONE"
+            blk["source"] = "wine +relay"
+            blk["stats"] = {k: stats[k] for k in ("total_calls", "sample_calls", "threads")}
+            blk["messages"] = stats["messages"] if cfg.show_all_data else stats["messages"][:8]
+            blk["message_counts"] = stats["message_counts"]
+            blk["notes"] = W.wine_cross_notes(stats, trace)
+            blk["wine_binary"] = W.wine_identity()
+            blk["timed_out"] = bool(timed) or code == 124
+            blk["exit_code"] = code
+            broken = W.wine_boot_broken(boot_full)
+            if broken:
+                blk["wine_broken"] = broken
+                blk["notes"].insert(0, broken)
+                blk["boot_tail"] = boot_tail
+            if code == 124:
+                blk["notes"].append(f"run ended by the {cfg.timeout}s timeout (normal for GUI/idle programs); "
+                                    f"raise --dynamic-timeout to observe longer")
+            if err:
+                blk["notes"].append(f"runner: {err}")
+            if not trace.calls:
+                blk["log_tail"] = tail
+                blk["boot_tail"] = boot_tail
+            cap = (((results.get("re_context") or {}).get("program_identity") or {})
+                   .get("capability_evidence") or {})
+            blk["cross_check"] = E.cross_check(cap, trace)
+            blk["sandbox"] = kind
+            blk["isolation"] = (f"REAL execution under Wine inside {kind} (no network, read-only root, "
+                                f"Z: drive removed, throw-away prefix); Wine is not a security boundary")
+            if primary:
+                summary["sandbox"] = kind
+                summary["engine"] = "wine"
+                summary["isolation"] = blk["isolation"]
+                summary["scenarios"] = ["wine run"]
+                summary["status"] = "DONE"
+                summary["runs"] = [{"scenario": "wine", "tool": "wine", "ok": bool(trace.calls),
+                                    "reason": "; ".join(blk["notes"])[:200], "timed_out": blk["timed_out"],
+                                    "exit_code": code}]
+                delta = (cfg.base_override - info["image_base"]) if (
+                    cfg.base_override is not None and info["image_base"] is not None) else 0
+                counts = self._dyn_correlate_trace(results, E, trace, delta, "wine")
+                summary["counts"] = dict(counts)
         finally:
             if not cfg.keep_workdir:
                 shutil.rmtree(work, ignore_errors=True)
