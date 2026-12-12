@@ -51,6 +51,7 @@ class DynamicConfig:
     docker_image: str = "rpda-valgrind"
     memory_mb: int = 1024               # docker only
     keep_workdir: bool = False
+    wine_gui: bool = False         # PE: run under Wine with a visible window (nested X server) so the user can interact
     also_wine: bool = False        # PE: also run the sample under sandboxed Wine (needs --dynamic-allow-malware for suspicious)
     show_all_data: bool = False    # untruncated dynamic data in reports
     emu_deep: bool = True          # emulation: call suspicious functions when the main run stops early
@@ -780,23 +781,50 @@ class DynamicMixin:
             if not cfg.allow_unsafe:
                 return refuse("NOT_RUN", "no sandbox available for Wine; pass --dynamic-unsafe to run it "
                                          "directly on this machine (trusted binaries only)")
+        gui = bool(cfg.wine_gui)
+        if gui:
+            if kind != "bwrap":
+                return refuse("NOT_RUN", "the interactive Wine mode needs the bwrap sandbox "
+                                         "(it exposes only a nested X server to the sample)")
+            okg, whyg = W.gui_available()
+            if not okg:
+                return refuse("NOT_RUN", whyg)
         if not cfg.assume_yes and confirm is not None:
-            if not confirm(f"EXECUTE {os.path.basename(self.binary_path)} under Wine (sandbox={kind}, "
+            what = "INTERACTIVELY (a window will open; you control the program)" if gui else "under Wine"
+            if not confirm(f"EXECUTE {os.path.basename(self.binary_path)} {what} (sandbox={kind}, "
                            f"real execution, Wine is not a security boundary)?"):
                 return refuse("NOT_RUN", "declined by user")
+        stale = W.stale_wine_note(W.running_wine_processes())
 
         work = tempfile.mkdtemp(prefix="rpda_wine_")
+        xeph = None
         try:
             os.chmod(work, 0o700)
             safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(self.binary_path)) or "target.exe"
             target = os.path.join(work, safe)
             shutil.copy2(self.binary_path, target)
-            inner = W.build_inner_command(target, work, cfg.timeout, wine=W.wine_binary())
-            cmd = sandbox_prefix(kind, work, cfg, inner, extra_bwrap=W.sandbox_extra_args())
+            run_timeout = max(cfg.timeout, 300) if gui else cfg.timeout
+            disp_num, extra = None, W.sandbox_extra_args()
+            if gui:
+                import subprocess as _sp
+                import time as _time
+                disp_num = W.pick_display()
+                xeph = _sp.Popen(W.xephyr_command(disp_num), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                sock = f"{W.X11_DIR}/X{disp_num}"
+                for _ in range(50):
+                    if os.path.exists(sock) or xeph.poll() is not None:
+                        break
+                    _time.sleep(0.1)
+                if xeph.poll() is not None or not os.path.exists(sock):
+                    return refuse("NOT_RUN", "could not start the nested X server (Xephyr)")
+                extra = extra + W.gui_bwrap_args(disp_num)
+            inner = W.build_inner_command(target, work, run_timeout, wine=W.wine_binary(),
+                                          display=(f":{disp_num}" if gui else None))
+            cmd = sandbox_prefix(kind, work, cfg, inner, extra_bwrap=extra)
             # prefix init + sample run; +relay logs are big and wine is CPU-hungry, so lift the
             # generic caps (applied OUTSIDE the sandbox, they cannot be raised from inside it)
-            c2 = dataclasses.replace(cfg, timeout=cfg.timeout + 150, file_limit_mb=max(cfg.file_limit_mb, 2048),
-                                     cpu_limit=max(cfg.cpu_limit, cfg.timeout + 300))
+            c2 = dataclasses.replace(cfg, timeout=run_timeout + 150, file_limit_mb=max(cfg.file_limit_mb, 2048),
+                                     cpu_limit=max(cfg.cpu_limit, run_timeout + 300))
             code, timed, err = run_command(cmd, work, None, c2, os.path.join(work, "wine.out"),
                                            os.path.join(work, "wine.err"))
             base = cfg.base_override if cfg.base_override is not None else info["image_base"]
@@ -826,6 +854,12 @@ class DynamicMixin:
             blk["message_counts"] = stats["message_counts"]
             blk["notes"] = W.wine_cross_notes(stats, trace)
             blk["wine_binary"] = W.wine_identity()
+            if stale:
+                blk["notes"].insert(0, stale)
+            if gui:
+                blk["gui"] = True
+                blk["notes"].append("interactive session: the API trace covers what you did in the window; "
+                                    "nothing you did not trigger is observed")
             blk["timed_out"] = bool(timed) or code == 124
             blk["exit_code"] = code
             broken = W.wine_boot_broken(boot_full)
@@ -834,7 +868,7 @@ class DynamicMixin:
                 blk["notes"].insert(0, broken)
                 blk["boot_tail"] = boot_tail
             if code == 124:
-                blk["notes"].append(f"run ended by the {cfg.timeout}s timeout (normal for GUI/idle programs); "
+                blk["notes"].append(f"run ended by the {run_timeout}s timeout (normal for GUI/idle programs); "
                                     f"raise --dynamic-timeout to observe longer")
             if err:
                 blk["notes"].append(f"runner: {err}")
@@ -861,6 +895,15 @@ class DynamicMixin:
                 counts = self._dyn_correlate_trace(results, E, trace, delta, "wine")
                 summary["counts"] = dict(counts)
         finally:
+            if xeph is not None:
+                try:
+                    xeph.terminate()
+                    xeph.wait(timeout=5)
+                except Exception:
+                    try:
+                        xeph.kill()
+                    except Exception:
+                        pass
             if not cfg.keep_workdir:
                 shutil.rmtree(work, ignore_errors=True)
         return summary

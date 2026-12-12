@@ -201,6 +201,9 @@ def main():
     dg.add_argument("--dynamic-wine", action="store_true",
                     help="PE: also EXECUTE the sample under sandboxed Wine (+relay API trace) next to the "
                          "emulation; suspicious samples need --dynamic-allow-malware")
+    dg.add_argument("--dynamic-wine-gui", action="store_true",
+                    help="PE: run under sandboxed Wine with a VISIBLE window (nested X server) so you can "
+                         "interact with GUI programs; implies --dynamic-wine; needs bwrap + Xephyr")
     dg.add_argument("--dynamic-no-deep", action="store_true",
                     help="Emulation: do not call suspicious functions directly after an early stop")
     dg.add_argument("--dynamic-max-scenarios", type=int, default=8)
@@ -454,7 +457,8 @@ def main():
                     mutations=not args.dynamic_no_mutations,
                     max_scenarios=args.dynamic_max_scenarios,
                     emu_deep=not args.dynamic_no_deep,
-                    also_wine=args.dynamic_wine,
+                    also_wine=args.dynamic_wine or args.dynamic_wine_gui,
+                    wine_gui=args.dynamic_wine_gui,
                     show_all_data=args.show_all_data,
                     docker_image=args.dynamic_image,
                     base_override=int(args.dynamic_base, 16) if args.dynamic_base else None)
