@@ -184,7 +184,7 @@ def main():
     dg = parser.add_argument_group("dynamic verification (Valgrind)")
     dg.add_argument("--dynamic-verify", action="store_true",
                     help="run the binary under Valgrind (sandboxed) and attach evidence to findings")
-    dg.add_argument("--dynamic-backend", default="auto", choices=["auto", "valgrind", "emulate"],
+    dg.add_argument("--dynamic-backend", default="auto", choices=["auto", "valgrind", "emulate", "wine"],
                     help="auto: ELF->valgrind, PE->emulation (speakeasy)")
     dg.add_argument("--dynamic-sandbox", default="auto",
                     choices=["auto", "bwrap", "firejail", "docker", "none"])
@@ -198,11 +198,17 @@ def main():
                     help="seed input file (repeatable); use @@ in --dynamic-args as its path")
     dg.add_argument("--dynamic-args", default="", help="extra argv (shlex-split, @@ = input file)")
     dg.add_argument("--dynamic-no-mutations", action="store_true")
+    dg.add_argument("--dynamic-wine", action="store_true",
+                    help="PE: also EXECUTE the sample under sandboxed Wine (+relay API trace) next to the "
+                         "emulation; suspicious samples need --dynamic-allow-malware")
     dg.add_argument("--dynamic-no-deep", action="store_true",
                     help="Emulation: do not call suspicious functions directly after an early stop")
     dg.add_argument("--dynamic-max-scenarios", type=int, default=8)
     dg.add_argument("--dynamic-image", default="rpda-valgrind", help="docker image with valgrind")
     dg.add_argument("--dynamic-base", default=None, help="override load base (hex)")
+    parser.add_argument("--show-all-data", action="store_true",
+                        help="Do not truncate dynamic/embedded/cross-reference data in the reports "
+                             "(all APIs, events, IOCs, missing imports, full evidence)")
     parser.add_argument("--run-tag", "-x", default=None,
                         help="Tag for this run (e.g. 'baseline', 'exp'). "
                              "Output files: analysis-<tag>[-N].{json,txt}")
@@ -396,6 +402,15 @@ def main():
             # At this point sha may not be known — recompute after run_full_analysis
             effective_mode = args.mode  # 'auto' for now
             results = analyzer.run_full_analysis(mode=effective_mode)
+            if 'error' not in results:
+                results['show_all_data'] = bool(args.show_all_data)
+                try:    # embedded payload (AutoIt): extract + analyse the script
+                    from .embedded import analyze_embedded
+                    _emb = analyze_embedded(args.binary_path)
+                    if _emb:
+                        results['embedded'] = _emb
+                except Exception as _e:
+                    logger.debug(f"embedded analysis failed: {_e}")
             if 'error' in results:
                 print(f"Error: {results['error']}")
                 sys.exit(1)
@@ -439,6 +454,8 @@ def main():
                     mutations=not args.dynamic_no_mutations,
                     max_scenarios=args.dynamic_max_scenarios,
                     emu_deep=not args.dynamic_no_deep,
+                    also_wine=args.dynamic_wine,
+                    show_all_data=args.show_all_data,
                     docker_image=args.dynamic_image,
                     base_override=int(args.dynamic_base, 16) if args.dynamic_base else None)
                 def _ask(msg):
