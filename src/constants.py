@@ -83,7 +83,14 @@ SIGNATURE_URL_PATTERNS = [
     r'^https?://schemas\.',
     r'^https?://ns\.adobe\.com',
 ]
-SIGNATURE_URL_SUFFIXES = ('.crt', '.pem', '.cer', '.sig', '.p7b', '.p7s')
+SIGNATURE_URL_SUFFIXES = ('.crt', '.pem', '.cer', '.sig', '.p7b', '.p7s', '.p7c', '.p7m', '.crl', '.der')
+# Infraestrutura de autoridades certificadoras: URLs de AIA/CRL/OCSP de assinaturas Authenticode
+CA_INFRA_DOMAINS = {
+    'sectigo.com', 'ssl.com', 'comodoca.com', 'usertrust.com', 'digicert.com',
+    'globalsign.com', 'verisign.com', 'symcb.com', 'symcd.com', 'entrust.net',
+    'letsencrypt.org', 'godaddy.com', 'identrust.com', 'certum.pl', 'thawte.com',
+    'geotrust.com', 'amazontrust.com', 'pki.goog', 'msocsp.com',
+}
 SIGNATURE_DOMAIN_WHITELIST = {
     'schemas.microsoft.com', 'docs.microsoft.com', 'go.microsoft.com',
     'ocsp.digicert.com', 'cacerts.digicert.com', 'crl.digicert.com',
@@ -99,6 +106,7 @@ SIGNATURE_DOMAIN_WHITELIST = {
     'openssl.org', 'fakecaptiveportal.org', 'curl.se', 'haxx.se',
     'zlib.net', 'sqlite.org', 'mozilla.org', 'google.com',
     'googleapis.com', 'gstatic.com', 'protobuf.dev', 'abseil.io',
+    'autoitscript.com',
 }
 CRYPTO_HEX_PATTERNS = [
     # Padrões LONGOS (>= 8 bytes) de tabelas reais. Constantes de 4 bytes

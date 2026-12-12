@@ -239,6 +239,9 @@ class ThreatMixin:
             return False
         if all(o == 255 for o in octets):
             return False
+        # mascaras / broadcast (255.255.255.0, 5.255.255.255) nao sao enderecos de C2
+        if octets.count(255) >= 2 or octets[3] == 255:
+            return False
         return True
     @staticmethod
     def _ip_is_version_context(full_text: str, match_start: int, match_end: int) -> bool:
@@ -269,8 +272,21 @@ class ThreatMixin:
             return False
         return True
     @staticmethod
+    def _clean_url(url: str) -> str:
+        """Remove lixo colado ao fim (bytes DER/ASN.1 apos o NUL: 'p7c0#', 'repository0')."""
+        u = url.strip().rstrip('#?&;,.:)')
+        u = re.sub(r'(\.(?:crt|cer|pem|sig|p7[bcsm]|crl|der))\d?$', r'\1', u, flags=re.IGNORECASE)
+        return u
+    @staticmethod
+    def _is_ca_host(host: str) -> bool:
+        host = host.lower().split(':')[0]
+        return any(host == d or host.endswith('.' + d) for d in CA_INFRA_DOMAINS)
+    @staticmethod
     def _is_plausible_url(url: str) -> bool:
         u = url.strip()
+        hm = re.match(r'https?://([^/]+)', u, re.IGNORECASE)
+        if hm and ThreatMixin._is_ca_host(hm.group(1)):
+            return False
         if re.search(r'%(?:[0-9]+\$)?[sdif]', u, re.IGNORECASE):
             return False
         for pat in SIGNATURE_URL_PATTERNS:
@@ -332,7 +348,7 @@ class ThreatMixin:
             oid_spans = [m.span() for m in oid_re.finditer(text)]
             
             for m in url_re.finditer(text):
-                u = m.group(0)
+                u = self._clean_url(m.group(0))
                 if not self._is_plausible_url(u):
                     continue
                 host_match = re.search(r'https?://([^/]+)', u)
@@ -427,6 +443,26 @@ class ThreatMixin:
             if len(iocs['hashes'][k]) > 20:
                 iocs['hashes'][k] = iocs['hashes'][k][:20]
         return iocs
+    def _pe_security_dir(self) -> Tuple[int, int]:
+        """(offset, size) do diretorio de seguranca (Authenticode) do PE, ou (0, 0)."""
+        try:
+            with open(self.binary_path, 'rb') as f:
+                dos = f.read(64)
+                if dos[:2] != b'MZ':
+                    return 0, 0
+                pe = int.from_bytes(dos[60:64], 'little')
+                f.seek(pe)
+                if f.read(4) != b'PE\0\0':
+                    return 0, 0
+                f.seek(pe + 24)
+                magic = int.from_bytes(f.read(2), 'little')
+                dd = pe + 24 + (112 if magic == 0x20b else 96)
+                f.seek(dd + 4 * 8)
+                off = int.from_bytes(f.read(4), 'little')
+                size = int.from_bytes(f.read(4), 'little')
+                return off, size
+        except Exception:
+            return 0, 0
     def _detect_overlay(self) -> Tuple[int, str]:
         try:
             sections = self._get_sections()
@@ -458,12 +494,25 @@ class ThreatMixin:
             overlay = file_size - last_end
             if overlay <= 64:
                 return 0, 'none'
+            sig_off, sig_size = self._pe_security_dir()
+            signed = bool(sig_size and sig_off >= last_end and sig_off + sig_size >= file_size - 8)
+            self._overlay_info = {'total': overlay, 'signature_bytes': sig_size if signed else 0}
+            data_end = sig_off if signed else file_size
+            data_len = data_end - last_end
+            if signed and data_len <= 64:
+                return overlay, 'authenticode'
             try:
                 with open(self.binary_path, 'rb') as f:
-                    f.seek(-overlay, 2)
-                    head = f.read(512)
+                    f.seek(last_end)
+                    body = f.read(min(max(data_len, 0), 4 << 20))
             except Exception:
-                head = b''
+                body = b''
+            head = body[:512]
+            # AutoIt compilado: script anexado ao PE (marcador GUID / AU3!EAxx)
+            if (bytes.fromhex('a3484bbe986c4aa9994c530a86d6487d') in body
+                    or b'AU3!EA0' in body):
+                self._overlay_info['content'] = 'AutoIt compiled script'
+                return data_len, 'autoit'
             if head:
                 if (len(head) >= 8
                         and head[4:6] == b'\x00\x02'
@@ -922,6 +971,10 @@ class ThreatMixin:
         if overlay_size > 0 and overlay_kind == 'executable':
             _pts('overlay', 20)
             reasons.append(f"overlay: {overlay_size} bytes with embedded executable")
+        elif overlay_size > 0 and overlay_kind == 'autoit':
+            reasons.append(
+                f"overlay: {overlay_size} bytes (AutoIt compiled script; behaviour lives in the script, "
+                f"imports describe the interpreter)")
         elif overlay_size > 0 and overlay_kind == 'unknown' and not is_installer:
             _pts('overlay', 5)
             reasons.append(f"overlay: {overlay_size} bytes (unknown content)")
