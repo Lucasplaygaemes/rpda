@@ -53,9 +53,9 @@ esac
 full_packages=()
 if [[ "$install_full" == true ]]; then
   case "$package_manager" in
-    apt)    full_packages=(valgrind bubblewrap libfuzzy-dev python3-dev gdb wine xvfb xauth) ;;
-    dnf)    full_packages=(valgrind bubblewrap ssdeep-devel python3-devel gdb wine xorg-x11-server-Xvfb xorg-x11-xauth) ;;
-    pacman) full_packages=(valgrind bubblewrap ssdeep gdb wine xorg-server-xvfb xorg-xauth) ;;
+    apt)    full_packages=(valgrind bubblewrap libfuzzy-dev python3-dev gdb wine xvfb xauth xserver-xephyr) ;;
+    dnf)    full_packages=(valgrind bubblewrap ssdeep-devel python3-devel gdb wine xorg-x11-server-Xvfb xorg-x11-xauth xorg-x11-server-Xephyr) ;;
+    pacman) full_packages=(valgrind bubblewrap ssdeep gdb wine xorg-server-xvfb xorg-xauth xorg-server-xephyr) ;;
   esac
 fi
 [[ "$EUID" -ne 0 ]] || die "run this script as a regular user, without sudo; it uses sudo when needed"
@@ -207,6 +207,7 @@ if [[ "$install_full" == true ]]; then
   check "speakeasy (PE emulation)" "$VENV_DIR/bin/python" -c 'import speakeasy'
   check "wine (PE execution backend)" bash -c 'command -v wine || command -v wine64'
   check "xvfb-run + xauth (headless display)" bash -c 'command -v xvfb-run && command -v xauth'
+  check "Xephyr (nested X server for --dynamic-wine-gui)" bash -c 'command -v Xephyr'
   check "autoit-ripper (AutoIt script extraction)" "$VENV_DIR/bin/python" -c 'import autoit_ripper'
   check "ssdeep"                   "$VENV_DIR/bin/python" -c 'import ssdeep'
   if [[ "$package_manager" == apt ]] && ! dpkg --print-foreign-architectures 2>/dev/null | grep -qx i386; then
@@ -238,6 +239,6 @@ fi
 printf '\nInstallation complete.\n'
 printf 'Run RPDA with: %s/rpda --help   (or %s/.venv/bin/python %s/rpda.py --help)\n' "$SCRIPT_DIR" "$SCRIPT_DIR" "$SCRIPT_DIR"
 if [[ "$install_full" != true ]]; then
-  printf 'Full mode (PyYAML, Textual, r2ghidra, valgrind, bubblewrap, Speakeasy, autoit-ripper, wine+xvfb, ssdeep): %s/install.sh --full\n' "$SCRIPT_DIR"
+  printf 'Full mode (PyYAML, Textual, r2ghidra, valgrind, bubblewrap, Speakeasy, autoit-ripper, wine+xvfb+xephyr, ssdeep): %s/install.sh --full\n' "$SCRIPT_DIR"
 fi
 
