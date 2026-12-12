@@ -50,7 +50,7 @@ CATEGORIES = [
 # --------------------------------------------------------------- PE helpers
 def pe_info(path: str) -> Dict:
     """Minimal header parse: image_base, is_64, is_dotnet. Never raises."""
-    info = {"valid": False, "image_base": None, "is_64": False, "is_dotnet": False}
+    info = {"valid": False, "image_base": None, "image_size": None, "is_64": False, "is_dotnet": False}
     try:
         with open(path, "rb") as fh:
             d = fh.read(4096)
@@ -61,6 +61,8 @@ def pe_info(path: str) -> Dict:
             return info
         opt = pe + 24
         magic = struct.unpack_from("<H", d, opt)[0]
+        if opt + 60 <= len(d):
+            info["image_size"] = struct.unpack_from("<I", d, opt + 56)[0] or None
         if magic == 0x20B:
             info["is_64"] = True
             info["image_base"] = struct.unpack_from("<Q", d, opt + 24)[0]
@@ -321,18 +323,20 @@ _BEHAVIOR_RULES = [
      r"^createfile[aw]?$", r"generic_write|file_append_data|create_always|create_new|truncate_existing"),
     ("FILE_DROP", "medium", "Copies/moves files to an executable name",
      r"movefile|copyfile", r"\.(exe|dll|bat|ps1|vbs|sys)\b"),
+    ("ANTI_VM", "medium", "Probes for Wine / virtualization artefacts",
+     r"^getprocaddress$", r"wine_get|vboxservice|vmtoolsd|vmware"),
     ("DYN_RESOLVE", "low", "Resolves APIs dynamically at runtime",
      r"^getprocaddress$|^ldrgetprocedureaddress$", None),
 ]
 
 
-def detect_behaviors(t: "EmuTrace") -> List[Dict]:
+def detect_behaviors(t: "EmuTrace", max_evidence: int = 6) -> List[Dict]:
     """Rule-based behaviour flags over the emulated trace. Heuristics, not verdicts."""
     out: Dict[str, Dict] = {}
 
     def add(bid, sev, title, ev):
         e = out.setdefault(bid, {"id": bid, "severity": sev, "title": title, "evidence": []})
-        if ev not in e["evidence"] and len(e["evidence"]) < 6:
+        if ev not in e["evidence"] and len(e["evidence"]) < max_evidence:
             e["evidence"].append(ev)
 
     for c in t.calls:
@@ -356,23 +360,29 @@ def detect_behaviors(t: "EmuTrace") -> List[Dict]:
 
 
 def _faults(t: "EmuTrace") -> List[Dict]:
-    """Emulator faults, enriched with the matching 'exception' event (instruction, code, eip)."""
-    exc = [e for e in t.events if e["kind"] == "exception"]
-    out = []
-    for i, err in enumerate(t.errors):
+    """Emulator faults. Each error is enriched only with the 'exception' event of the SAME run
+    (matched by run label); exception events with no matching error become faults of their own."""
+    exc_by_ep: Dict[str, Dict] = {}
+    for e in t.events:
+        if e["kind"] == "exception":
+            exc_by_ep.setdefault(e.get("ep", ""), e)
+    out, used = [], set()
+    for err in t.errors:
         err = dict(err)
-        if exc and not err.get("instr"):
-            f = exc[min(i, len(exc) - 1)]["fields"]
+        e = exc_by_ep.get(err.get("ep", ""))
+        if e is not None and not err.get("instr"):
+            f = e["fields"]
             err["instr"] = f.get("instruction", "")
             err["code"] = f.get("exception_code", "")
             err["handler"] = f.get("handler_address", "")
+            used.add(err.get("ep", ""))
         out.append(err)
-    if not out:
-        for e in exc:
+    for ep, e in exc_by_ep.items():
+        if ep not in used and not any(x.get("ep", "") == ep for x in t.errors):
             f = e["fields"]
             out.append({"type": "exception", "instr": f.get("instruction", ""),
                         "code": f.get("exception_code", ""), "handler": f.get("handler_address", ""),
-                        "pc": e.get("pc")})
+                        "pc": e.get("pc"), "ep": ep})
     return out
 
 
@@ -394,7 +404,8 @@ def coverage_warning(t: "EmuTrace") -> str:
             f"{len(t.calls)} API call(s); later behaviour was NOT observed")
 
 
-def summarize_trace(t: EmuTrace) -> Dict:
+def summarize_trace(t: EmuTrace, full: bool = False) -> Dict:
+    big = 10 ** 9
     cats: Counter = Counter()
     apis: Counter = Counter()
     for c in t.calls:
@@ -405,14 +416,14 @@ def summarize_trace(t: EmuTrace) -> Dict:
     return {"api_calls": len(t.calls), "entry_points": t.entry_points,
             "instructions": t.instr_count,
             "categories": dict(cats),
-            "top_apis": apis.most_common(60),
-            "timeline": [{"pc": c.pc, "api": c.api, "args": c.args[:6], "ret": c.ret}
-                         for c in t.calls[:80]],
-            "behaviors": detect_behaviors(t),
+            "top_apis": apis.most_common(big if full else 60),
+            "timeline": [{"pc": c.pc, "api": c.api, "args": c.args if full else c.args[:6], "ret": c.ret}
+                         for c in (t.calls if full else t.calls[:80])],
+            "behaviors": detect_behaviors(t, big if full else 6),
             "coverage_warning": coverage_warning(t),
-            "events": t.events[:30],
+            "events": t.events if full else t.events[:30],
             "event_counts": dict(Counter(e["kind"] for e in t.events)),
-            "extras": {k: v[:10] for k, v in t.extras.items()},
+            "extras": {k: (v if full else v[:10]) for k, v in t.extras.items()},
             "errors": _faults(t)[:10], "files": t.files[:20],
             "registry": t.registry[:20], "network": t.network[:20]}
 
@@ -592,6 +603,8 @@ def merge_trace(main: "EmuTrace", sub: "EmuTrace", label: str) -> Dict:
     main.events.extend(sub.events)
     for k, v in sub.extras.items():
         main.extras.setdefault(k, []).extend(v)
+    for er in sub.errors:
+        er["ep"] = label
     main.errors.extend(sub.errors)
     main.entry_points += max(1, sub.entry_points)
     main.instr_count += sub.instr_count
