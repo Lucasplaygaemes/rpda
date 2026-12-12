@@ -169,6 +169,8 @@ def _wine_text(w: Dict, full: bool) -> List[str]:
              f" ({st.get('threads', 0)} thread(s)); timed out: {w.get('timed_out')}, exit: {w.get('exit_code')}")
     if w.get("wine_binary"):
         r.append(f"    wine used: {w['wine_binary']}")
+    if w.get("gui"):
+        r.append("    mode: INTERACTIVE (nested X server window; the trace covers what you did)")
     if w.get("wine_broken"):
         r.append("    !! WINE IS BROKEN ON THIS MACHINE: the results below are NOT about the sample")
     for n in w.get("notes", []):

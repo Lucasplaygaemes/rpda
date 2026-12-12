@@ -511,6 +511,8 @@ int main(int argc, char **argv) {{
                     signals = pb.get('matched_signals', [])
                     if signals:
                         lines.append(f"      signals: {', '.join(signals)}")
+                    if pb.get('capped_reason'):
+                        lines.append(f"      note: confidence {pb['capped_reason']} (weak evidence for a family label)")
             iocs = threat.get('iocs', {}) or {}
             for label, key in (('URLs', 'urls'), ('IPs', 'ips'),
                                ('Domains', 'domains'), ('Mutexes', 'mutexes')):
@@ -856,6 +858,13 @@ int main(int argc, char **argv) {{
                         f"{limit}"
                         for name, limit in fallback_limits.items()
                     ))
+                saturated = [name for name, limit in fallback_limits.items()
+                             if limit and build_info.get(name + '_functions_examined', 0) >= limit]
+                if saturated:
+                    r.append(
+                        f"  !! Limit reached ({', '.join(saturated)}): the call graph is incomplete, so "
+                        f"reachability and 'not reachable' labels may be wrong (raise the limits or "
+                        f"check the radare2 backend)")
             r.append(
                 f"  Reachability : {reachability.get('method', 'unknown')}"
                 + (f" (fallback: {reachability['fallback_reason']})"
