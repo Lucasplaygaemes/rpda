@@ -49,13 +49,13 @@ case "$os_ids" in
     ;;
 esac
 # Extra system packages for --full: dynamic analysis (valgrind + bubblewrap
-# sandbox) and the ssdeep fuzzy-hash bindings (libfuzzy + python headers).
+# sandbox, wine + xvfb for the sandboxed Wine backend) and the ssdeep fuzzy-hash bindings (libfuzzy + python headers).
 full_packages=()
 if [[ "$install_full" == true ]]; then
   case "$package_manager" in
-    apt)    full_packages=(valgrind bubblewrap libfuzzy-dev python3-dev gdb) ;;
-    dnf)    full_packages=(valgrind bubblewrap ssdeep-devel python3-devel gdb) ;;
-    pacman) full_packages=(valgrind bubblewrap ssdeep gdb) ;;
+    apt)    full_packages=(valgrind bubblewrap libfuzzy-dev python3-dev gdb wine xvfb xauth) ;;
+    dnf)    full_packages=(valgrind bubblewrap ssdeep-devel python3-devel gdb wine xorg-x11-server-Xvfb xorg-x11-xauth) ;;
+    pacman) full_packages=(valgrind bubblewrap ssdeep gdb wine xorg-server-xvfb xorg-xauth) ;;
   esac
 fi
 [[ "$EUID" -ne 0 ]] || die "run this script as a regular user, without sudo; it uses sudo when needed"
@@ -98,6 +98,7 @@ esac
 # ---------------------------------------------------------------------------
 export PATH="/usr/local/bin:$HOME/.local/bin:$HOME/bin:$PATH"
 r2_works() { command -v r2 >/dev/null 2>&1 && r2 -v >/dev/null 2>&1; }
+
 if r2_works && [[ "${RPDA_REBUILD_R2:-0}" != "1" ]]; then
   printf 'Radare2 already installed (%s); skipping the source build.\n' "$(command -v r2)"
 else
@@ -130,6 +131,7 @@ else
   run_as_root ldconfig
   hash -r
 fi
+
 # Locate r2 wherever the installer put it and make it visible to this script.
 r2_bin="$(command -v r2 || true)"
 if [[ -z "$r2_bin" ]]; then
@@ -203,7 +205,14 @@ if [[ "$install_full" == true ]]; then
   check "textual (TUI)"            "$VENV_DIR/bin/python" -c 'import textual'
   check "psutil"                   "$VENV_DIR/bin/python" -c 'import psutil'
   check "speakeasy (PE emulation)" "$VENV_DIR/bin/python" -c 'import speakeasy'
+  check "wine (PE execution backend)" bash -c 'command -v wine || command -v wine64'
+  check "xvfb-run + xauth (headless display)" bash -c 'command -v xvfb-run && command -v xauth'
+  check "autoit-ripper (AutoIt script extraction)" "$VENV_DIR/bin/python" -c 'import autoit_ripper'
   check "ssdeep"                   "$VENV_DIR/bin/python" -c 'import ssdeep'
+  if [[ "$package_manager" == apt ]] && ! dpkg --print-foreign-architectures 2>/dev/null | grep -qx i386; then
+    printf '\nNote: 32-bit Windows programs under Wine on Debian/Ubuntu may need i386 support:\n'
+    printf '  sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install wine32\n'
+  fi
   if ! bwrap --ro-bind / / --unshare-all true >/dev/null 2>&1; then
     printf '\nNote: bwrap cannot create user namespaces here (common on Ubuntu 24.04+ with AppArmor).\n'
     printf '  Allow it with: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n'
@@ -225,9 +234,10 @@ if ! bash -lc 'command -v r2' >/dev/null 2>&1; then
   printf '\nNote: r2 is not on the PATH of a fresh login shell. Use %s/rpda (adds it for you)\n' "$SCRIPT_DIR"
   printf '      or add to ~/.profile:  export PATH="%s:$PATH"\n' "$R2_DIR"
 fi
+
 printf '\nInstallation complete.\n'
 printf 'Run RPDA with: %s/rpda --help   (or %s/.venv/bin/python %s/rpda.py --help)\n' "$SCRIPT_DIR" "$SCRIPT_DIR" "$SCRIPT_DIR"
 if [[ "$install_full" != true ]]; then
-  printf 'Full mode (PyYAML, Textual, r2ghidra, valgrind, bubblewrap, Speakeasy, ssdeep): %s/install.sh --full\n' "$SCRIPT_DIR"
+  printf 'Full mode (PyYAML, Textual, r2ghidra, valgrind, bubblewrap, Speakeasy, autoit-ripper, wine+xvfb, ssdeep): %s/install.sh --full\n' "$SCRIPT_DIR"
 fi
 
