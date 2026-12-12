@@ -1099,6 +1099,8 @@ int main(int argc, char **argv) {{
             f for f in funcs
             if any(not v.suppressed_by for v in f.vulnerabilities)
         ]
+        from .embedded import render_text as _emb_section
+        r.extend(_emb_section(analysis_results))
         from .vulnreport import render_text as _vuln_section
         r.extend(_vuln_section(analysis_results))
         if vuln_funcs:

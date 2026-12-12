@@ -34,6 +34,8 @@ def method_label(dyn: Dict) -> str:
         return f"Dynamic verification NOT performed ({dyn.get('reason') or dyn.get('status')})"
     if b == "emulate":
         return "Dynamic verification by EMULATION (Speakeasy/Unicorn) - sample not executed natively"
+    if b == "wine":
+        return "Dynamic verification by REAL EXECUTION under sandboxed Wine (API trace via +relay)"
     return "Dynamic verification by EXECUTION under Valgrind (callgrind coverage + memcheck errors)"
 
 
@@ -67,10 +69,12 @@ def header_facts(a: Dict) -> List[tuple]:
              ("Verification", method_label(dyn))]
     if not dyn:
         return facts
-    facts.append(("Backend", {"emulate": "emulation (speakeasy)", "valgrind": "valgrind",
+    facts.append(("Backend", {"emulate": "emulation (speakeasy)", "valgrind": "valgrind", "wine": "wine (sandboxed)",
                               "none": "none"}.get(dyn.get("backend"), str(dyn.get("backend")))))
-    if dyn.get("backend") == "emulate":
+    if dyn.get("backend") in ("emulate", "wine"):
         facts.append(("Isolation", dyn.get("isolation") or "emulated"))
+        if dyn.get("backend") == "emulate" and (dyn.get("wine") or {}).get("status") == "DONE":
+            facts.append(("Also ran", "Wine (real execution), see WINE EXECUTION below"))
     else:
         sb = dyn.get("sandbox", "?")
         facts.append(("Sandbox", sb if sb != "none" else "NONE (ran directly on host: --dynamic-unsafe)"))
@@ -81,6 +85,192 @@ def header_facts(a: Dict) -> List[tuple]:
     if dyn.get("reason"):
         facts.append(("Note", dyn["reason"]))
     return facts
+
+
+
+def _cap(seq, n, full):
+    return list(seq) if full else list(seq)[:n]
+
+
+def _trace_text(emu: Dict, title: str, full: bool) -> List[str]:
+    r = ["", f"  {title}: {emu['api_calls']} API call(s), {emu['entry_points']} entry point(s)"]
+    if emu.get("note"):
+        r.append(f"    note: {emu['note']}")
+    if emu.get("coverage_warning"):
+        r.append(f"    !! {emu['coverage_warning']}")
+    for d in emu.get("deep_passes", []):
+        r.append(f"      deep {d['label']}: " + (f"{d['api_calls']} API call(s)"
+                 + (f" [from {d['source']}]" if d.get("source") == "log" else "")
+                 + (", faulted" if d.get("fault") else "") if d["ok"] else f"failed ({d['error']})"))
+        if d.get("diag"):
+            r.append(f"        diag: {d['diag']}")
+    cc = emu.get("cross_check") or {}
+    if cc.get("families"):
+        r.append(f"    STATIC vs DYNAMIC (imported capability APIs seen: "
+                 f"{cc['observed_total']}/{cc['imported_total']}):")
+        for f in cc["families"]:
+            miss = _cap(f["missing"], 5, full)
+            r.append(f"      {f['family']:<12} {len(f['observed'])}/{f['imported']} observed"
+                     + (f" | NOT observed: {', '.join(miss)}"
+                        + ("…" if len(miss) < len(f["missing"]) else "") if f["missing"] else ""))
+        if cc.get("resolved_at_runtime"):
+            r.append("      resolved at runtime (GetProcAddress): "
+                     + ", ".join(_cap(cc["resolved_at_runtime"], 12, full)))
+        r.append("      (not observed = not reached by this run, not proof of absence)")
+    if emu.get("behaviors"):
+        r.append("    SUSPICIOUS BEHAVIOURS (heuristic, review manually):")
+        for b in emu["behaviors"]:
+            r.append(f"      [{b['severity'].upper()}] {b['id']}: {b['title']}")
+            for ev in _cap(b["evidence"], 3, full):
+                r.append(f"          {ev}")
+    else:
+        r.append("    suspicious behaviours: none matched the rules")
+    if emu["categories"]:
+        r.append("    categories: " + ", ".join(f"{k}={n}" for k, n in sorted(emu["categories"].items())))
+    for name, n in _cap(emu["top_apis"], 40, full):
+        r.append(f"    {name} x{n}")
+    if emu.get("timeline"):
+        r.append("    call timeline (execution order):")
+        for c in _cap(emu["timeline"], 40, full):
+            r.append(f"      {c['pc']:#x} {c['api']}({', '.join(c['args'])})"
+                     + (f" -> {c['ret']}" if c.get("ret") else ""))
+    if emu.get("events"):
+        cnt = ", ".join(f"{k}={n}" for k, n in sorted(emu.get("event_counts", {}).items()))
+        r.append(f"    emulator events: {cnt}")
+        for e in _cap(emu["events"], 15, full):
+            r.append(f"      [{e['kind']}] {e['detail']}")
+    for key, items in (emu.get("extras") or {}).items():
+        r.append(f"    {key}: {len(items)} record(s)")
+        for x in _cap(items, 5, full):
+            r.append(f"      {x}")
+    for label in ("network", "files", "registry"):
+        for x in _cap(emu.get(label, []), 5, full):
+            r.append(f"    [{label}] {x}")
+    for e in _cap(emu["errors"], 3, full):
+        r.append(f"    [emulator fault] {e.get('type')}"
+                 + (f" in {e['ep']}" if str(e.get("ep", "")).startswith("call@") else "")
+                 + f": {e.get('instr') or '?'}"
+                 + (f" (code {e['code']}" + (f", SEH handler {e['handler']}" if e.get('handler') else "") + ")"
+                    if e.get("code") else ""))
+    if emu["errors"]:
+        r.append("    note: faults usually mean the emulator hit something it cannot model (stubbed")
+        r.append("          API results, GUI, missing files); coverage ends there. Not a sample bug by itself.")
+    return r
+
+
+def _wine_text(w: Dict, full: bool) -> List[str]:
+    r = ["", "  WINE EXECUTION (real run, sandboxed):"]
+    if w.get("status") != "DONE":
+        r.append(f"    not run: {w.get('reason') or w.get('status')}")
+        return r
+    st = w.get("stats", {})
+    r.append(f"    isolation: {w.get('isolation')}")
+    r.append(f"    relay calls: {st.get('total_calls', 0)} total, {st.get('sample_calls', 0)} issued by the sample"
+             f" ({st.get('threads', 0)} thread(s)); timed out: {w.get('timed_out')}, exit: {w.get('exit_code')}")
+    if w.get("wine_binary"):
+        r.append(f"    wine used: {w['wine_binary']}")
+    if w.get("wine_broken"):
+        r.append("    !! WINE IS BROKEN ON THIS MACHINE: the results below are NOT about the sample")
+    for n in w.get("notes", []):
+        r.append(f"    !! {n}")
+    mc = w.get("message_counts") or {}
+    if mc:
+        r.append("    wine messages: " + ", ".join(f"{k} x{n}" for k, n in sorted(mc.items())))
+        for m in _cap(w.get("messages", []), 5, full):
+            r.append(f"      {m}")
+    if w.get("boot_tail"):
+        r.append("    prefix init (wineboot) output:")
+        for l in w["boot_tail"]:
+            r.append(f"      {l}")
+    if w.get("log_tail"):
+        r.append("    log tail:")
+        for l in w["log_tail"]:
+            r.append(f"      {l}")
+    if w.get("log_path"):
+        r.append(f"    raw log (first 20 MB): {w['log_path']}")
+    r += _trace_text(w, "Wine trace", full)
+    return r
+
+
+def _trace_md(emu: Dict, title: str, full: bool) -> List[str]:
+    md = ["", f"### {title}",
+          f"{emu['api_calls']} API call(s) across {emu['entry_points']} entry point(s)."]
+    if emu.get("note"):
+        md.append(f"- *Note*: {emu['note']}")
+    if emu.get("coverage_warning"):
+        md += ["", f"> **Warning**: {emu['coverage_warning']}"]
+    for d in emu.get("deep_passes", []):
+        md.append(f"  - deep `{d['label']}`: " + (f"{d['api_calls']} API call(s)"
+                  + (", faulted" if d.get("fault") else "") if d["ok"] else f"failed ({d['error']})"))
+    cc = emu.get("cross_check") or {}
+    if cc.get("families"):
+        md += ["", f"**Static vs dynamic** - imported capability APIs observed: "
+                   f"{cc['observed_total']}/{cc['imported_total']}", "",
+               "| Family | Observed | Not observed |", "|---|---|---|"]
+        for f in cc["families"]:
+            md.append(f"| {f['family']} | {len(f['observed'])}/{f['imported']} | "
+                      f"{', '.join(_cap(f['missing'], 6, full)) or '-'} |")
+        if cc.get("resolved_at_runtime"):
+            md += ["", "Resolved at runtime (GetProcAddress): "
+                   + ", ".join(f"`{x}`" for x in _cap(cc["resolved_at_runtime"], 12, full))]
+        md += ["", "*Not observed = not reached by this run, not proof of absence.*", ""]
+    if emu.get("behaviors"):
+        md += ["", "**Suspicious behaviours** *(heuristic rules; review manually)*", "",
+               "| Severity | Behaviour | Evidence |", "|---|---|---|"]
+        for b in emu["behaviors"]:
+            ev = "<br>".join(f"`{x[:110]}`".replace("|", "/") for x in _cap(b["evidence"], 3, full))
+            md.append(f"| {b['severity'].upper()} | **{b['id']}** {b['title']} | {ev} |")
+        md.append("")
+    else:
+        md.append("- **Suspicious behaviours**: none matched the rules")
+    if emu["categories"]:
+        md.append("- **Categories**: " + ", ".join(f"{k} {n}" for k, n in sorted(emu["categories"].items())))
+    md.append("- **APIs**: " + ", ".join(f"`{n}` x{c}" for n, c in _cap(emu["top_apis"], 40, full)))
+    if emu.get("timeline"):
+        md += ["", "**Call timeline (execution order)**", "", "| PC | API | Args | Return |", "|---|---|---|---|"]
+        for c in _cap(emu["timeline"], 40, full):
+            md.append(f"| `{c['pc']:#x}` | `{c['api']}` | {'; '.join(c['args'])[:(400 if full else 90)].replace('|', '/')} | "
+                      f"{c.get('ret') or ''} |")
+        md.append("")
+    if emu.get("events"):
+        cnt = ", ".join(f"{k} {n}" for k, n in sorted(emu.get("event_counts", {}).items()))
+        md.append(f"- **Emulator events**: {cnt}")
+        for e in _cap(emu["events"], 15, full):
+            md.append(f"  - `{e['kind']}`: {e['detail']}")
+    for key, items in (emu.get("extras") or {}).items():
+        md.append(f"- **{key}** ({len(items)}): " + "; ".join(f"`{x}`" for x in _cap(items, 5, full)))
+    for label in ("network", "files", "registry"):
+        if emu.get(label):
+            md.append(f"- **{label.capitalize()}**: " + "; ".join(f"`{x}`" for x in _cap(emu[label], 5, full)))
+    for e in _cap(emu["errors"], 3, full):
+        md.append(f"- *emulator fault*: {e.get('type')} `{e.get('instr') or '?'}`"
+                  + (f" (code {e['code']})" if e.get("code") else ""))
+    if emu["errors"]:
+        md.append("- *Note*: a fault usually means the emulator hit something it cannot model "
+                  "(stubbed API results, GUI, missing files); coverage ends there. Not a sample bug by itself.")
+    return md
+
+
+def _wine_md(w: Dict, full: bool) -> List[str]:
+    md = ["", "### Wine execution (real run, sandboxed)"]
+    if w.get("status") != "DONE":
+        return md + [f"*Not run*: {w.get('reason') or w.get('status')}"]
+    st = w.get("stats", {})
+    md.append(f"- **Isolation**: {w.get('isolation')}")
+    md.append(f"- **Relay calls**: {st.get('total_calls', 0)} total, {st.get('sample_calls', 0)} issued by the sample; "
+              f"timed out: {w.get('timed_out')}, exit: {w.get('exit_code')}")
+    for n in w.get("notes", []):
+        md.append(f"> **Warning**: {n}")
+    mc = w.get("message_counts") or {}
+    if mc:
+        md.append("- **Wine messages**: " + ", ".join(f"`{k}` x{n}" for k, n in sorted(mc.items())))
+    if w.get("boot_tail"):
+        md += ["- **Prefix init output**:"] + [f"  - `{l}`" for l in w["boot_tail"]]
+    if w.get("log_tail"):
+        md += ["- **Log tail**:"] + [f"  - `{l}`" for l in w["log_tail"]]
+    if w.get("log_path"):
+        md.append(f"- **Raw log**: `{w['log_path']}`")
+    return md + _trace_md(w, "Wine trace", full)
 
 
 def render_text(results: Dict) -> List[str]:
@@ -104,68 +294,13 @@ def render_text(results: Dict) -> List[str]:
         r.append(f"        static : line {row['line']}: {row['code'][:100]}")
     if len(a["rows"]) > 60:
         r.append(f"  ... {len(a['rows']) - 60} more finding(s)")
-    emu = a["dyn"].get("emulation") if a["dyn"] else None
-    if emu:
-        r.append("")
-        r.append(f"  Emulation: {emu['api_calls']} API call(s), {emu['entry_points']} entry point(s)")
-        if emu.get("note"):
-            r.append(f"    note: {emu['note']}")
-        if emu["categories"]:
-            r.append("    categories: " + ", ".join(f"{k}={n}" for k, n in sorted(emu["categories"].items())))
-        if emu.get("coverage_warning"):
-            r.append(f"    !! {emu['coverage_warning']}")
-        for d in emu.get("deep_passes", []):
-            r.append(f"      deep {d['label']}: " + (f"{d['api_calls']} API call(s)"
-                     + (f" [from {d['source']}]" if d.get("source") == "log" else "")
-                     + (", faulted" if d.get("fault") else "") if d["ok"] else f"failed ({d['error']})"))
-            if d.get("diag"):
-                r.append(f"        diag: {d['diag']}")
-        cc = emu.get("cross_check") or {}
-        if cc.get("families"):
-            r.append(f"    STATIC vs DYNAMIC (imported capability APIs seen in emulation: "
-                     f"{cc['observed_total']}/{cc['imported_total']}):")
-            for f in cc["families"]:
-                n = len(f["observed"])
-                r.append(f"      {f['family']:<12} {n}/{f['imported']} observed"
-                         + (f" | NOT observed: {', '.join(f['missing'][:5])}"
-                            + ("…" if len(f["missing"]) > 5 else "") if f["missing"] else ""))
-            if cc.get("resolved_at_runtime"):
-                r.append("      resolved at runtime (GetProcAddress): " + ", ".join(cc["resolved_at_runtime"][:12]))
-            r.append("      (not observed = not reached by this emulation, not proof of absence)")
-        if emu.get("behaviors"):
-            r.append("    SUSPICIOUS BEHAVIOURS (heuristic, review manually):")
-            for b in emu["behaviors"]:
-                r.append(f"      [{b['severity'].upper()}] {b['id']}: {b['title']}")
-                for ev in b["evidence"][:3]:
-                    r.append(f"          {ev}")
-        else:
-            r.append("    suspicious behaviours: none matched the rules")
-        for name, n in emu["top_apis"][:40]:
-            r.append(f"    {name} x{n}")
-        if emu.get("timeline"):
-            r.append("    call timeline (execution order):")
-            for c in emu["timeline"][:40]:
-                r.append(f"      {c['pc']:#x} {c['api']}({', '.join(c['args'])})"
-                         + (f" -> {c['ret']}" if c.get("ret") else ""))
-        if emu.get("events"):
-            cnt = ", ".join(f"{k}={n}" for k, n in sorted(emu.get("event_counts", {}).items()))
-            r.append(f"    emulator events: {cnt}")
-            for e in emu["events"][:15]:
-                r.append(f"      [{e['kind']}] {e['detail']}")
-        for key, items in (emu.get("extras") or {}).items():
-            r.append(f"    {key}: {len(items)} record(s)")
-            for x in items[:5]:
-                r.append(f"      {x}")
-        for label in ("network", "files", "registry"):
-            for x in emu.get(label, [])[:5]:
-                r.append(f"    [{label}] {x}")
-        for e in emu["errors"][:3]:
-            r.append(f"    [emulator fault] {e.get('type')}: {e.get('instr') or '?'}"
-                     + (f" (code {e['code']}" + (f", SEH handler {e['handler']}" if e.get('handler') else "") + ")"
-                        if e.get("code") else ""))
-        if emu["errors"]:
-            r.append("    note: faults usually mean the emulator hit something it cannot model (stubbed")
-            r.append("          API results, GUI, missing files); coverage ends there. Not a sample bug by itself.")
+    full = bool(results.get("show_all_data"))
+    if a["dyn"] and a["dyn"].get("emulation"):
+        r += _trace_text(a["dyn"]["emulation"], "Emulation", full)
+    if a["dyn"] and a["dyn"].get("wine"):
+        r += _wine_text(a["dyn"]["wine"], full)
+    from . import crossref
+    r += crossref.render_text(results)
     if a["dyn"]:
         for u in a["dyn"].get("unattributed", [])[:15]:
             r.append(f"  [unattributed runtime error] {u['kind']}: {u['what']} "
@@ -197,63 +332,13 @@ def render_markdown(results: Dict) -> List[str]:
                       f"`{row['function'][:40]}` | {row['status']} | {why[:110]} |")
     else:
         md.append("*No live findings.*")
-    emu = a["dyn"].get("emulation") if a["dyn"] else None
-    if emu:
-        md += ["", "### Emulation behaviour",
-               f"{emu['api_calls']} API call(s) across {emu['entry_points']} entry point(s)."]
-        if emu.get("note"):
-            md.append(f"- *Note*: {emu['note']}")
-        if emu["categories"]:
-            md.append("- **Categories**: " + ", ".join(f"{k} {n}" for k, n in sorted(emu["categories"].items())))
-        if emu.get("coverage_warning"):
-            md += ["", f"> **Warning**: {emu['coverage_warning']}"]
-        for d in emu.get("deep_passes", []):
-            md.append(f"  - deep `{d['label']}`: " + (f"{d['api_calls']} API call(s)"
-                      + (", faulted" if d.get("fault") else "") if d["ok"] else f"failed ({d['error']})"))
-        cc = emu.get("cross_check") or {}
-        if cc.get("families"):
-            md += ["", f"**Static vs dynamic** — imported capability APIs observed in emulation: "
-                       f"{cc['observed_total']}/{cc['imported_total']}", "",
-                   "| Family | Observed | Not observed |", "|---|---|---|"]
-            for f in cc["families"]:
-                md.append(f"| {f['family']} | {len(f['observed'])}/{f['imported']} | "
-                          f"{', '.join(f['missing'][:6]) or '—'} |")
-            if cc.get("resolved_at_runtime"):
-                md.append("")
-                md.append("Resolved at runtime (GetProcAddress): " + ", ".join(f"`{x}`" for x in cc["resolved_at_runtime"][:12]))
-            md += ["", "*Not observed = not reached by this emulation, not proof of absence.*", ""]
-        if emu.get("behaviors"):
-            md += ["", "**Suspicious behaviours** *(heuristic rules; review manually)*", "",
-                   "| Severity | Behaviour | Evidence |", "|---|---|---|"]
-            for b in emu["behaviors"]:
-                ev = "<br>".join(f"`{x[:110]}`".replace("|", "/") for x in b["evidence"][:3])
-                md.append(f"| {b['severity'].upper()} | **{b['id']}** {b['title']} | {ev} |")
-            md.append("")
-        else:
-            md.append("- **Suspicious behaviours**: none matched the rules")
-        md.append("- **APIs**: " + ", ".join(f"`{n}` x{c}" for n, c in emu["top_apis"][:40]))
-        if emu.get("timeline"):
-            md += ["", "**Call timeline (execution order)**", "", "| PC | API | Args | Return |", "|---|---|---|---|"]
-            for c in emu["timeline"][:40]:
-                md.append(f"| `{c['pc']:#x}` | `{c['api']}` | {'; '.join(c['args'])[:90].replace('|', '/')} | "
-                          f"{c.get('ret') or ''} |")
-            md.append("")
-        if emu.get("events"):
-            cnt = ", ".join(f"{k} {n}" for k, n in sorted(emu.get("event_counts", {}).items()))
-            md.append(f"- **Emulator events**: {cnt}")
-            for e in emu["events"][:15]:
-                md.append(f"  - `{e['kind']}`: {e['detail']}")
-        for key, items in (emu.get("extras") or {}).items():
-            md.append(f"- **{key}** ({len(items)}): " + "; ".join(f"`{x}`" for x in items[:5]))
-        for label in ("network", "files", "registry"):
-            if emu.get(label):
-                md.append(f"- **{label.capitalize()}**: " + "; ".join(f"`{x}`" for x in emu[label][:5]))
-        for e in emu["errors"][:3]:
-            md.append(f"- *emulator fault*: {e.get('type')} `{e.get('instr') or '?'}`"
-                      + (f" (code {e['code']})" if e.get("code") else ""))
-        if emu["errors"]:
-            md.append("- *Note*: a fault usually means the emulator hit something it cannot model "
-                      "(stubbed API results, GUI, missing files); coverage ends there. Not a sample bug by itself.")
+    full = bool(results.get("show_all_data"))
+    if a["dyn"] and a["dyn"].get("emulation"):
+        md += _trace_md(a["dyn"]["emulation"], "Emulation behaviour", full)
+    if a["dyn"] and a["dyn"].get("wine"):
+        md += _wine_md(a["dyn"]["wine"], full)
+    from . import crossref
+    md += crossref.render_markdown(results)
     if a["dyn"] and a["dyn"].get("unattributed"):
         md += ["", "### Runtime errors not tied to a finding"]
         for u in a["dyn"]["unattributed"][:15]:
