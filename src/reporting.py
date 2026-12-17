@@ -498,6 +498,10 @@ int main(int argc, char **argv) {{
             if threat.get('overlay_size'):
                 lines.append(f"Overlay  : {threat['overlay_size']} bytes "
                              f"({threat.get('overlay_kind', 'unknown')})")
+            _au = threat.get('authenticode') or {}
+            if _au.get('present'):
+                from . import authenticode as _a
+                lines.append("Signature: " + _a.summary_line(_au) + " [chain/signature not validated]")
             if threat.get('crypto_detected'):
                 lines.append("Crypto   : " + ", ".join(
                     c['algo'] for c in threat['crypto_detected']))
@@ -865,6 +869,11 @@ int main(int argc, char **argv) {{
                         f"  !! Limit reached ({', '.join(saturated)}): the call graph is incomplete, so "
                         f"reachability and 'not reachable' labels may be wrong (raise the limits or "
                         f"check the radare2 backend)")
+            if reachability.get('indirect_edges') or reachability.get('indirect_data_roots'):
+                r.append(
+                    f"  Indirect refs: {reachability.get('indirect_edges', 0)} address-taken call edge(s) and "
+                    f"{reachability.get('indirect_data_roots', 0)} data-pointer root(s) added to reachability "
+                    f"(callbacks, window procedures, tables; low confidence)")
             r.append(
                 f"  Reachability : {reachability.get('method', 'unknown')}"
                 + (f" (fallback: {reachability['fallback_reason']})"
