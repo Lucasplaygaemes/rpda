@@ -1,0 +1,5 @@
+# Best-effort extras installed one by one by ./install.sh --full.
+# A failed build only disables the related feature.
+speakeasy-emulator
+autoit-ripper
+ssdeep
