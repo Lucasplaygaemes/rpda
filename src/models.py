@@ -105,6 +105,7 @@ class ThreatReport:
     evidence_support: int = 0
     suspicious_strings: List[Dict] = field(default_factory=list)
     score_breakdown: Dict = field(default_factory=dict)
+    authenticode: Optional[Dict] = None
 def _normalize_to_dict(obj):
     if obj is None or isinstance(obj, (str, int, float, bool)):
         return obj

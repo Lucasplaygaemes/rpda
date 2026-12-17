@@ -985,10 +985,20 @@ class ThreatMixin:
             else:
                 _pts('anomalous_sections', min(15, len(anomalies) * 5))
                 reasons.append(f"anomalous sections: {len(anomalies)}")
-        if overlay_kind == 'authenticode':
+        auth: Dict = {}
+        try:
+            from . import authenticode as _auth
+            auth = _auth.parse(self.binary_path)
+        except Exception as e:
+            logger.debug(f"authenticode parse failed: {e}")
+        if overlay_kind == 'authenticode' and not auth.get('present'):
             reasons.append(
                 'Authenticode certificate-table marker detected; '
                 'signature integrity and signer trust were not validated')
+        if auth.get('present'):
+            from . import authenticode as _auth
+            reasons.append("Authenticode signature: " + _auth.summary_line(auth) +
+                           " (signature and certificate chain NOT validated)")
         m = self.mitigations or {}
         if not m.get('pie') and not m.get('canary') and not m.get('nx'):
             _pts('mitigations', 5)
@@ -1000,6 +1010,21 @@ class ThreatMixin:
         has_anomaly = (overlay_kind == 'executable'
                        or bool(anomalies)
                        or packing.get('entrypoint_anomaly', False))
+        if auth.get('present'):
+            _sg = auth.get('signer') or {}
+            _bad = bool(
+                known_hits
+                or any(p.get('confidence') in ('high', 'medium') for p in persistence)
+                or any(i.get('confidence') in ('high', 'medium') for i in injection)
+                or any(c.get('confidence') == 'high' for c in credential_access)
+                or any(x.get('confidence') == 'high' for x in shellcode))
+            if (auth.get('integrity') == 'match' and _sg and not _sg.get('self_signed')
+                    and auth.get('cert_valid', True) and not _bad and score > 0):
+                applied = min(15.0, score)
+                reasons.append(f"authenticode-signed (-{applied:.0f} from {score:.0f}): signed by "
+                               f"{_sg.get('subject_cn') or _sg.get('subject')}, signed digest matches the file")
+                breakdown['authenticode'] -= applied
+                score -= applied
         # ---- teto para evidencia fraca ---------------------------------
         # Soma de sinais contextuais (imports, strings, dominios, mutex)
         # nunca deve, sozinha, levar a um veredito alto.
@@ -1104,6 +1129,7 @@ class ThreatMixin:
                 suspicious_strings,
                 key=lambda x: x.get('kind') != 'known_malware')[:200],
             score_breakdown={k: round(v, 1) for k, v in breakdown.items()},
+            authenticode=auth or None,
         )
         if getattr(self, 'enable_playbooks', True):
             try:
