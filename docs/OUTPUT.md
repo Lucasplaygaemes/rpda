@@ -118,6 +118,7 @@ Reasons  :
   - authenticode-signed (-15 from 15)
 MITRE    : T1486
 Overlay  : 8280 bytes (authenticode)
+Signature: Example Publisher Ltd (issued by Example CA); cert valid 2024-01-02..2026-01-02; timestamped 2025-03-04 10:11:12; signed digest MATCHES the file [chain/signature not validated]
 Crypto   : SHA256 (full implementation)
 Likely family:
   - Firmware / Diagnostic Tool (0.85) — Serial/firmware tool
@@ -375,6 +376,9 @@ Key top-level fields:
     "iocs": {...},
     "anomalous_sections": [...],
     "overlay_size": 8280,
+    "authenticode": {"present": true, "signer": {"subject_cn": "...", "issuer_cn": "...", "not_before": "...", "not_after": "...", "self_signed": false},
+                     "timestamp": {"kind": "rfc3161", "time": "..."}, "integrity": "match", "cert_valid": true,
+                     "trust": "not validated (chain, signature and revocation are not checked)"},
     "overlay_kind": "authenticode",     // authenticode | autoit | executable | nsis | inno_setup | zip | manifest | unknown | none
     "persistence_indicators": [...],
     "anti_debug_indicators": [...],

@@ -127,9 +127,10 @@ the corresponding code path executes. Likewise, role hints such as
 `network_client_candidate` are suggestions based on imports, not a definitive
 description of the product. Reports and the TUI label these as static evidence
 and preserve the supporting API names. The current PE parser does not yet
-extract the Authenticode signer or validate trust. It does locate the certificate table (PE security
-data directory) and separates it from other overlay data (see 10.9), and it extracts the version-resource
-metadata (product, company, description, versions) when present.
+validate Authenticode trust: it reads the signer (subject, issuer, validity, timestamp) and checks that the digest
+signed inside the signature still matches the file (`src/authenticode.py`, see 10.9), but it does not verify the
+signature itself, the certificate chain or revocation. It also extracts the version-resource metadata (product,
+company, description, versions) when present.
 
 To inspect these values in an analysis JSON, look at:
 
@@ -403,9 +404,9 @@ Type impacts (base):
 
 Logs edge counts from each method so you can see which one worked. When a fallback limit is reached
 (`callrefs examined 500/500`, `pdfj examined 200/200`) the report prints a `!! Limit reached` warning: the graph is
-incomplete, so reachability and "not reachable" labels may be wrong. Direct call edges only: callbacks registered
-through function pointers (window procedures, `CreateThread` targets, timers) are not edges, so GUI programs show
-low reachability.
+incomplete, so reachability and "not reachable" labels may be wrong. Disassembly call edges are direct only; callbacks
+registered through function pointers (window procedures, `CreateThread` targets, timers, vtables) are recovered
+separately as address-taken references (9.2).
 
 ### 9.2 Reachability
 
@@ -416,6 +417,15 @@ low reachability.
 - All exports from `iEj`
 
 Then BFS. Findings in unreachable functions get confidence `−0.20` and severity `−2.0`.
+
+**Address-taken functions** (`src/addrtaken.py`, `_add_address_taken_edges`, PE x86/x64, native only): references to a
+function's address that are not calls are found with byte patterns: `push imm32` / `mov r32, imm32` / `mov [mem], imm32`
+(x86), `lea r64, [rip+disp]` (x64), and pointer-sized values in data sections (tables, vtables, `WNDCLASS`
+structures). A reference inside a function becomes a low-confidence edge `caller -> target` (source `address_taken`,
+confidence `0.30`) in the call graph (and thus in paths-to-entry); a pointer found only in data becomes an extra
+reachability root. The report shows `Indirect refs: N address-taken call edge(s) and M data-pointer root(s)`.
+These are hints: an immediate can coincide with a function address (targets must be known function starts and the
+reference must look like an instruction operand).
 
 **Guards:** if the call graph is empty (r2 failed), or reachability covers `< 20%` of functions, a warning is logged and `_reachable_unavailable=True` is set. Downstream, injection/persistence APIs without reachable XRefs are downgraded.
 
@@ -553,10 +563,18 @@ the certificate table from other trailing data, then classifies the remaining ov
 | `executable` / `nsis` / `inno_setup` / `zip` / `manifest` | recognised by magic bytes |
 | `unknown` | anything else (+5 points outside installers) |
 
-For `kind == 'authenticode'`:
+**Signature facts** (`src/authenticode.py`, pure Python, no dependencies): the certificate table is parsed (PKCS#7
+SignedData) to report signer and issuer, validity dates, timestamp (countersignature or RFC 3161) and whether the digest
+signed in the signature matches the Authenticode hash of the file (`integrity`: `match` / `mismatch` / `unchecked`).
+Result in `threat_analysis.authenticode`; the report prints a `Signature:` line.
 
-- `-15` score if no malicious behavioral signal present
-- Skipped if persistence/injection/high-conf shellcode is present
+**Not done**: the signature over the signed attributes, the certificate chain against trusted roots and revocation are
+**not** validated. A signature is evidence, never proof: signed malware with stolen certificates exists.
+
+**Score effect**: `-15` (not below 0) only when the signed digest matches the file, the signer certificate is not
+self-signed and was valid at signing time (timestamp) or now, **and** there is no hard malicious evidence (known
+malware artifact, persistence/injection of medium+ confidence, credential access, high-confidence shellcode). A
+`mismatch` (file modified after signing) never lowers the score.
 
 ### 10.10 Embedded scripts
 
@@ -893,6 +911,8 @@ ASCII markers only (`[+]`, `[ ]`, `[!]`) for maximum terminal compatibility.
 | Dynamic verification | `dynamic.py` — `DynamicMixin`, `check_safety`, `parse_memcheck_xml`, `parse_callgrind`, `determine_status` |
 | Emulation backend | `dynamic_emu.py` — `parse_speakeasy_report`, `determine_status_emu`, `detect_behaviors`, `cross_check`, `_worker`, `_worker_deep` |
 | Wine backend | `dynamic_wine.py` — `parse_relay_file`, `build_inner_command`, `wine_boot_broken`, `running_wine_processes`, GUI helpers; `dynamic.py` — `_dyn_run_wine` |
+| Authenticode | `authenticode.py` — `parse`, `pe_authenticode_hash`, `summary_line` |
+| Address-taken functions | `addrtaken.py` — `find_address_taken`, `classify`; `radare.py` — `_add_address_taken_edges` |
 | Embedded scripts | `embedded.py` — `analyze_embedded`, `extract_autoit`, `analyze_script` |
 | Cross-reference table | `crossref.py` — `build`, `render_text`, `render_markdown` |
 | Background analyses (TUI) | `jobs.py` — `build_command`, `AnalysisJob`, `JobManager`; `tui.py` — `NewWorkspaceScreen`, `JobsScreen` |
