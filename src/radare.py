@@ -862,6 +862,64 @@ class RadareMixin:
             'edge_evidence': edge_evidence(),
             'build_info': build_info,
         }
+    def _add_address_taken_edges(self, functions: List[Dict]) -> Dict:
+        """Add low-confidence edges for functions whose address is taken (callbacks, WndProc,
+        thread routines, vtables). Code references become caller->target edges; pointers found
+        in data sections become extra reachability roots (`_indirect_roots`)."""
+        from . import addrtaken as AT
+        info = {'refs': 0, 'edges': 0, 'data_roots': 0}
+        self._indirect_roots = {}
+        self._indirect_edges = []
+        if getattr(self, 'profile', {}).get('language') == 'dotnet':
+            return info
+        try:
+            with open(self.binary_path, 'rb') as fh:
+                data = fh.read(256 << 20)
+        except OSError:
+            return info
+        layout = AT.parse_pe_layout(data)
+        if not layout:
+            return info
+        sizes: Dict[int, int] = {}
+        for f in functions:
+            a = self._normalize_addr(f.get('addr'))
+            try:
+                ai = int(a, 16) if a else None
+            except ValueError:
+                ai = None
+            if ai is not None:
+                sizes[ai] = int(f.get('size') or f.get('realsz') or 0)
+        if not sizes:
+            return info
+        ordered = sorted(sizes)
+        intervals = []
+        for i, st in enumerate(ordered):
+            end = st + sizes[st] if sizes[st] else (ordered[i + 1] if i + 1 < len(ordered) else st + 1)
+            intervals.append((st, end))
+        refs = AT.find_address_taken(data, ordered, layout)
+        edges, roots = AT.classify(refs, intervals)
+        info['refs'] = len(refs)
+        forward = self._call_graph.setdefault('forward', {})
+        reverse = self._call_graph.setdefault('reverse', {})
+        evidence = self._call_graph.setdefault('edge_evidence', [])
+        existing = {(e.get('caller'), e.get('callee')): e for e in evidence}
+        for caller, target, kind in edges:
+            c, t = hex(caller), hex(target)
+            if t in forward.get(c, set()):
+                key = (c, t)
+                if key in existing:
+                    existing[key]['sources'].append({'name': 'address_taken', 'confidence': 0.30})
+                continue
+            forward.setdefault(c, set()).add(t)
+            reverse.setdefault(t, set()).add(c)
+            evidence.append({'caller': c, 'callee': t,
+                             'sources': [{'name': 'address_taken', 'confidence': 0.30}]})
+            self._indirect_edges.append({'caller': c, 'callee': t, 'kind': kind})
+        info['edges'] = len(self._indirect_edges)
+        self._indirect_roots = {hex(t): k for t, k in roots.items()}
+        info['data_roots'] = len(self._indirect_roots)
+        return info
+
     def _compute_reachability(self, functions: List[Dict]) -> Set[str]:
         if (getattr(self, 'profile', {}).get('language') == 'dotnet'
                 and getattr(self, '_managed_analysis', None)
@@ -975,6 +1033,21 @@ class RadareMixin:
                 if nxt not in reachable:
                     reachable.add(nxt)
                     queue.append(nxt)
+        # callbacks stored in data tables (vtables, handler tables, WNDCLASS in .data): low-confidence roots
+        indirect = getattr(self, '_indirect_roots', {}) or {}
+        added = 0
+        for root in indirect:
+            if root not in reachable:
+                reachable.add(root)
+                queue.append(root)
+                added += 1
+        while queue:
+            cur = queue.popleft()
+            for nxt in self._call_graph['forward'].get(cur, set()):
+                if nxt not in reachable:
+                    reachable.add(nxt)
+                    queue.append(nxt)
+        self._indirect_roots_added = added
         self._entry_nodes = entries
         self._reachability_method = 'call_graph_bfs'
         self._reachability_fallback = None

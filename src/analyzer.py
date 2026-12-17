@@ -435,6 +435,8 @@ class ReverseEngineerAnalyzer(
                 'fallback_reason': getattr(
                     self, '_reachability_fallback', None),
                 'entry_roots': roots,
+                'indirect_edges': len(getattr(self, '_indirect_edges', []) or []),
+                'indirect_data_roots': getattr(self, '_indirect_roots_added', 0),
                 'reachable_functions': len(reachable),
                 'selected_reachable_functions': len(
                     selected_addrs & reachable),
@@ -650,6 +652,12 @@ class ReverseEngineerAnalyzer(
                         f"app_entry @ {self._analysis_entry_addr}")
             except Exception as e:
                 logger.warning(f"Entry chain resolution failed: {e}")
+            try:
+                at = self._add_address_taken_edges(functions)
+                logger.info(f"Address-taken references: {at['refs']} refs, {at['edges']} code edge(s), "
+                            f"{at['data_roots']} data-pointer root(s)")
+            except Exception as e:
+                logger.warning(f"Address-taken analysis failed: {e}")
             self._reachable = self._compute_reachability(functions)
             logger.info(f"Reachable function addresses: {len(self._reachable)}")
             # BFS from entries — gives shortest path per function
