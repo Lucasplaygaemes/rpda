@@ -48,7 +48,7 @@ FLAG_SPECS: List[Dict] = [
 ]
 MODES = ["auto", "malware", "explore", "analytic"]
 LIMITS = ["default", "generous", "unlimited"]
-BACKENDS = ["auto", "valgrind", "emulate", "wine"]
+BACKENDS = ["auto", "valgrind", "emulate", "wine", "mono"]
 
 # Not allowed in a background job: they change what the process does entirely
 # or would prevent the TUI from loading the result.

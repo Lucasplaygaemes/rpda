@@ -184,7 +184,7 @@ def main():
     dg = parser.add_argument_group("dynamic verification (Valgrind)")
     dg.add_argument("--dynamic-verify", action="store_true",
                     help="run the binary under Valgrind (sandboxed) and attach evidence to findings")
-    dg.add_argument("--dynamic-backend", default="auto", choices=["auto", "valgrind", "emulate", "wine"],
+    dg.add_argument("--dynamic-backend", default="auto", choices=["auto", "valgrind", "emulate", "wine", "mono"],
                     help="auto: ELF->valgrind, PE->emulation (speakeasy)")
     dg.add_argument("--dynamic-sandbox", default="auto",
                     choices=["auto", "bwrap", "firejail", "docker", "none"])
