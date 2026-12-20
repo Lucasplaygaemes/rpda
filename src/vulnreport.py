@@ -34,6 +34,8 @@ def method_label(dyn: Dict) -> str:
         return f"Dynamic verification NOT performed ({dyn.get('reason') or dyn.get('status')})"
     if b == "emulate":
         return "Dynamic verification by EMULATION (Speakeasy/Unicorn) - sample not executed natively"
+    if b == "mono":
+        return "Dynamic observation by REAL EXECUTION under sandboxed Mono (.NET method trace, experimental)"
     if b == "wine":
         return "Dynamic verification by REAL EXECUTION under sandboxed Wine (API trace via +relay)"
     return "Dynamic verification by EXECUTION under Valgrind (callgrind coverage + memcheck errors)"
@@ -155,6 +157,33 @@ def _trace_text(emu: Dict, title: str, full: bool) -> List[str]:
     if emu["errors"]:
         r.append("    note: faults usually mean the emulator hit something it cannot model (stubbed")
         r.append("          API results, GUI, missing files); coverage ends there. Not a sample bug by itself.")
+    return r
+
+
+def _mono_text(m: Dict, full: bool) -> List[str]:
+    r = ["", "  MONO EXECUTION (.NET, real run, sandboxed, experimental):"]
+    if m.get("status") != "DONE":
+        r.append(f"    not run: {m.get('reason') or m.get('status')}")
+        return r
+    r.append(f"    isolation: {m.get('isolation')}")
+    if m.get("mono_binary"):
+        r.append(f"    mono used: {m['mono_binary']}")
+    r.append(f"    methods traced: {m.get('methods_total', 0)}; timed out: {m.get('timed_out')}, "
+             f"exit: {m.get('exit_code')}")
+    for b in m.get("behaviors") or []:
+        r.append(f"    [{b['severity']}] {b['title']}: " + "; ".join(b.get("evidence") or []))
+    if m.get("dllimports"):
+        r.append("    native libs: " + ", ".join(m["dllimports"][: (100 if full else 8)]))
+    if m.get("assemblies"):
+        r.append("    assemblies: " + ", ".join(m["assemblies"][: (100 if full else 8)]))
+    if m.get("top_methods"):
+        r.append("    most called methods:")
+        for n, c in m["top_methods"][: (200 if full else 10)]:
+            r.append(f"      {c:>6} x {n}")
+    for n in m.get("notes") or []:
+        r.append(f"    note: {n}")
+    if m.get("log_path"):
+        r.append(f"    raw log: {m['log_path']}")
     return r
 
 
@@ -301,6 +330,8 @@ def render_text(results: Dict) -> List[str]:
         r += _trace_text(a["dyn"]["emulation"], "Emulation", full)
     if a["dyn"] and a["dyn"].get("wine"):
         r += _wine_text(a["dyn"]["wine"], full)
+    if a["dyn"] and a["dyn"].get("mono"):
+        r += _mono_text(a["dyn"]["mono"], full)
     from . import crossref
     r += crossref.render_text(results)
     if a["dyn"]:
