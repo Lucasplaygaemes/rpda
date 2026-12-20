@@ -473,7 +473,19 @@ def select_backend(cfg: DynamicConfig, binary: str, results: Dict) -> Tuple[Opti
             return None, "UNSUPPORTED: Valgrind cannot run PE files (use --dynamic-backend emulate)"
         info = E.pe_info(binary)
         if info["is_dotnet"] or lang == "dotnet":
-            return None, "UNSUPPORTED: managed .NET assemblies cannot be emulated by Speakeasy"
+            if want == "mono":
+                from . import dynamic_mono as M
+                okm, whym = M.mono_available()
+                return ("mono", "") if okm else (None, whym)
+            if want == "wine":
+                from . import dynamic_wine as W
+                okw, whyw = W.wine_available()
+                return ("wine", "") if okw else (None, whyw)
+            return None, ("UNSUPPORTED: managed .NET assemblies cannot be emulated by Speakeasy; "
+                          "choose --dynamic-backend mono (Mono runtime, method trace) or wine "
+                          "(needs wine-mono) to run it for real in the sandbox")
+        if want == "mono":
+            return None, "UNSUPPORTED: the mono backend only handles managed .NET assemblies"
         if not info["valid"]:
             return None, "UNSUPPORTED: malformed PE header"
         if want == "wine":
@@ -483,7 +495,7 @@ def select_backend(cfg: DynamicConfig, binary: str, results: Dict) -> Tuple[Opti
         if not E.emulator_available():
             return None, "emulator not installed: pip install speakeasy-emulator"
         return "emulate", ""
-    if want in ("emulate", "wine"):
+    if want in ("emulate", "wine", "mono"):
         return None, f"UNSUPPORTED: the {want} backend only handles PE files"
     return "valgrind", ""
 
@@ -536,6 +548,8 @@ class DynamicMixin:
         results["dynamic"] = summary
         backend, bwhy = select_backend(cfg, self.binary_path, results)
         summary["backend"] = backend or "none"
+        if backend == "mono":
+            return self._dyn_run_mono(results, cfg, summary, kind, confirm)
         if backend == "wine":
             return self._dyn_run_wine(results, cfg, summary, kind, confirm, primary=True)
         if backend == "emulate":
@@ -764,8 +778,15 @@ class DynamicMixin:
             return summary
 
         info = E.pe_info(self.binary_path)
-        if not info["valid"] or info["is_dotnet"]:
-            return refuse("UNSUPPORTED", "UNSUPPORTED: Wine backend needs a native PE (no .NET here)")
+        dotnet_wine = bool(info["valid"] and info["is_dotnet"] and cfg.backend == "wine")
+        if not info["valid"] or (info["is_dotnet"] and not dotnet_wine):
+            return refuse("UNSUPPORTED", "UNSUPPORTED: Wine backend needs a native PE "
+                                         "(for .NET choose --dynamic-backend wine or mono explicitly)")
+        if dotnet_wine:
+            import glob as _glob
+            if not _glob.glob("/usr/share/wine/mono/*.msi") and not _glob.glob("/opt/wine*/share/wine/mono/*.msi"):
+                return refuse("NOT_RUN", "wine-mono not found (/usr/share/wine/mono/*.msi): install it "
+                                         "(apt install wine-mono or download it) to run .NET under Wine")
         okw, whyw = W.wine_available()
         if not okw:
             return refuse("NOT_RUN", whyw)
@@ -854,6 +875,9 @@ class DynamicMixin:
             blk["message_counts"] = stats["message_counts"]
             blk["notes"] = W.wine_cross_notes(stats, trace)
             blk["wine_binary"] = W.wine_identity()
+            if dotnet_wine:
+                blk["notes"].append(".NET under wine-mono: managed code is JIT-compiled outside the PE image, so few "
+                                    "calls are attributed to the program; use the mono backend for method names")
             if stale:
                 blk["notes"].insert(0, stale)
             if gui:
@@ -863,9 +887,15 @@ class DynamicMixin:
             blk["timed_out"] = bool(timed) or code == 124
             blk["exit_code"] = code
             broken = W.wine_boot_broken(boot_full)
-            if broken:
+            if broken and not trace.calls:
+                # Wine could not even start the sample: the empty results are about Wine, not the program
                 blk["wine_broken"] = broken
                 blk["notes"].insert(0, broken)
+                blk["boot_tail"] = boot_tail
+            elif broken:
+                # prefix-init (wineboot) complained about its helper processes, yet the sample ran: informational
+                blk["notes"].append(f"prefix initialisation printed Wine errors, but the sample ran "
+                                    f"({len(trace.calls)} call(s) recorded); informational")
                 blk["boot_tail"] = boot_tail
             if code == 124:
                 blk["notes"].append(f"run ended by the {run_timeout}s timeout (normal for GUI/idle programs); "
@@ -904,6 +934,93 @@ class DynamicMixin:
                         xeph.kill()
                     except Exception:
                         pass
+            if not cfg.keep_workdir:
+                shutil.rmtree(work, ignore_errors=True)
+        return summary
+
+    def _dyn_run_mono(self, results: Dict, cfg: DynamicConfig, summary: Dict, kind: str,
+                      confirm: Optional[Callable[[str], bool]]) -> Dict:
+        """Execute a managed .NET assembly under Mono in the sandbox with method tracing (experimental)."""
+        import dataclasses
+        from . import dynamic_emu as E
+        from . import dynamic_mono as M
+        verdict = (results.get("threat_analysis") or {}).get("verdict", "NORMAL")
+        blk: Dict = {"status": "NOT_RUN", "reason": ""}
+        summary["mono"] = blk
+
+        def refuse(status: str, why: str):
+            blk["status"], blk["reason"] = status, why
+            summary["status"], summary["reason"] = status, why
+            self._dyn_mark_all(results, status, why)
+            return summary
+
+        okm, whym = M.mono_available()
+        if not okm:
+            return refuse("NOT_RUN", whym)
+        suspicious = verdict in MALWARE_VERDICTS
+        if suspicious and not cfg.allow_malware:
+            return refuse("NOT_RUN", f"verdict is {verdict}; pass --dynamic-allow-malware to execute it "
+                                     f"under Mono (inside the sandbox; a disposable VM is safer for real malware)")
+        if kind == "docker":
+            return refuse("UNSUPPORTED", "UNSUPPORTED: the Mono backend supports bwrap or firejail, not docker")
+        if kind == "none":
+            if suspicious:
+                return refuse("NOT_RUN", "refused: a suspicious sample cannot run under Mono without a sandbox")
+            if not cfg.allow_unsafe:
+                return refuse("NOT_RUN", "no sandbox available for Mono; pass --dynamic-unsafe to run it "
+                                         "directly on this machine (trusted binaries only)")
+        if not cfg.assume_yes and confirm is not None:
+            if not confirm(f"EXECUTE {os.path.basename(self.binary_path)} under Mono (sandbox={kind}, real "
+                           f"execution, Mono is not a security boundary)?"):
+                return refuse("NOT_RUN", "declined by user")
+        work = tempfile.mkdtemp(prefix="rpda_mono_")
+        try:
+            os.chmod(work, 0o700)
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(self.binary_path)) or "target.exe"
+            target = os.path.join(work, safe)
+            shutil.copy2(self.binary_path, target)
+            inner = M.build_inner_command(target, work, cfg.timeout, mono=M.mono_binary())
+            cmd = sandbox_prefix(kind, work, cfg, inner)
+            c2 = dataclasses.replace(cfg, timeout=cfg.timeout + 60, file_limit_mb=max(cfg.file_limit_mb, 2048),
+                                     cpu_limit=max(cfg.cpu_limit, cfg.timeout + 120))
+            outf, errf = os.path.join(work, "mono.out"), os.path.join(work, "mono.err")
+            code, timed, err = run_command(cmd, work, None, c2, outf, errf)
+            parsed = M.parse_mono_files([errf, outf])
+            try:
+                d = os.path.expanduser("~/.rpda"); os.makedirs(d, exist_ok=True)
+                lp = os.path.join(d, "mono_last.log")
+                with open(lp, "wb") as dst:
+                    for p in (errf, outf):
+                        try:
+                            with open(p, "rb") as src:
+                                dst.write(src.read(10 << 20))
+                        except OSError:
+                            pass
+                blk["log_path"] = lp
+            except OSError:
+                pass
+            top = sorted(parsed["methods"].items(), key=lambda kv: -kv[1])
+            blk.update({
+                "status": "DONE", "source": "mono --trace=program", "mono_binary": M.mono_identity(),
+                "isolation": (f"REAL execution under Mono inside {kind} (no network, read-only root, throw-away HOME); "
+                              f"Mono is not a security boundary"),
+                "methods_total": len(parsed["order"]),
+                "top_methods": top[: (200 if cfg.show_all_data else 25)],
+                "timeline": parsed["order"][: (500 if cfg.show_all_data else 40)],
+                "dllimports": parsed["dllimports"], "assemblies": parsed["assemblies"][:60],
+                "behaviors": M.detect_behaviors(parsed, 50 if cfg.show_all_data else 3),
+                "exit_code": code, "timed_out": bool(timed) or code == 124, "log_lines": parsed["lines"],
+                "notes": M.mono_notes(parsed, code) + ([f"runner: {err}"] if err else []),
+            })
+            summary["status"] = "DONE"
+            summary["backend"] = "mono"
+            summary["engine"] = "mono"
+            summary["isolation"] = blk["isolation"]
+            summary["scenarios"] = ["mono run"]
+            summary["runs"] = [{"scenario": "mono", "tool": "mono", "ok": bool(parsed["order"]),
+                                "calls": len(parsed["order"])}]
+            summary["reason"] = ""
+        finally:
             if not cfg.keep_workdir:
                 shutil.rmtree(work, ignore_errors=True)
         return summary
