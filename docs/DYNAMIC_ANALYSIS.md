@@ -101,3 +101,17 @@ A tabela **CROSS-REFERENCE** junta, por família de capacidade, imports estátic
 Seção própria só de vulnerabilidades (relatório de texto, aba **VULNERABILITIES** da TUI e `OUTPUT`): quantidade estática,
 **como foi verificado** (Valgrind, emulação, Wine ou não executado + motivo), sandbox/isolamento, cenários, base, contagem por tipo e
 por resultado, tabela por achado (resultado, triagem, evidência, linha estática), erros não atribuídos e guia de leitura.
+
+
+### .NET assemblies: choose a backend (`--dynamic-backend`)
+
+Managed .NET cannot be emulated by Speakeasy, so `auto` reports UNSUPPORTED and lists the options:
+
+| Backend | What it does | Needs |
+|---|---|---|
+| `mono` | Real run under the Mono runtime inside bwrap/firejail with `--trace=program` (method names), P/Invoke and assembly-load logging, behaviour rules (network, process start, reflection, file write, registry, crypto) | `mono`, `xvfb`, `xauth` (`RPDA_MONO` overrides the binary) |
+| `wine` | Real run under Wine with wine-mono; only when chosen explicitly. Managed code is JIT-compiled outside the image, so few calls are attributed to the program | wine + `/usr/share/wine/mono/*.msi` |
+| static | Always on (`dotnet.py`, needs `dnfile`) | python package `dnfile` |
+
+The Mono backend is **experimental and not validated against real Mono output**; an empty trace is reported as such.
+Malware gates are identical to Wine (`--dynamic-allow-malware`, sandbox required). Dynamic results never change the static score.

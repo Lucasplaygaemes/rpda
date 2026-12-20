@@ -501,3 +501,7 @@ cd /path/to/radare2 && sys/uninstall.sh
    shows r2ghidra.
 
 If all four pass, the install is healthy.
+
+### Optional: Mono (.NET dynamic backend)
+
+`apt install mono-runtime xvfb xauth` (add `mono-complete` for WinForms). Override with `RPDA_MONO=/path/to/mono`. Wine for .NET additionally needs wine-mono.

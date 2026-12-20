@@ -507,3 +507,5 @@ python rpda.py -L -V --llm-audit /tmp/sample.exe -o ./out
   can use `requires_all` + `when_absent`.
 - Signatures directory (`--signatures-dir`) is now expected by default at
   `./signatures/`.
+
+> .NET: `--dynamic-backend mono` (or `wine`) runs managed assemblies for real in the sandbox; see DYNAMIC_ANALYSIS.md.
