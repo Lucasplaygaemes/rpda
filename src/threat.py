@@ -242,6 +242,9 @@ class ThreatMixin:
         # mascaras / broadcast (255.255.255.0, 5.255.255.255) nao sao enderecos de C2
         if octets.count(255) >= 2 or octets[3] == 255:
             return False
+        # a.b.c.0 = endereco de rede / numero de versao (6.8.1.0), nao um host
+        if octets[3] == 0:
+            return False
         return True
     @staticmethod
     def _ip_is_version_context(full_text: str, match_start: int, match_end: int) -> bool:
@@ -262,6 +265,10 @@ class ThreatMixin:
         tld = domain_lower.rsplit('.', 1)[-1]
         # arena.cc, strutil.h, ... são nomes de arquivos-fonte, não domínios
         if tld in SOURCE_FILE_TLDS:
+            return False
+        # namespaces/recursos .NET parecem dominios: system.io, costura.ru, microsoft.win32...
+        if base.lower() in ('system', 'microsoft', 'costura', 'newtonsoft', 'fody', 'mono', 'windows') \
+                and domain_lower.count('.') <= 2:
             return False
         # Nomes com '_' ou só um rótulo curto raramente são domínios reais
         if '_' in domain_lower:
