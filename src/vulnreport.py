@@ -34,6 +34,8 @@ def method_label(dyn: Dict) -> str:
         return f"Dynamic verification NOT performed ({dyn.get('reason') or dyn.get('status')})"
     if b == "emulate":
         return "Dynamic verification by EMULATION (Speakeasy/Unicorn) - sample not executed natively"
+    if b == "mono" and dyn.get("inconclusive"):
+        return "INCONCLUSIVE: the .NET program failed at startup under Mono; nothing can be concluded from this run"
     if b == "mono":
         return "Dynamic observation by REAL EXECUTION under sandboxed Mono (.NET method trace, experimental)"
     if b == "wine":
@@ -168,6 +170,8 @@ def _mono_text(m: Dict, full: bool) -> List[str]:
     r.append(f"    isolation: {m.get('isolation')}")
     if m.get("mono_binary"):
         r.append(f"    mono used: {m['mono_binary']}")
+    if m.get("inconclusive"):
+        r.append("    RESULT: INCONCLUSIVE - the program exited early; absence of findings means nothing here")
     r.append(f"    methods traced: {m.get('methods_total', 0)}; timed out: {m.get('timed_out')}, "
              f"exit: {m.get('exit_code')}")
     for b in m.get("behaviors") or []:
