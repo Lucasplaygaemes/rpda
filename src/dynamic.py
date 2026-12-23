@@ -1012,6 +1012,8 @@ class DynamicMixin:
                 "exit_code": code, "timed_out": bool(timed) or code == 124, "log_lines": parsed["lines"],
                 "notes": M.mono_notes(parsed, code) + ([f"runner: {err}"] if err else []),
             })
+            blk["inconclusive"] = bool(code not in (0, 124, None) and len(parsed["order"]) < 20)
+            summary["inconclusive"] = blk["inconclusive"]
             summary["status"] = "DONE"
             summary["backend"] = "mono"
             summary["engine"] = "mono"
