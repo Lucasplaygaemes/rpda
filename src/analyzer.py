@@ -922,6 +922,14 @@ class ReverseEngineerAnalyzer(
             logger.info(
                 f"Done in {analysis_results['statistics']['analysis_time_seconds']:.2f}s")
             logger.info(f"Functions: {total_funcs} | Vulnerabilities: {total_vulns}")
+            try:
+                from . import dotnet_embedded as _de
+                _emb = _de.extract(self.binary_path)
+                if _emb.get('present'):
+                    _de.analyze_embedded(self.binary_path, _emb)
+                    analysis_results['dotnet_embedded'] = _emb
+            except Exception as e:
+                logger.debug(f"embedded .NET scan failed: {e}")
             if getattr(self, 'enable_threat_classification', True):
                 logger.info("Classifying threat...")
                 try:
