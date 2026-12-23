@@ -502,6 +502,8 @@ int main(int argc, char **argv) {{
             if _au.get('present'):
                 from . import authenticode as _a
                 lines.append("Signature: " + _a.summary_line(_au) + " [chain/signature not validated]")
+            from . import dotnet_embedded as _de
+            lines.extend(_de.render_lines(analysis_results.get('dotnet_embedded')))
             if threat.get('crypto_detected'):
                 lines.append("Crypto   : " + ", ".join(
                     c['algo'] for c in threat['crypto_detected']))
@@ -901,9 +903,12 @@ int main(int argc, char **argv) {{
                     f"  Edge details : {graph_quality['edge_evidence_omitted']} "
                     "additional edge evidence entries omitted from report data")
             r.append("")
+        from . import dotnet_embedded as _de
+        _el = _de.render_lines(analysis_results.get('dotnet_embedded'))
         managed = analysis_results.get('managed_analysis') or {}
         if managed:
             r.append("MANAGED .NET ANALYSIS:")
+            r.extend("  " + x for x in _el)
             if managed.get('error'):
                 r.append(f"  Metadata parser error: {managed['error']}")
                 r.append("  Native entry stub only; managed methods were not analyzed.")
